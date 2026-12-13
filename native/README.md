@@ -5,12 +5,12 @@
 在 native 目录运行。已有 Windows x64 可执行文件和 MinGW 静态库。重新构建只需 gcc 和 ar，PowerShell 脚本 build.ps1 会构建并运行 test.c。也可以直接使用以下命令。
 
 ```
-gcc -O3 -std=c11 ma2.c ma_adpcm.c ma_ports.c hps.c -o ma2render
+gcc -O3 -std=c11 ma2.c ma_adpcm.c ma_ports.c hps.c -lm -o ma2render
 ma2render.exe ..\samples\deflemask.mmf demo.wav demo.txt demo.bin
 ma2render.exe --ma3 ..\samples\Beauty.mmf demo3.wav
 ```
 
-输出文件必须使用新名字。WAV 为有符号 16 位立体声。MA‑2 输出 44100 Hz，MA‑3 输出 48000 Hz。事件日志和二进制状态文件可省略。渲染无需 Python、Unicorn 或雅马哈 DLL。波形、增益曲线、音色及部分采样来自原 DLL，已放入 tables.inc。make_tables.py 仅在重新提取常量时使用。
+输出文件必须使用新名字。WAV 为有符号 16 位立体声。MA‑2 输出 44100 Hz，MA‑3 输出 48000 Hz。事件日志和二进制状态文件可省略。渲染无需 Python、Unicorn 或雅马哈 DLL。波形、增益曲线、音色及部分采样来自原 DLL，已放入 tables.inc。
 
 ## 集成
 
@@ -39,7 +39,9 @@ ma2_mix 和 ma3_mix 向两个 int32_t 缓冲累加，调用者负责清零。ren
 
 事件文本每行用空格分隔。首列 0 表示输出块，第二列是帧数。其他行第二列是通道号，首列 1 至 6 依次为按键、衰减、声像、颤音、音高、音色，8 表示延音。按键值 1、0、255 对应开音、释放、强制停止。
 
-每条输出块记录对应 bin 中连续 6848 字节，为混音后 16 个 HPS FM 通道的快照。块号和槽号都从 0 计，字节位置为 (块号 × 16 + 槽号) × 428。多字节字段按小端读取。
+Mobile Standard 支持单条 MTR 的压缩和未压缩序列、部分自定义 FM 和 WT 音色、弯音及控制器。Mtsp 单声道 ADPCM 支持仍属实验性，采样映射和增益尚未全面验证。以输出的 fm_slots 为准，32 槽时用 state_dump.exe song.bin 0 32，每块 13696 字节。
+
+HPS 每条输出块记录对应 bin 中连续 6848 字节，为混音后 16 个 HPS FM 通道的快照。块号和槽号都从 0 计，字节位置为 (块号 × 16 + 槽号) × 428。多字节字段按小端读取。
 
 | 通道内字节偏移 | 内容 |
 |---|---|

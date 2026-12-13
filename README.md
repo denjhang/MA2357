@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-Windows x64 用户解压发布包，在 native 目录用 PowerShell 执行。输入使用自己的未压缩 HPS 文件，输出文件名必须未被占用。
+Windows x64 用户解压发布包，在 native 目录用 PowerShell 执行。输入使用自己的HPS 或 Mobile Standard 文件，输出文件名必须未被占用。
 
 ```powershell
 .\ma2render.exe song.mmf song.wav song.txt song.bin
@@ -25,19 +25,19 @@ Linux 或其他 C11 环境可以直接编译。已验证的二进制平台为 Wi
 
 ```sh
 cd native
-cc -std=c11 -O3 ma2.c hps.c -o ma2render
+cc -std=c11 -O3 ma2.c hps.c -lm -o ma2render
 cc -std=c11 -O3 ma2.c ma_adpcm.c ma_ports.c test.c -o test
 cc -std=c11 -O3 state_dump.c -o state_dump
 cd ..
 python3 smoke.py
 ```
 
-## v0.1.0 验证范围
+## v0.2.0 验证范围
 
 | 模型 | 已实现 | 已验证 |
 |---|---|---|
-| MA‑2 | 44.1 kHz FM、WT、PCM 和部分 HPS 调度 | 26 首逐通道指令，5 首整曲 PCM |
-| MA‑3 | 48 kHz 合成核心与 HPS 兼容路径 | 26 首逐通道指令，2 首整曲 PCM |
+| MA‑2 | 44.1 kHz FM、WT、PCM 和部分 HPS 和 Mobile Standard 调度 | 26 首逐通道指令，6 组整曲 PCM |
+| MA‑3 | 48 kHz 合成核心、HPS 和部分 Mobile Standard 调度 | 26 首逐通道指令，8 组整曲 PCM |
 | MA‑5 | ADPCM、环形缓存和部分端口 | 4096 次缓存检查、2048 对端口操作 |
 | MA‑7 | ADPCM、部分寄存器和 FIFO | 4096 次解码检查、8192 次端口写入 |
 

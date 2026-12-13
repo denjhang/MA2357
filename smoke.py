@@ -30,6 +30,28 @@ def main():
             assert sum(blocks)==w.getnframes() and state.stat().st_size==6848*len(blocks)
             assert b",0," in run([root/("state_dump"+exe),state,"0"],capture_output=True,check=True).stdout
             assert run(cmd+[src,wav],capture_output=True).returncode!=0
-    print("HPS render, trace and overwrite checks passed")
+            def tree(lo, hi):
+                if hi-lo == 1:
+                    return "0"+format(lo,"08b")
+                mid=(lo+hi)//2
+                return "1"+tree(lo,mid)+tree(mid,hi)
+            seq=bytes.fromhex("00 c0 00 00 90 3c 64 40 60 ff 2f 00")
+            bits=tree(0,256)+"".join(format(b,"08b") for b in seq)
+            bits+="0"*(-len(bits)%8)
+            packed=len(seq).to_bytes(4,"big")+int(bits,2).to_bytes(len(bits)//8,"big")
+            def mobile(fmt,data):
+                track=bytes([fmt,0,2,2])+bytes(16)+chunk(b"Mtsq",data)
+                src.write_bytes(chunk(b"MMMD",chunk(b"MTR"+bytes([1]),track)+bytes(2)))
+            results=[]
+            for fmt,data in [(2,seq),(1,packed)]:
+                mobile(fmt,data)
+                files=[p/f"mobile{model}-{fmt}.{ext}" for ext in ("wav","txt","bin")]
+                run(cmd+[src,*files],check=True)
+                results.append([x.read_bytes() for x in files])
+            assert results[0]==results[1] and any(results[0][0][44:])
+            mobile(1,packed[:-3])
+            assert run(cmd+[src,p/f"bad{model}.wav"],capture_output=True).returncode!=0
+            src.write_bytes(chunk(b"MMMD",chunk(b"MTR"+bytes([1]),track)+bytes(2)))
+    print("HPS and Mobile Standard render, trace and input checks passed")
 if __name__=="__main__":
     main()

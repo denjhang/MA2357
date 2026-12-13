@@ -112,10 +112,12 @@ frames=0
 if verify:
     import wave
     from verify_native import lib,P,C
+    slots=cpu.mem_read(obj+7,1)[0]
+    assert slots in (16,32)
     mirror=lib.test_reset()
     for j in range(32):
-        C.c_uint8.from_address(mirror+428*j+24).value=0
-        if j<16: lib.ma2_pan(P(mirror+428*j),64)
+        C.c_uint8.from_address(mirror+428*j+24).value=cpu.mem_read(word(obj+0x67f54)+428*j+24,1)[0]
+        if j<slots: lib.ma2_pan(P(mirror+428*j),64)
     states=open(sys.argv[4],"rb") if len(sys.argv)>4 else None
     wav=wave.open(sys.argv[3],'rb')
     blocks=iter([int(line.split()[1]) for line in Path(sys.argv[3]).with_suffix('.txt').read_text().splitlines() if line.startswith('0 ')])
@@ -136,11 +138,18 @@ if verify:
             expected=wav.readframes(n)
             ll,rr=(C.c_int32*n)(),(C.c_int32*n)()
             (lib.ma3_mix if ma3 else lib.ma2_mix)(P(mirror),ll,rr,n)
-            ref=cpu.mem_read(word(obj+0x67f54),16*428)
-            got=C.string_at(mirror,16*428)
-            if states:assert states.read(16*428)==got,("C sequencer state",frames)
+            ref=cpu.mem_read(word(obj+0x67f54),slots*428)
+            got=C.string_at(mirror,slots*428)
+            if states:
+                actual=states.read(slots*428)
+                if len(actual)!=len(got):
+                    raise AssertionError(("short snapshot",frames,len(actual)))
+                if actual!=got:
+                    idx=next(i for i,b in enumerate(actual) if b!=got[i])
+                    raise AssertionError(("C sequencer state",frames,"slot",idx//428,
+                                          "offset",idx%428,"actual",actual[idx],"expected",got[idx]))
             if ma3:
-                for j in range(16):
+                for j in range(slots):
                     for offset in [52,136,220,304,424]:
                         p=j*428+offset
                         ref[p:p+4]=got[p:p+4]
@@ -150,6 +159,9 @@ if verify:
             if raw!=expected:
                 k=next(k for k in range(4*n) if raw[k]!=expected[k])
                 print('first difference',frames+k//4,raw[k:k+16].hex(),expected[k:k+16].hex(),'gain',word(obj+0x5d8),flush=True)
+                for j in range(8):
+                    w=word(obj+0x67f58)+j*172
+                    if word(w+8):print('wt',j,word(w+28),word(w+32),word(w+116)/65536,word(w+168))
                 print('pcm',cpu.mem_read(word(obj+0x67f5c)+0x284,80).hex())
                 raise AssertionError
             frames+=n

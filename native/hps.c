@@ -20,7 +20,7 @@ typedef struct {
   int octave;
 } channel;
 typedef struct {
-  u8 bank, pc, voice[81];
+  u8 bank, pc, voice[81], lsb, note, kind, base;
 } patch;
 typedef struct {
   int used, ch, note;
@@ -28,16 +28,29 @@ typedef struct {
 } slot;
 typedef struct {
   ma2 engine;
+  int mobile, fm_count, wt_count;
+  u8 sensitivity[16], rpn_hi[16], rpn_lo[16];
+  struct {
+    int16_t *data;
+    size_t n;
+  } samples[128];
+  u8 lsb[16], pending_msb[16], pending_lsb[16], master;
+  u32 bend[16], seek, stop_at;
+  u32 stamp[40], serial;
+  u8 vel[40], hold[16];
+  int16_t drums[7][6000];
+  size_t lengths[7];
   u32 rate;
   channel ch[20];
   struct {
     int16_t *pcm;
     size_t n;
+    u32 rate;
   } clips[64];
   u32 atr_rate, stop[2], triggers;
   int owner[2];
   patch bank[256];
-  slot slots[32];
+  slot slots[40];
   event *events;
   size_t count, capacity;
   unsigned track_index, tracks, voices, notes, skipped, custom, legato,
@@ -241,8 +254,358 @@ static int sequence(player *p, span s, int tick, int gate, int audio,
   }
   return 1;
 }
+/* Mobile Standard uncompressed score. Time values are MIDI-style VLQs. */
+static int mobile_vlq(span *s) {
+  int v = 0;
+  for (int i = 0; i < 4; i++) {
+    int b = byte(s);
+    if (b < 0)
+      return -1;
+    v = v * 128 + (b & 127);
+    if (b < 128)
+      return v;
+  }
+  return -1;
+}
+
+static int mobile_setup(player *p, span part) {
+  while (part.n) {
+    if (byte(&part) != 240)
+      return 0;
+    int n = mobile_vlq(&part);
+    const u8 *v;
+    if (n < 1 || !take(&part, n, &v) || v[n - 1] != 247)
+      return 0;
+    if (n < 6 || memcmp(v, "\x43\x79\x06\x7f", 4)) {
+      p->skipped++;
+      continue;
+    }
+    if (v[4] == 3 && n > 9 && v[5] < 128 && v[6] < 4) {
+      u8 id = v[5];
+      if (p->samples[id].data || n > 131072)
+        return 0;
+      u8 *raw = malloc(n);
+      if (!raw)
+        return 0;
+      unsigned len = 0;
+      for (int i = 7; i < n - 1;) {
+        u8 mask = v[i++];
+        for (int bit = 6; bit >= 0 && i < n - 1; bit--)
+          raw[len++] = (v[i++] & 127) | (((mask >> bit) & 1) << 7);
+      }
+      p->samples[id].data = calloc(65536, sizeof(int16_t));
+      if (p->samples[id].data)
+        p->samples[id].n =
+            ma2_decode(v[6], raw, len, p->samples[id].data, 65535);
+      free(raw);
+      if (!p->samples[id].n)
+        return 0;
+      continue;
+    }
+    if (v[4] == 7 && n == 7 && v[5] <= 2)
+      p->wt_count = 8 - v[5];
+    if (v[4] == 127 || v[4] == 7)
+      continue;
+    if (v[4] != 1 || n < 13 || (v[5] != 124 && v[5] != 125) ||
+        p->voices >= 256) {
+      p->skipped++;
+      continue;
+    }
+    /* Seven low bytes follow each MSB bitmap, most significant first. */
+    u8 data[32];
+    unsigned len = 0;
+    for (int i = 10; i < n - 1;) {
+      u8 mask = v[i++];
+      for (int bit = 6; bit >= 0 && i < n - 1; bit--) {
+        if (len == sizeof data)
+          return 0;
+        data[len++] = (v[i++] & 127) | (((mask >> bit) & 1) << 7);
+      }
+    }
+    patch *t = p->bank + p->voices;
+    t->bank = v[5];
+    t->lsb = v[6];
+    t->pc = v[7];
+    t->note = v[8];
+    t->kind = v[9];
+    if (!t->kind) {
+      if (len < 1 || ma2_unpack_fm(t->voice, data + 1, len - 1))
+        return 0;
+      t->base = data[0] & 127;
+    } else if (t->kind == 1 && len == 16) {
+      u32 tune = ((data[0] * 256u + data[1]) * 1024u + 24000u) / 48000u;
+      if (ma2_unpack_wt(t->voice, data + 2, 14, tune))
+        return 0;
+    } else {
+      p->skipped++;
+      continue;
+    }
+    p->voices++;
+  }
+  return 1;
+}
+static int mobile_sequence(player *p, span s, int tick, int gate) {
+  u32 ms = 0;
+  size_t size = s.n;
+  int vel[16];
+  for (int i = 0; i < 16; i++)
+    vel[i] = 64;
+  while (s.n) {
+    if (size - s.n == p->seek)
+      p->start = ms;
+    if (p->stop_at && size - s.n >= p->stop_at) {
+      p->end = ms;
+      return 1;
+    }
+    int dt = mobile_vlq(&s), st = byte(&s);
+    if (dt < 0 || dt > 3600000 / tick || st < 128)
+      return 0;
+    ms += (u32)dt * tick;
+    if (ms > 3600000)
+      return 0;
+    int ch = st & 15;
+    event e = {ms, 0, 0, ch, NOP, 0};
+    if (st == 255) {
+      int a = byte(&s);
+      if (a == 47) {
+        if (byte(&s) != 0)
+          return 0;
+        p->end = ms;
+        return push(p, e);
+      }
+      if (a != 0)
+        return 0;
+    } else if (st == 240) {
+      int n = mobile_vlq(&s);
+      const u8 *v;
+      if (n < 1 || !take(&s, n, &v))
+        return 0;
+      if (n == 7 && v[0] == 67 && v[1] == 121 && v[2] == 6 && v[3] == 127 &&
+          v[4] == 0 && v[6] == 247) {
+        e.cmd = 61;
+        e.value = v[5] & 127;
+      } else
+        p->skipped++;
+    } else {
+      int a = byte(&s);
+      if (a < 0 || a > 127)
+        return 0;
+      switch (st >> 4) {
+      case 8:
+      case 9: {
+        if (st >= 144)
+          vel[ch] = byte(&s);
+        int dur = mobile_vlq(&s);
+        if (vel[ch] < 0 || vel[ch] > 127 || dur < 0 || dur > 3600000 / gate)
+          return 0;
+        e.value = a | (vel[ch] << 8);
+        e.cmd = NOTE;
+        e.gate = (u32)dur * gate;
+        break;
+      }
+      case 11:
+        e.value = byte(&s);
+        if (e.value < 0 || e.value > 127)
+          return 0;
+        switch (a) {
+        case 0:
+          e.cmd = 49;
+          break;
+        case 1:
+          e.cmd = 51;
+          break;
+        case 7:
+          e.cmd = 55;
+          break;
+        case 10:
+          e.cmd = 58;
+          break;
+        case 11:
+          e.cmd = 59;
+          break;
+        case 100:
+          e.cmd = 70;
+          break;
+        case 101:
+          e.cmd = 71;
+          break;
+        case 6:
+          e.cmd = 72;
+          break;
+        case 32:
+          e.cmd = 62;
+          break;
+        case 64:
+          e.cmd = 60;
+          break;
+        default:
+          p->skipped++;
+        }
+        break;
+      case 12:
+        e.cmd = 48;
+        e.value = a;
+        break;
+      case 14: {
+        int b = byte(&s);
+        if (b < 0 || b > 127)
+          return 0;
+        e.cmd = 63;
+        e.value = a + 128 * b;
+      } break;
+      default:
+        return 0;
+      }
+    }
+    if (!push(p, e))
+      return 0;
+  }
+  return 1;
+}
+/* Compressed Mobile Standard Mtsq: BE length, preorder binary tree, then
+   MSB-first codes. Internal indices are 256..510 and leaves are bytes. */
+typedef struct {
+  span input;
+  int child[255][2];
+  unsigned nodes, bits;
+  u8 current;
+} reader;
+static int read_bit(reader *r) {
+  if (!r->bits) {
+    int b = byte(&r->input);
+    if (b < 0)
+      return -1;
+    r->current = (u8)b;
+    r->bits = 8;
+  }
+  return (r->current >> --r->bits) & 1;
+}
+static int read_tree(reader *r) {
+  int type = read_bit(r);
+  if (type < 0)
+    return -1;
+  if (!type) {
+    int v = 0;
+    for (int i = 0; i < 8; i++) {
+      int b = read_bit(r);
+      if (b < 0)
+        return -1;
+      v = v * 2 + b;
+    }
+    return v;
+  }
+  if (r->nodes >= 255)
+    return -1;
+  unsigned k = r->nodes++;
+  for (int i = 0; i < 2; i++) {
+    int next = read_tree(r);
+    if (next < 0)
+      return -1;
+    r->child[k][i] = next;
+  }
+  return 256 + (int)k;
+}
+static int compressed_score(player *p, span data, int tick, int gate) {
+  const u8 *size;
+  if (!take(&data, 4, &size))
+    return 0;
+  u32 n = be(size);
+  if (!n || n > 16777216)
+    return 0;
+  reader r = {.input = data};
+  int root = read_tree(&r);
+  if (root < 0)
+    return 0;
+  u8 *dst = malloc(n);
+  if (!dst)
+    return 0;
+  for (u32 i = 0; i < n; i++) {
+    int k = root;
+    while (k >= 256) {
+      int b = read_bit(&r);
+      if (b < 0) {
+        free(dst);
+        return 0;
+      }
+      k = r.child[k - 256][b];
+    }
+    dst[i] = (u8)k;
+  }
+  int ok = mobile_sequence(p, (span){dst, n}, tick, gate);
+  free(dst);
+  return ok;
+}
+static int mobile_track(player *p, span body) {
+  const u8 *head;
+  if (p->tracks || p->atr_rate || !take(&body, 20, &head) || head[1])
+    return 0;
+  int tick = unit(head[2]), gate = unit(head[3]);
+  if (!tick || !gate)
+    return 0;
+  p->mobile = 1;
+  p->wt_count = 8;
+  p->start = 0;
+  int found = 0;
+  while (body.n) {
+    span part;
+    const u8 *id;
+    if (!chunk(&body, &id, &part))
+      return 0;
+    if (!memcmp(id, "Mtsq", 4)) {
+      if (found++ || !(head[0] == 1 ? compressed_score
+                                    : mobile_sequence)(p, part, tick, gate))
+        return 0;
+    } else if (!memcmp(id, "Mtsu", 4)) {
+      if (!mobile_setup(p, part))
+        return 0;
+    } else if (!memcmp(id, "Mtsp", 4)) {
+      while (part.n) {
+        span sample;
+        const u8 *tag;
+        if (!chunk(&part, &tag, &sample))
+          return 0;
+        unsigned i = tag[3];
+        if (memcmp(tag, "Mwa", 3) || i >= 64 || sample.n <= 3 ||
+            sample.n > 0x80002 || sample.p[0] != 32) {
+          p->skipped++;
+          continue;
+        }
+        if (p->clips[i].pcm)
+          return 0;
+        p->clips[i].rate = sample.p[1] * 256u + sample.p[2];
+        size_t n = (sample.n - 3) * 2;
+        p->clips[i].pcm = malloc(n * sizeof(int16_t));
+        if (!p->clips[i].pcm ||
+            ma2_decode(0, sample.p + 3, sample.n - 3, p->clips[i].pcm, n) != n)
+          return 0;
+        p->clips[i].n = n;
+      }
+    } else if (!memcmp(id, "MspI", 4)) {
+      if (part.n >= 16 && !memcmp(part.p, "st:", 3) &&
+          !memcmp(part.p + 8, "sp:", 3)) {
+        p->seek = be(part.p + 3);
+        p->stop_at = be(part.p + 11);
+      }
+    } else
+      p->skipped++;
+  }
+  p->tracks++;
+  if (p->voices) {
+    p->fm_count = 32;
+    for (unsigned k = 0; k < p->voices; k++) {
+      patch *t = p->bank + k;
+      if (t->kind == 0 && t->voice[4] > 1)
+        p->fm_count = 16;
+    }
+  }
+  return found;
+}
 static int track(player *p, span body) {
   const u8 *header;
+  if (body.n && (body.p[0] == 1 || body.p[0] == 2))
+    return mobile_track(p, body);
+  if (p->mobile)
+    return 0;
   if (p->tracks >= 4 || !take(&body, 6, &header) || header[0] || header[1])
     return 0;
   int tick = unit(header[2]), gate = unit(header[3]);
@@ -273,8 +636,8 @@ static int track(player *p, span body) {
 }
 static int audio_track(player *p, span body) {
   const u8 *header;
-  if (p->atr_rate || !take(&body, 6, &header) || header[0] || header[1] ||
-      header[3] || (header[2] != 16 && header[2] != 17))
+  if (p->mobile || p->atr_rate || !take(&body, 6, &header) || header[0] ||
+      header[1] || header[3] || (header[2] != 16 && header[2] != 17))
     return 0;
   p->atr_rate = header[2] == 16 ? 4000 : 8000;
   int tick = unit(header[4]), gate = unit(header[5]);
@@ -311,6 +674,8 @@ static void dispose(player *p) {
     return;
   for (int i = 0; i < 64; i++)
     free(p->clips[i].pcm);
+  for (int i = 0; i < 128; i++)
+    free(p->samples[i].data);
   free(p->events);
   free(p);
 }
@@ -333,6 +698,8 @@ static int parse(player *p, const u8 *data, size_t len) {
         return 0;
     }
   }
+  if (!p->fm_count)
+    p->fm_count = 16;
   if (!p->count || (!p->tracks && !p->atr_rate))
     return 0;
   if (!merge_tracks(p))
@@ -429,7 +796,251 @@ static void audio_gain(player *p, int j) {
     p->engine.pcm[j].left = 32767;
   p->engine.pcm[j].right = p->engine.pcm[j].left;
 }
+/* Measured with 127 separate note velocities through the original parser. */
+static const u8 velocity_map[128] = {
+    0,   0,   16,  20,  23,  25,  28,  30,  32,  34,  36,  38,  39,  40,  43,
+    44,  45,  46,  48,  49,  51,  52,  54,  54,  55,  57,  57,  58,  60,  60,
+    62,  64,  64,  66,  66,  67,  67,  69,  69,  69,  71,  71,  74,  74,  76,
+    76,  76,  78,  78,  78,  80,  80,  80,  82,  82,  82,  85,  85,  85,  87,
+    87,  87,  90,  90,  90,  90,  93,  93,  93,  93,  95,  95,  95,  95,  98,
+    98,  98,  98,  101, 101, 101, 101, 101, 104, 104, 104, 104, 104, 107, 107,
+    107, 107, 107, 110, 110, 110, 110, 110, 110, 113, 113, 113, 113, 113, 116,
+    116, 116, 116, 116, 116, 120, 120, 120, 120, 120, 120, 120, 123, 123, 123,
+    123, 123, 123, 123, 127, 127, 127, 127};
+static void release_mobile(player *p, int j) {
+  slot *v = p->slots + j;
+  if (!v->off)
+    return;
+  if (j < p->fm_count)
+    parameter(p, j, 1, 0);
+  else
+    ma2_wt_key(p->engine.wt + j - p->fm_count, 0);
+  v->off = 0;
+  p->stamp[j] = ++p->serial;
+}
+static int pick_slot(player *p, int wt) {
+  int lo = wt ? p->fm_count : 0, hi = p->fm_count + (wt ? p->wt_count : 0);
+  int best = lo;
+  for (int j = lo + 1; j < hi; j++) {
+    int busy = p->slots[j].off != 0, selected = p->slots[best].off != 0;
+    if (busy < selected || (busy == selected && p->stamp[j] < p->stamp[best]))
+      best = j;
+  }
+  release_mobile(p, best);
+  return best;
+}
+static void mobile_ctrl(player *p, int j, int op) {
+  slot *v = p->slots + j;
+  channel *s = p->ch + v->ch;
+  int gain = ma2_attenuation(p->master) + ma2_attenuation(p->vel[j]);
+  if (j >= p->fm_count)
+    gain = limit(gain - 24, 0, 192);
+  int value = op == 2   ? limit(gain + attenuation(s), 0, 192)
+              : op == 3 ? s->pan
+              : op == 8 ? p->hold[v->ch]
+                        : s->mod;
+  if (j < p->fm_count)
+    parameter(p, j, op, value);
+  else {
+    ma2_wt *w = p->engine.wt + j - p->fm_count;
+    if (op == 2)
+      ma2_wt_volume(w, value);
+    if (op == 3)
+      ma2_wt_pan(w, value);
+    if (op == 4)
+      ma2_wt_vibrato(w, value);
+    if (op == 8)
+      ma2_wt_sustain(w, value);
+  }
+}
+static void mobile_event(player *p, const event *e) {
+  int ch = e->ch, val = e->value;
+  channel *s = p->ch + ch;
+  if (e->cmd != NOTE) {
+    int op = 2;
+    switch (e->cmd) {
+    case 70:
+      p->rpn_lo[ch] = val;
+      return;
+    case 71:
+      p->rpn_hi[ch] = val;
+      return;
+    case 72:
+      if (!p->rpn_hi[ch] && !p->rpn_lo[ch])
+        p->sensitivity[ch] = val;
+      return;
+    case 61:
+      p->master = val;
+      return;
+    case 62:
+      p->pending_lsb[ch] = val;
+      return;
+    case 63: {
+      u32 ratio = (u32)(0.5 + 65536.0 * exp2((val - 8192) * p->sensitivity[ch] /
+                                             98304.0));
+      p->bend[ch] = ratio;
+      for (int j = 0; j < p->fm_count; j++)
+        if (p->slots[j].used && p->slots[j].ch == ch) {
+          ma2_fm *f = p->engine.fm + j;
+          ma2_pitch(f, f->v[11], f->v[12] + 256 * f->v[13], ratio);
+          if (p->log)
+            fprintf(p->log, "7 %d %u\n", j, ratio);
+        }
+      return;
+    }
+    case 48:
+      /* Bank select takes effect on the next program change. */
+      s->bank = p->pending_msb[ch];
+      p->lsb[ch] = p->pending_lsb[ch];
+      s->pc = val;
+      return;
+    case 49:
+      p->pending_msb[ch] = val;
+      return;
+    case 51:
+      s->mod = !val ? 0 : 1 + (val >> 5);
+      op = 4;
+      break;
+    case 55:
+      s->volume = val;
+      break;
+    case 58:
+      s->pan = val;
+      op = 3;
+      break;
+    case 59:
+      s->expression = val;
+      break;
+    case 60:
+      p->hold[ch] = val >= 64;
+      op = 8;
+      break;
+    default:
+      return;
+    }
+    for (int j = 0; j < p->fm_count + p->wt_count; j++)
+      if (p->slots[j].ch == ch)
+        mobile_ctrl(p, j, op);
+    return;
+  }
+  unsigned note = val & 127, kind = 0, base = note;
+  u8 vel = velocity_map[val >> 8];
+  for (int j = 0; j < p->fm_count + p->wt_count; j++)
+    if (p->slots[j].ch == ch && p->slots[j].note == (int)note)
+      release_mobile(p, j);
+  if (!vel || !e->gate)
+    return;
+  if (s->bank == 125 && note < 63 && p->clips[note + 1].pcm) {
+    unsigned i = note + 1;
+    int j = p->stop[0] && p->stop[0] > p->stop[1];
+    ma2_pcm *pcm = &p->engine.pcm[j];
+    if (ma2_pcm_start(pcm, p->clips[i].pcm, p->clips[i].n,
+                      (p->clips[i].rate << 12) / p->rate, 0, 0)) {
+      p->skipped++;
+      return;
+    }
+    int att =
+        attenuation(s) + ma2_attenuation(vel) + ma2_attenuation(p->master) - 30;
+    ma2_pcm_gain(pcm, limit(att, 0, 192), s->pan);
+    if (pcm->left > 32767)
+      pcm->left = 32767;
+    if (pcm->right > 32767)
+      pcm->right = 32767;
+    p->stop[j] = p->clock + e->gate;
+    p->triggers++;
+    return;
+  }
+  const u8 *v = (ch == 9 || s->bank == 125) ? ma2_percussion(note, &kind, &base)
+                                            : ma2_preset(s->pc);
+  for (int k = (int)p->voices - 1; k >= 0; k--) {
+    patch *t = p->bank + k;
+    if (t->bank != s->bank || t->pc != s->pc || t->lsb != p->lsb[ch])
+      continue;
+    if (t->bank == 125 && t->note != note)
+      continue;
+    v = t->voice;
+    kind = t->kind;
+    base = t->bank == 125 ? t->base : note;
+    p->custom++;
+    break;
+  }
+  if (!v) {
+    p->skipped++;
+    return;
+  }
+  int j = pick_slot(p, kind);
+  if (kind) {
+    unsigned id = v[32];
+    if (id < 128) {
+      if (!p->samples[id].data ||
+          ma2_wt_voice(&p->engine, j - p->fm_count, v, 40, p->samples[id].data,
+                       p->samples[id].n + 1)) {
+        p->skipped++;
+        return;
+      }
+    } else {
+      if (id > 134) {
+        p->skipped++;
+        return;
+      }
+      /* Factory drums occupy adjacent ranges in the original PCM bank.
+         Preserve the inclusive interpolation endpoint with a guard sample. */
+      if (!p->lengths[0]) {
+        for (int k = 6; k >= 0; k--) {
+          size_t count = ma2_drum(128 + k, p->drums[k], 5999);
+          if (!count) {
+            p->skipped++;
+            return;
+          }
+          p->lengths[k] = count + 1;
+          if (k < 6)
+            p->drums[k][count] = p->drums[k + 1][0];
+        }
+      }
+      unsigned drum = id - 128;
+      if (ma2_wt_voice(&p->engine, j - p->fm_count, v, 40, p->drums[drum],
+                       p->lengths[drum])) {
+        p->skipped++;
+        return;
+      }
+    }
+  } else {
+    if (ma2_voice(p->engine.fm + j, v, 81)) {
+      p->skipped++;
+      return;
+    }
+    if (p->log) {
+      fprintf(p->log, "6 %d ", j);
+      for (int k = 0; k < 81; k++)
+        fprintf(p->log, "%02x", v[k]);
+      fputc('\n', p->log);
+    }
+  }
+  p->slots[j] = (slot){1, ch, (int)note, p->clock + e->gate};
+  p->vel[j] = vel;
+  p->stamp[j] = ++p->serial;
+  p->notes++;
+  mobile_ctrl(p, j, 2);
+  mobile_ctrl(p, j, 8);
+  mobile_ctrl(p, j, 4);
+  mobile_ctrl(p, j, 3);
+  if (kind) {
+    ma2_wt_pitch(p->engine.wt + j - p->fm_count, 65536, 65536);
+    ma2_wt_key(p->engine.wt + j - p->fm_count, 1);
+  } else {
+    u32 freq = ma2_note(base);
+    ma2_pitch(p->engine.fm + j, freq >> 16, freq & 65535, p->bend[ch]);
+    if (p->log)
+      fprintf(p->log, "5 %d %u %u %u\n", j, freq >> 16, freq & 65535,
+              p->bend[ch]);
+    parameter(p, j, 1, 1);
+  }
+}
 static void perform(player *p, const event *e) {
+  if (p->mobile) {
+    mobile_event(p, e);
+    return;
+  }
   static const u8 expression[16] = {0,  0,  31, 39,  47,  55,  63,  71,
                                     79, 87, 95, 103, 111, 119, 127, 127};
   channel *s = p->ch + e->ch;
@@ -552,7 +1163,7 @@ static void perform(player *p, const event *e) {
     /* ATR volume is latched at note-on. */
     return;
   }
-  for (int j = 0; j < 16; j++) {
+  for (int j = 0; j < p->fm_count; j++) {
     slot *v = p->slots + j;
     if (v->ch != e->ch)
       continue;
@@ -571,16 +1182,22 @@ static void le(FILE *f, u32 v, int bytes) {
 }
 static int render(player *p, FILE *f) {
   ma2_init(&p->engine);
+  p->master = 45;
+  for (int i = 0; i < 16; i++)
+    p->bend[i] = 65536;
+  memset(p->sensitivity, 2, 16);
+  memset(p->rpn_lo, 127, 16);
+  memset(p->rpn_hi, 127, 16);
   for (int j = 0; j < 32; ++j) {
-    p->engine.fm[j].v[24] = 0;
-    if (j < 16)
+    p->engine.fm[j].v[24] = p->mobile;
+    if (j < p->fm_count)
       ma2_pan(&p->engine.fm[j], 64);
   }
   for (int i = 0; i < 20; i++)
     p->ch[i] = (channel){0, 0, 100, 127, 64, 0, 0};
   size_t k = 0;
   u32 last = frames(p, p->end);
-  for (int j = 0; j < 16; j++)
+  for (int j = 0; j < p->fm_count; j++)
     parameter(p, j, 1, 255);
   fwrite("RIFF", 1, 4, f);
   le(f, 36 + last * 4, 4);
@@ -600,17 +1217,30 @@ static int render(player *p, FILE *f) {
         p->engine.pcm[j].stopped = 1;
         p->stop[j] = 0;
       }
-    for (int j = 0; j < 32; j++) {
-      slot *v = p->slots + j;
-      if (v->off && v->off <= p->clock) {
-        parameter(p, j, 1, 0);
-        v->off = 0;
+    if (p->mobile) {
+      /* Pending releases with equal times retain their insertion order. */
+      for (;;) {
+        int oldest = -1;
+        for (int j = 0; j < p->fm_count + p->wt_count; j++)
+          if (p->slots[j].off && p->slots[j].off <= p->clock &&
+              (oldest < 0 || p->stamp[j] < p->stamp[oldest]))
+            oldest = j;
+        if (oldest < 0)
+          break;
+        release_mobile(p, oldest);
       }
-    }
+    } else
+      for (int j = 0; j < p->fm_count; j++) {
+        slot *v = p->slots + j;
+        if (v->off && v->off <= p->clock) {
+          parameter(p, j, 1, 0);
+          v->off = 0;
+        }
+      }
     while (k < p->count && p->events[k].frame == p->clock)
       perform(p, p->events + k++);
     u32 next = k < p->count ? p->events[k].frame : p->end;
-    for (int j = 0; j < 32; j++) {
+    for (int j = 0; j < p->fm_count + p->wt_count; j++) {
       u32 off = p->slots[j].off;
       if (off && off < next)
         next = off;
@@ -627,7 +1257,8 @@ static int render(player *p, FILE *f) {
       (p->rate == MA3_RATE ? ma3_mix : ma2_mix)(&p->engine, l, r, n);
       if (p->log)
         fprintf(p->log, "0 %u\n", n);
-      if (p->states && fwrite(p->engine.fm, 428, 16, p->states) != 16)
+      if (p->states && fwrite(p->engine.fm, 428, p->fm_count, p->states) !=
+                           (size_t)p->fm_count)
         return 0;
       for (u32 i = 0; i < n; i++) {
         int a[2] = {l[i], r[i]};
@@ -644,8 +1275,12 @@ static int render(player *p, FILE *f) {
     }
     p->clock = next;
   }
-  for (int j = 0; j < 16; j++)
+  for (int j = 0; j < p->fm_count; j++) {
+    if (p->mobile)
+      release_mobile(p, j);
     parameter(p, j, 1, 255);
+  }
+  printf("fm_slots=%d wt_slots=%d ", p->fm_count, p->wt_count);
   printf("pcm=%u extended=%u ", p->triggers, p->extended);
   printf("tracks=%u patches=%u notes=%u custom=%u frames=%u peak=%u clipped=%u "
          "skipped=%u legato=%u\n",
@@ -692,7 +1327,7 @@ int main(int argc, char **argv) {
   free(data);
   if (!ok) {
     fprintf(stderr, "Malformed or unsupported SMAF (requires uncompressed HPS "
-                    "score tracks)\n");
+                    "or Mobile Standard)\n");
     dispose(p);
     return 1;
   }

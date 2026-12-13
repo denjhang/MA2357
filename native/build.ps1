@@ -8,7 +8,7 @@ try {
   }
   & ar rcs libma2357.a ma2.o ma_adpcm.o ma_ports.o
   if ($LASTEXITCODE) { throw "Archive failed" }
-  & gcc @flags hps.c libma2357.a -o ma2render.exe
+  & gcc @flags hps.c libma2357.a -lm -o ma2render.exe
   if ($LASTEXITCODE) { throw "Renderer link failed" }
   & gcc @flags test.c libma2357.a -o test.exe
   if ($LASTEXITCODE) { throw "Test link failed" }

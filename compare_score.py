@@ -16,8 +16,10 @@ def canon(path,native):
             if op==1:
                 op={255:9,0:0,1:1}[int(vals[0])]
                 vals=[]
-            if op==5:vals=vals[:2]
-        if op==7:assert vals==['65536'];continue
+            if op==5:
+                if vals[2]!='65536':d[j].append(((time*10+rate//2)//rate,7,vals[2]))
+                vals=vals[:2]
+        if op==7 and vals==['65536']:continue
         d[j].append(((time*10+rate//2)//rate if native else time,op,*vals))
     return d
 a=canon(sys.argv[1],False)

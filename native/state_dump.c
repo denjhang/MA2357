@@ -9,22 +9,29 @@ static uint32_t word(const uint8_t *s) {
 }
 int main(int argc, char **argv) {
   char *end;
-  if (argc != 3) {
-    fprintf(stderr, "usage: state_dump SNAPSHOT.bin CHANNEL\n");
+  if (argc != 3 && argc != 4) {
+    fprintf(stderr, "usage: state_dump SNAPSHOT.bin CHANNEL [16|32]\n");
     return 2;
   }
+  unsigned slots = 16;
+  if (argc == 4) {
+    long n = strtol(argv[3], &end, 10);
+    if (*end || (n != 16 && n != 32))
+      return 2;
+    slots = (unsigned)n;
+  }
   long ch = strtol(argv[2], &end, 10);
-  if (*end || end == argv[2] || ch < 0 || ch > 15)
+  if (*end || end == argv[2] || ch < 0 || ch >= (long)slots)
     return 2;
   FILE *f = fopen(argv[1], "rb");
   if (!f)
     return 1;
-  uint8_t buf[16 * 428];
+  uint8_t buf[32 * 428];
   size_t n;
   unsigned block = 0;
   puts("block,channel,algorithm,octave,fnum,left,right,op,stage,level,phase,"
        "step");
-  while ((n = fread(buf, 1, sizeof buf, f)) == sizeof buf) {
+  while ((n = fread(buf, 1, 428 * slots, f)) == 428 * slots) {
     const uint8_t *s = buf + 428 * ch;
     for (unsigned i = 0; i < s[4] && i < 4; i++) {
       const uint8_t *o = s + 28 + i * 84;
