@@ -25,3 +25,6 @@
 !/native/README.md
 !/native/corpus*.csv
 !/native/wave_checks.csv
+
+!/accept_ma3.py
+!/native/ma3_acceptance.csv

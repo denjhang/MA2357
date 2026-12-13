@@ -49,6 +49,30 @@ def main():
                 run(cmd+[src,*files],check=True)
                 results.append([x.read_bytes() for x in files])
             assert results[0]==results[1] and any(results[0][0][44:])
+            # Early mono mode on channel 5. The second note finishes first.
+            def overlaps(name, seq, wide):
+                data = bytes([2,0,2,2])+bytes(16)+chunk(b"Mtsq",bytes.fromhex(seq))
+                cnti = chunk(b"CNTI", bytes([0,0x33 if wide else 0x32,1,0,0]))
+                src.write_bytes(chunk(b"MMMD",cnti+chunk(b"MTR"+bytes([5]),data)+bytes(2)))
+                files=[p/f"{name}{model}.{ext}" for ext in ("wav","txt","bin")]
+                run(cmd+[src,*files],check=True,capture_output=True)
+                elapsed=0
+                release=[]
+                cuts=set()
+                for line in files[1].read_text().splitlines():
+                    fields=list(map(int,line.split()[:2]))
+                    if fields[0]==0:
+                        elapsed+=fields[1]
+                        cuts.add(elapsed)
+                    if fields[0]==1 and line.endswith(" 0"):
+                        release.append((fields[1],elapsed))
+                assert files[2].stat().st_size==len(cuts)*428*(32 if wide else 16)
+                return release, cuts
+            mono, cuts=overlaps("mono","00 b5 7e 01 00 95 3c 64 20 08 95 40 64 10 30 ff 2f 00",True)
+            early,late=[(t*4*rate+500)//1000 for t in (24,32)]
+            assert mono==[(0,late)] and early in cuts
+            poly,_=overlaps("poly","00 95 3c 64 18 08 b5 7e 01 00 95 3c 64 18 30 ff 2f 00",False)
+            assert poly==[(1,early),(0,late)]
             mobile(1,packed[:-3])
             assert run(cmd+[src,p/f"bad{model}.wav"],capture_output=True).returncode!=0
             src.write_bytes(chunk(b"MMMD",chunk(b"MTR"+bytes([1]),track)+bytes(2)))
