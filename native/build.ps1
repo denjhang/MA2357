@@ -1,0 +1,21 @@
+$ErrorActionPreference = "Stop"
+Push-Location $PSScriptRoot
+try {
+  $flags = @("-std=c11","-O3","-Wall","-Wextra","-Werror","-pedantic")
+  foreach ($file in @("ma2","ma_adpcm","ma_ports")) {
+    & gcc @flags -c "$file.c" -o "$file.o"
+    if ($LASTEXITCODE) { throw "Compile failed for $file" }
+  }
+  & ar rcs libma2357.a ma2.o ma_adpcm.o ma_ports.o
+  if ($LASTEXITCODE) { throw "Archive failed" }
+  & gcc @flags hps.c libma2357.a -o ma2render.exe
+  if ($LASTEXITCODE) { throw "Renderer link failed" }
+  & gcc @flags test.c libma2357.a -o test.exe
+  if ($LASTEXITCODE) { throw "Test link failed" }
+  & gcc @flags state_dump.c -o state_dump.exe
+  if ($LASTEXITCODE) { throw "State reader link failed" }
+  & .\test.exe
+  if ($LASTEXITCODE) { throw "Native regression failed" }
+} finally {
+  Pop-Location
+}
