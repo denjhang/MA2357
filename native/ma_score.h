@@ -23,4 +23,6 @@ int ma_score(const uint8_t *body, size_t bytes, ma_score_info *info,
  */
 int ma_score_file(const uint8_t *data, size_t bytes, ma_score_info *info,
                   ma_emit emit, void *context, int *crc_ok);
+int ma5_score_window(const uint8_t *data, size_t bytes, uint64_t duration,
+                     uint64_t *start, uint64_t *stop);
 #endif

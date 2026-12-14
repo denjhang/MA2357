@@ -61,3 +61,5 @@
 !/verify_ma5_wt.py
 !/verify_ma5_wt_control.py
 !/verify_ma5_pitch.py
+!/capture_ma5.py
+!/compare_ma5_pcm.py

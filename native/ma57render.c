@@ -41,7 +41,7 @@ typedef struct {
   int model;
   FILE *out;
   unsigned char bypass[VOICES];
-  unsigned wt_scale, stream_scale;
+  unsigned wt_scale, stream_scale, bus_gain;
   uint8_t *input;
   unsigned started;
   ma57_waves waves;
@@ -65,7 +65,7 @@ typedef struct {
   patch bank[MAX_PATCH];
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
       unknown, filters, peak, clipped;
-  uint64_t frame;
+  uint64_t frame, first, limit;
 } player;
 
 static unsigned clamp(unsigned x, unsigned max) { return x > max ? max : x; }
@@ -173,8 +173,8 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
       uint32_t pair[2];
       unsigned pan = p->stream_pan[s - p->clips];
       ma5_gain(pair, 127, level, c->pan, pan < 128, pan >> 2, pan == 128);
-      gain.left = pair[0];
-      gain.right = pair[1];
+      gain.left = (pair[0] * p->bus_gain) >> 15;
+      gain.right = (pair[1] * p->bus_gain) >> 15;
     } else {
       ma2_pcm_gain(&gain, clamp(a, 192), c->pan);
     }
@@ -209,6 +209,8 @@ static void controls(player *p, int j) {
       uint32_t pair[2];
       ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp),
                s->velocity, c->pan, v->v[6], v->v[5], p->bypass[j]);
+      for (int side = 0; side < 2; side++)
+        pair[side] = (pair[side] * p->bus_gain) >> 15;
       memcpy(v->v + 408, pair, 8);
     }
     ma2_pitch(v, key >> 16, key & 65535, ratio);
@@ -297,6 +299,8 @@ static int run(player *p, uint64_t until) {
           ma5_wt_tick(v, n);
           uint32_t gain[2];
           memcpy(gain, v->v + 56, 8);
+          for (int side = 0; side < 2; side++)
+            gain[side] = (gain[side] * p->bus_gain) >> 15;
           for (unsigned i = 0; i < n; i++) {
             int x = p->noise_mode[j - FM]
                         ? ma5_noise_sample(v, &p->wave_noise[j - FM])
@@ -328,8 +332,16 @@ static int run(player *p, uint64_t until) {
 #endif
     mix_streams(p, l, r, n);
     int16_t pcm[128];
-    for (unsigned j = 0; j < 2 * n; j++) {
-      int x = ((j & 1) ? r : l)[j / 2] / 4;
+    unsigned begin = p->frame < p->first ? (unsigned)(p->first - p->frame) : 0;
+    if (begin > n)
+      begin = n;
+    unsigned end = p->frame >= p->limit      ? 0
+                   : p->limit - p->frame < n ? (unsigned)(p->limit - p->frame)
+                                             : n;
+    for (unsigned j = 2 * begin; j < 2 * end; j++) {
+      int x = ((j & 1) ? r : l)[j / 2];
+      if (p->bus_gain == 32768)
+        x /= 4;
       unsigned mag = (unsigned)abs(x);
       if (mag > p->peak)
         p->peak = mag;
@@ -350,7 +362,8 @@ static int run(player *p, uint64_t until) {
                : x < -32768  ? -32768
                              : x;
     }
-    if (p->out && fwrite(pcm, 4, n, p->out) != n)
+    if (p->out && end > begin &&
+        fwrite(pcm + 2 * begin, 4, end - begin, p->out) != end - begin)
       return 1;
     p->frame += n;
   }
@@ -814,10 +827,13 @@ static void header(FILE *fp, unsigned frames) {
   le(fp, frames * 4, 4);
 }
 static int render(int argc, char **argv, int check) {
-  unsigned wt = 4, stream = 1;
+  unsigned wt = 4, stream = 1, measured = 0;
   if (argc >= 4 && !strncmp(argv[1], "--ma5-mix=", 10)) {
     const char *mode = argv[1] + 10;
-    if (!strcmp(mode, "flat"))
+    if (!strcmp(mode, "x86")) {
+      stream = 4;
+      measured = 1;
+    } else if (!strcmp(mode, "flat"))
       wt = 1;
     else if (!strcmp(mode, "both"))
       stream = 4;
@@ -874,6 +890,8 @@ static int render(int argc, char **argv, int check) {
   static player p;
   memset(&p, 0, sizeof p);
   p.model = info.format == 3 ? 7 : 5;
+  /* Captured 0x29=C8, 0x2A=CA and 0x2B=CA. Gain precedes bus shifts. */
+  p.bus_gain = p.model == 5 && measured ? 25031 : 32768;
   p.wt_scale = wt;
   p.stream_scale = p.model == 5 ? stream : 1;
   memset(p.stream_pan, 255, sizeof p.stream_pan);
@@ -900,8 +918,13 @@ static int render(int argc, char **argv, int check) {
   }
   p.input = data;
   streams(&p, data, size);
+  uint64_t first = 0, limit = info.ms;
+  if (p.model == 5 && measured)
+    ma5_score_window(data, size, info.ms, &first, &limit);
+  p.first = first * 48;
+  p.limit = limit * 48;
   if (p.out)
-    header(p.out, (unsigned)info.ms * 48);
+    header(p.out, (unsigned)(p.limit - p.first));
   rc = ma_score_file(data, size, &info, event, &p, NULL);
   if (p.out && ferror(p.out))
     rc = 1;
@@ -915,9 +938,9 @@ static int render(int argc, char **argv, int check) {
   printf("preview MA%d crc=%d frames=%llu fm=%u wt=%u fallback=%u skipped=%u "
          "steals=%u unhandled=%u filter_patches=%u stream_blocks=%u peak=%u "
          "clipped=%u streams=%u inactive_streams=%u\n",
-         p.model, crc, (unsigned long long)p.frame, p.fm_notes, p.wt_notes,
-         p.fallback, p.skipped, p.steals, p.unknown, p.filters, info.stream,
-         p.peak, p.clipped, p.triggers, p.inactive_streams);
+         p.model, crc, (unsigned long long)(p.limit - p.first), p.fm_notes,
+         p.wt_notes, p.fallback, p.skipped, p.steals, p.unknown, p.filters,
+         info.stream, p.peak, p.clipped, p.triggers, p.inactive_streams);
   if (rc || !p.peak || p.frame != info.ms * 48) {
     if (!check)
       remove(argv[2]);

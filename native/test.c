@@ -15,6 +15,23 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  uint8_t cue[66] = {'M', 'M', 'M', 'D', 0,   0,   0,   58,  'O', 'P', 'D', 'A',
+                     0,   0,   0,   20,  'P', 'r', 'o', 5,   0,   0,   0,   12,
+                     0,   0,   0,   0,   0,   0,   1,   244, 0,   0,   2,   88,
+                     'M', 'T', 'R', 6,   0,   0,   0,   20,  2,   0,   2,   2};
+  uint64_t first, limit;
+  CHECK(ma5_score_window(cue, sizeof cue, 2500, &first, &limit));
+  CHECK(first == 2000 && limit == 2400);
+  for (size_t i = 0; i < sizeof cue; i++) {
+    CHECK(!ma5_score_window(cue, i, 2500, &first, &limit));
+    CHECK(first == 0 && limit == 2500);
+  }
+  CHECK(!ma5_score_window(cue, sizeof cue, 2300, &first, &limit));
+  cue[23] = 13;
+  CHECK(!ma5_score_window(cue, sizeof cue, 2500, &first, &limit));
+  cue[23] = 12;
+  cue[44] = 3;
+  CHECK(!ma5_score_window(cue, sizeof cue, 2500, &first, &limit));
   static ma5_bus b;
   ma5_bus_reset(&b);
   const uint8_t bytes[] = {0, 0, 1, 0x82, 0xab, 0xcd};

@@ -187,3 +187,62 @@ int ma_score_file(const uint8_t *data, size_t bytes, ma_score_info *info,
     return -19;
   return ma_score(track, len, info, emit, context);
 }
+
+/* Optional OPDA/Pro05 cue pair, in the track's duration timebase.
+   Fall back to the full score if the record is ambiguous or malformed. */
+int ma5_score_window(const uint8_t *data, size_t bytes, uint64_t duration,
+                     uint64_t *start, uint64_t *stop) {
+  if (!start || !stop)
+    return 0;
+  *start = 0;
+  *stop = duration;
+  if (!data || bytes < 10 || memcmp(data, "MMMD", 4))
+    return 0;
+  size_t size = be32(data + 4);
+  if (size < 2 || size > bytes - 8)
+    return 0;
+  const uint8_t *cue = NULL;
+  unsigned tick = 0;
+  for (size_t pos = 8; pos < size + 6;) {
+    if (size + 6 - pos < 8)
+      return 0;
+    size_t len = be32(data + pos + 4);
+    const uint8_t *tag = data + pos;
+    pos += 8;
+    if (len > size + 6 - pos)
+      return 0;
+    if (!memcmp(tag, "MTR", 3)) {
+      if (tick || len < 20 || data[pos] != 2)
+        return 0;
+      tick = unit(data[pos + 2]);
+      if (!tick)
+        return 0;
+    }
+    if (!memcmp(tag, "OPDA", 4)) {
+      size_t end = pos + len;
+      for (size_t i = pos; i < end;) {
+        if (end - i < 8)
+          return 0;
+        size_t n = be32(data + i + 4);
+        if (n > end - i - 8)
+          return 0;
+        if (!memcmp(data + i, "Pro\x05", 4)) {
+          if (cue || n != 12 || be32(data + i + 8) != 0)
+            return 0;
+          cue = data + i + 12;
+        }
+        i += 8 + n;
+      }
+    }
+    pos += len;
+  }
+  if (!cue || !tick)
+    return 0;
+  uint64_t first = (uint64_t)be32(cue) * tick,
+           last = (uint64_t)be32(cue + 4) * tick;
+  if (first >= last || last > duration)
+    return 0;
+  *start = first;
+  *stop = last;
+  return 1;
+}
