@@ -109,6 +109,32 @@ def check_tables(dm, dll_root):
         print("21 drum mappings, loop/end, envelope, rates and seven ROM prefixes match")
 
 
+def check_editor(path):
+    import pefile
+    pe = pefile.PE(str(path))
+    labels = {}
+    for resource in pe.DIRECTORY_ENTRY_RESOURCE.entries:
+        if resource.id != 6:
+            continue
+        for block in resource.directory.entries:
+            if block.id not in (83, 84, 85):
+                continue
+            for lang in block.directory.entries:
+                addr = lang.data.struct.OffsetToData
+                for i in range(16):
+                    length = pe.get_word_at_rva(addr) * 2
+                    addr += 2
+                    rid = (block.id - 1) * 16 + i
+                    if 1321 <= rid <= 1350 and length:
+                        labels[rid] = pe.get_data(addr, length).decode("utf-16le")
+                    addr += length
+    require(set(labels) == set(range(1321, 1351)) - {1323}, "MA7 editor string IDs")
+    doc = Path(__file__).with_name("FEATURES.md").read_text(encoding="utf8")
+    for rid, label in labels.items():
+        require(f"| {rid} | {label} |" in doc, f"editor label {rid}")
+    print("29 MA7 editor labels match (resource IDs only, not wave ID assignments)")
+
+
 def check_banks(root):
     hv = []
     for mode in ("16", "32"):
@@ -129,6 +155,10 @@ def check_banks(root):
                 require(a[i+3:i+8] == b[i+19:i+24] and a[i+24:j] == b[i+24:j],
                         f"VM3/VM5 voice mismatch at {suffix} offset {i}")
                 msb, lsb, pc, note, kind = b[i+19:i+24]
+                if msb == 125:
+                    wt_keys = (31, 33, 35, 36, 38, 40, 41, 42, 43, 44, 45,
+                               46, 47, 48, 49, 50, 51, 52, 55, 57, 59)
+                    require(kind == int(pc != 1 and note in wt_keys), "drum routing")
                 require(msb in (124, 125) and (kind, length) in ((0, 36), (1, 21)), suffix)
                 keys.add((msb, lsb, pc) if msb == 124 else (msb, pc, note))
                 counts[msb, kind] += 1
@@ -166,7 +196,10 @@ if __name__ == "__main__":
     parser.add_argument("--ma2play", type=Path, help="local DMPlayer ma2play directory")
     parser.add_argument("--banks", type=Path, help="directory with eight DefMA3/DefMA5 files")
     parser.add_argument("--dll-root", type=Path, help="optional local DLL archive, requires pefile")
+    parser.add_argument("--editor", type=Path, help="local MA7VoiceEdit.DLL, requires pefile")
     args = parser.parse_args()
     check_tables(args.ma2play, args.dll_root)
     if args.banks:
         check_banks(args.banks)
+    if args.editor:
+        check_editor(args.editor)
