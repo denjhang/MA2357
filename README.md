@@ -4,7 +4,7 @@
 
 [下载发布版](https://github.com/denjhang/MA2357/releases/latest) · [接口和状态布局](native/README.md) · [黑盒逆向实录](METHOD.md) · [版本记录](CHANGELOG.md)
 
-[MA-5、MA-7 模块和跨平台验证](MA57.md) 记录了当前独立测试范围。两代暂未提供整曲渲染。
+**[MA1、MA2、MA3、MA5、MA7 特性与实现一览](FEATURES.md)** 汇总当前源码的功能、使用方法和验收边界。MA1 走 MA2 或 MA3 兼容路径。MA5 和 MA7 可用 `ma57render` 预览整曲，详见 [模块与跨平台验证](MA57.md)。
 
 ## 快速开始
 
@@ -38,7 +38,7 @@ cd ..
 python3 smoke.py
 ```
 
-## v0.2.2 验证范围
+## v0.2.2 历史验证范围
 
 新增 [3onjme 曲库清点、变体筛选与抽样回归](ARCHIVE.md)。MA‑1 旧格式用 MA‑2 和 MA‑3 两套原版播放路径对照。以下为原有回归集，曲库抽样单独统计。
 
@@ -49,7 +49,7 @@ python3 smoke.py
 | MA‑5 | ADPCM、环形缓存和部分端口 | 4096 次缓存检查、2048 对端口操作 |
 | MA‑7 | ADPCM、部分寄存器和 FIFO | 4096 次解码检查、8192 次端口写入 |
 
-查看 [MA‑2 指令](native/corpus.csv)、[MA‑3 指令](native/corpus3.csv) 与 [整曲 SHA‑256](native/wave_checks.csv)。支持范围以样本和接口为准。尚未完整实现所有 SMAF 格式、效果器、循环、控制器和 MA‑5/7 的整曲合成。MA‑3 的 HPS 结果不代表已支持所有原生 MA‑3 文件。
+查看 [MA‑2 指令](native/corpus.csv)、[MA‑3 指令](native/corpus3.csv) 与 [整曲 SHA‑256](native/wave_checks.csv)。此表保留发布时的范围。后续 MA5 和 MA7 进展见[当前实现一览](FEATURES.md)。MA‑3 的 HPS 结果不代表已支持所有原生 MA‑3 文件。
 
 仓库不包含原始 DLL、反编译工程或曲库。native/tables.inc 包含从参考软件提取的波形、采样、音色及数值表。相关数据的权利归原权利人，仓库未授予第三方素材的再授权。项目与 Yamaha 无隶属关系。
 

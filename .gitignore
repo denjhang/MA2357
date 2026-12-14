@@ -2,6 +2,7 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/FEATURES.md
 !/METHOD.md
 !/CHANGELOG.md
 !/requirements.txt
