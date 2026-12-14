@@ -2,14 +2,16 @@ $ErrorActionPreference = "Stop"
 Push-Location $PSScriptRoot
 try {
   $flags = @("-std=c11","-O3","-Wall","-Wextra","-Werror","-pedantic")
-  foreach ($file in @("ma2","ma_adpcm","ma_ports","ma5_voice","ma_spatial","ma7_fm","ma_score")) {
+  foreach ($file in @("ma2","ma_adpcm","ma_ports","ma5_voice","ma_spatial","ma7_fm","ma_score","ma57_tone")) {
     & gcc @flags -c "$file.c" -o "$file.o"
     if ($LASTEXITCODE) { throw "Compile failed for $file" }
   }
-  & ar rcs libma2357.a ma2.o ma_adpcm.o ma_ports.o ma5_voice.o ma_spatial.o ma7_fm.o ma_score.o
+  & ar rcs libma2357.a ma2.o ma_adpcm.o ma_ports.o ma5_voice.o ma_spatial.o ma7_fm.o ma_score.o ma57_tone.o
   if ($LASTEXITCODE) { throw "Archive failed" }
   & gcc @flags hps.c libma2357.a -lm -o ma2render.exe
   if ($LASTEXITCODE) { throw "Renderer link failed" }
+  & gcc @flags ma57render.c libma2357.a -lm -o ma57render.exe
+  if ($LASTEXITCODE) { throw "MA5/7 renderer link failed" }
   & gcc @flags test.c libma2357.a -o test.exe
   if ($LASTEXITCODE) { throw "Test link failed" }
   & gcc @flags state_dump.c -o state_dump.exe

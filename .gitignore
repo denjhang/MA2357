@@ -45,3 +45,5 @@
 !/verify_ma7_versions.py
 !/verify_ma7_patch.py
 !/ma7_x86.py
+!/verify_waves57.py
+!/bench57.py

@@ -1,0 +1,614 @@
+/* Experimental 48 kHz software renderer. Score parsing and the FM kernels
+   are separate from the provisional voice allocator and mix law. */
+#include "ma57_tone.h"
+#include "ma_adpcm.h"
+#include "ma_score.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  int16_t *pcm;
+  unsigned frames, rate, channels;
+} clip;
+typedef struct {
+  clip *source;
+  uint64_t begin, end;
+  unsigned ch, velocity;
+} playback;
+enum { RATE = 48000, FM = 64, WT = 32, VOICES = FM + WT, MAX_PATCH = 1024 };
+typedef struct {
+  uint8_t msb, lsb, bank, sub, program, vol, exp, pan, mod, pedal, bend_range,
+      rpn1, rpn2;
+  unsigned bend;
+} channel;
+typedef struct {
+  uint8_t bank, sub, program, note, type, format, base;
+  const uint8_t *payload;
+  size_t size;
+} patch;
+typedef struct {
+  int active, released;
+  unsigned channel, note, velocity, key;
+  uint64_t start, off;
+} slot;
+typedef struct {
+  int16_t *p;
+  size_t n;
+} sample;
+typedef struct {
+  int model;
+  FILE *out;
+  ma57_waves waves;
+  ma57_tone fm[FM];
+  ma2 wt[WT / 8];
+  channel ch[32];
+  slot slots[VOICES];
+  sample samples[157];
+  clip clips[256];
+  playback stream[4];
+  unsigned triggers;
+  patch bank[MAX_PATCH];
+  unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
+      unknown, filters, peak, clipped;
+  uint64_t frame;
+} player;
+
+static unsigned clamp(unsigned x, unsigned max) { return x > max ? max : x; }
+static unsigned be32(const uint8_t *p) {
+  return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | p[2] << 8 | p[3];
+}
+static int decode_clip(clip *s, const uint8_t *p, size_t n) {
+  if (n <= 3 || s->pcm)
+    return 0;
+  unsigned type = p[0] & 127;
+  s->channels = (p[0] & 128) ? 2 : 1;
+  s->rate = p[1] * 256 + p[2];
+  if (!s->rate)
+    return 0;
+  n -= 3;
+  p += 3;
+  unsigned count;
+  switch (type) {
+  case 0x20:
+  case 0x28:
+    count = (unsigned)n * 2;
+    break;
+  case 0x01:
+  case 0x11:
+  case 9:
+    count = (unsigned)n;
+    break;
+  case 3:
+    count = (unsigned)n / 2;
+    break;
+  default:
+    return 0;
+  }
+  s->frames = count / s->channels;
+  if (!s->frames)
+    return 0;
+  s->pcm = malloc(count * sizeof(int16_t));
+  if (!s->pcm)
+    return 0;
+  ma_adpcm state[2] = {MA_ADPCM_INIT, MA_ADPCM_INIT};
+  for (unsigned j = 0; j < count; j++) {
+    if (type == 0x20 || type == 0x28)
+      s->pcm[j] =
+          ma_adpcm_step(&state[j % s->channels], p[j / 2] >> (4 * (j & 1)));
+    else if (type == 3)
+      s->pcm[j] = (int16_t)(p[2 * j] | p[2 * j + 1] << 8);
+    else
+      s->pcm[j] = (int16_t)(((int)p[j] - (type == 17    ? 128
+                                          : p[j] >= 128 ? 256
+                                                        : 0)) *
+                            256);
+  }
+  return 1;
+}
+
+static void streams(player *p, const uint8_t *data, size_t size) {
+  /* The outer file was validated before this pass. */
+  for (size_t i = 8; i + 8 <= size;) {
+    size_t n = be32(data + i + 4);
+    if (n > size - i - 8)
+      return;
+    if (!memcmp(data + i, "MTR", 3)) {
+      const uint8_t *body = data + i + 8;
+      for (size_t j = body[0] == 3 ? 36 : 20; j + 8 <= n;) {
+        size_t len = be32(body + j + 4);
+        if (len > n - j - 8)
+          return;
+        if (!memcmp(body + j, "Mtsp", 4)) {
+          const uint8_t *q = body + j + 8;
+          for (size_t k = 0; k + 8 <= len;) {
+            size_t bytes = be32(q + k + 4);
+            if (bytes > len - k - 8) {
+              p->unknown++;
+              break;
+            }
+            if (memcmp(q + k, "Mwa", 3) ||
+                !decode_clip(p->clips + q[k + 3], q + k + 8, bytes))
+              p->unknown++;
+            k += 8 + bytes;
+          }
+        }
+        j += 8 + len;
+      }
+    }
+    i += 8 + n;
+  }
+}
+static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
+  for (int j = 0; j < 4; j++) {
+    playback *v = p->stream + j;
+    clip *s = v->source;
+    if (!s || p->frame >= v->end)
+      continue;
+    channel *c = &p->ch[v->ch];
+    unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
+                 ma2_attenuation(p->master) + ma2_attenuation(v->velocity);
+    ma2_pcm gain = {0};
+    ma2_pcm_gain(&gain, clamp(a, 192), c->pan);
+    for (unsigned k = 0; k < n && p->frame + k < v->end; k++) {
+      uint64_t idx = (p->frame + k - v->begin) * s->rate / RATE;
+      if (idx >= s->frames) {
+        v->source = NULL;
+        break;
+      }
+      const int16_t *src = s->pcm + idx * s->channels;
+      l[k] += ((int64_t)src[0] * gain.left) >> 15;
+      r[k] += ((int64_t)src[s->channels - 1] * gain.right) >> 15;
+    }
+  }
+}
+
+static void controls(player *p, int j) {
+  slot *s = p->slots + j;
+  channel *c = p->ch + s->channel;
+  unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
+               ma2_attenuation(p->master) + ma2_attenuation(s->velocity);
+  a = clamp(a, 192);
+  unsigned ratio = (unsigned)llround(
+      65536.0 * exp2(((int)c->bend - 8192) * c->bend_range / 98304.0));
+  if (j < FM) {
+    ma2_fm *v = &p->fm[j].control;
+    unsigned key = ma2_note(s->key);
+    ma2_volume(v, a);
+    ma2_pan(v, c->pan);
+    ma2_pitch(v, key >> 16, key & 65535, ratio);
+    ma2_vibrato(v, c->mod);
+    ma2_sustain(v, c->pedal);
+  } else {
+    ma2_wt *v = &p->wt[(j - FM) / 8].wt[j % 8];
+    ma2_wt_volume(v, a);
+    ma2_wt_pan(v, c->pan);
+    ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
+                 ratio);
+    ma2_wt_vibrato(v, c->mod);
+    ma2_wt_sustain(v, c->pedal);
+  }
+}
+static void release(player *p, int j) {
+  slot *s = p->slots + j;
+  if (!s->active || s->released)
+    return;
+  s->released = 1;
+  if (j < FM)
+    ma2_key(&p->fm[j].control, 0);
+  else
+    ma2_wt_key(&p->wt[(j - FM) / 8].wt[j % 8], 0);
+}
+static int run(player *p, uint64_t until) {
+  if (until > 3600ull * RATE)
+    return 1;
+  while (p->frame < until) {
+    unsigned n = (unsigned)(until - p->frame);
+    if (n > 64)
+      n = 64;
+    for (int j = 0; j < VOICES; j++) {
+      slot *s = p->slots + j;
+      if (!s->active || s->released)
+        continue;
+      if (s->off <= p->frame) {
+        if (!p->ch[s->channel].pedal)
+          release(p, j);
+      } else if (s->off - p->frame < n)
+        n = (unsigned)(s->off - p->frame);
+    }
+    int32_t l[64] = {0}, r[64] = {0};
+    for (int j = 0; j < VOICES; j++) {
+      slot *s = p->slots + j;
+      if (!s->active)
+        continue;
+      if (j < FM) {
+        ma57_tone *t = p->fm + j;
+        ma57_mix_fm(t, &p->waves, p->model, l, r, n);
+        int alive = 0;
+        for (int k = 0; k < 4; k++)
+          alive |= t->fm.op[k].stage;
+        if (!alive)
+          s->active = 0;
+      } else {
+        ma2 *m = &p->wt[(j - FM) / 8];
+        ma2_wt *v = m->wt + j % 8;
+        ma3_wt_tick(v, n);
+        ma2_wt_add(v, m->samples[j % 8], l, r, n);
+        if (!v->v[104])
+          s->active = 0;
+      }
+    }
+    mix_streams(p, l, r, n);
+    int16_t pcm[128];
+    for (unsigned j = 0; j < 2 * n; j++) {
+      int x = ((j & 1) ? r : l)[j / 2] / 4;
+      unsigned mag = (unsigned)abs(x);
+      if (mag > p->peak)
+        p->peak = mag;
+      if (x > 32767 || x < -32768)
+        p->clipped++;
+      pcm[j] = x > 32767 ? 32767 : x < -32768 ? -32768 : x;
+    }
+    if (fwrite(pcm, 4, n, p->out) != n)
+      return 1;
+    p->frame += n;
+  }
+  return 0;
+}
+static int allocate(player *p, int wave) {
+  int first = wave ? FM : 0, last = wave ? VOICES : p->model == 7 ? FM : 32;
+  int best = first;
+  for (int j = first; j < last; j++) {
+    slot *s = p->slots + j, *b = p->slots + best;
+    if (!s->active)
+      return j;
+    if (s->released > b->released ||
+        (s->released == b->released && s->start < b->start))
+      best = j;
+  }
+  if (!p->slots[best].released)
+    p->steals++;
+  return best;
+}
+static int exclusive(player *p, const ma_event *e) {
+  const uint8_t *v = e->data;
+  size_t n = e->length;
+  if (n < 7 || v[0] != 67 || v[1] != 121 || v[3] != 127 ||
+      (v[2] != 7 && v[2] != 8)) {
+    p->unknown++;
+    return 0;
+  }
+  int m7 = v[2] == 8;
+  unsigned cmd = v[4];
+  if (cmd == (m7 ? 32u : 0u)) {
+    p->master = v[5] & 127;
+    for (int j = 0; j < VOICES; j++)
+      if (p->slots[j].active)
+        controls(p, j);
+  } else if (cmd == (m7 ? 35u : 3u) && n > 8 && v[5] < 128 && v[6] < 5) {
+    sample *s = p->samples + v[5];
+    if (s->p || n > 131080) {
+      p->unknown++;
+      return 0;
+    }
+    s->p = calloc(65536, sizeof *s->p);
+    if (!s->p)
+      return 1;
+    s->n = ma2_decode(v[6], v + 7, n - 8, s->p, 65535);
+    if (!s->n)
+      p->unknown++;
+  } else if (cmd == (m7 ? 33u : 1u) && n > 12) {
+    if (p->count == MAX_PATCH)
+      return 1;
+    unsigned off = m7 ? 11 : 10;
+    uint8_t type = v[off - 1];
+    if (type > (m7 ? 7 : 3)) {
+      p->unknown++;
+      return 0;
+    }
+    if (type >= 2)
+      p->filters++;
+    if (type >= 2 && !m7)
+      off += 27;
+    if (n <= off + 1) {
+      p->unknown++;
+      return 0;
+    }
+    patch *t = &p->bank[p->count++];
+    *t = (patch){v[5], v[6],   v[7],    v[8],       type,
+                 v[2], v[off], v + off, n - off - 1};
+  } else if (cmd != (m7 ? 34u : 7u))
+    p->unknown++;
+  return 0;
+}
+static unsigned char rom7[65536];
+static int have_rom;
+static size_t rom_sample(unsigned id, int16_t *out) {
+  static const unsigned offsets[] = {
+      0x301c, 0x2a4e, 0x31f2, 0x38d6, 0x3b42, 0x4cae, 0x41c0, 0xd4b4,
+      0xdc74, 0xcbf2, 0xdf52, 0xe240, 0xd17e, 0xe686, 0xe81a, 0xe9e4,
+      0xeb92, 0xef8c, 0xf790, 0xfb84, 0xfd76, 0xf55c, 0x560e, 0x637e,
+      0x74aa, 0x8646, 0x95b6, 0xa814, 0xbbca};
+  unsigned begin = offsets[id - 128], end = sizeof rom7;
+  for (unsigned i = 0; i < sizeof offsets / sizeof *offsets; i++)
+    if (offsets[i] > begin && offsets[i] < end)
+      end = offsets[i];
+  return ma2_decode(0, rom7 + begin, end - begin, out, 65535);
+}
+static int note(player *p, const ma_event *e) {
+  unsigned ch = e->channel, note = e->a;
+  channel *c = &p->ch[ch];
+  const patch *t = NULL;
+  int drum = c->bank == 125 || (c->bank == 0 && ch == 9);
+  for (unsigned i = p->count; i; i--) {
+    const patch *v = &p->bank[i - 1];
+    if (v->bank == c->bank && v->sub == c->sub && v->program == c->program &&
+        (drum ? note == v->note
+              : v->format != 8 || !(v->note & 128) ||
+                    (note >= (v->note & 127) && note <= v->payload[-2]))) {
+      t = v;
+      break;
+    }
+  }
+  if (drum && !t && p->clips[note + 1].pcm) {
+    int j = 0;
+    for (int i = 1; i < 4; i++)
+      if (!p->stream[i].source || p->stream[i].end < p->stream[j].end)
+        j = i;
+    p->stream[j] = (playback){&p->clips[note + 1], p->frame,
+                              p->frame + 48ull * e->gate, ch, e->b};
+    p->triggers++;
+    return 1;
+  }
+  unsigned kind = 0, key = note;
+  const uint8_t *fallback = NULL;
+  if (!t) {
+    fallback =
+        drum ? ma2_percussion(note, &kind, &key) : ma2_preset(c->program);
+    if (!fallback)
+      return 0;
+    p->fallback++;
+  } else {
+    kind = t->type & 1;
+    if (drum)
+      key = t->base & 127;
+  }
+  int j = allocate(p, kind);
+  if (kind) {
+    uint8_t wt[40];
+    const uint8_t *v = fallback;
+    if (t) {
+      const uint8_t *src = t->payload;
+      int m7 = t->format == 8;
+      if (t->size < (size_t)(16 + m7))
+        return 0;
+      unsigned hz = src[0] * 256u + src[1];
+      uint8_t tmp[14];
+      memcpy(tmp, src + 2, 7);
+      memcpy(tmp + 7, src + 9 + m7, 7);
+      tmp[13] = src[t->size - 1];
+      if (ma2_unpack_wt(wt, tmp, 14, (hz * 1024 + 24000) / 48000))
+        return 0;
+      v = wt;
+    }
+    unsigned id = v[32];
+    if (id >= 157)
+      return 0;
+    sample *s = p->samples + id;
+    if (id >= 128 && !s->p) {
+      s->p = calloc(65536, sizeof *s->p);
+      if (!s->p)
+        return 0;
+      s->n = have_rom && p->model == 7 ? rom_sample(id, s->p)
+             : id < 135                ? ma2_drum(id, s->p, 65535)
+                                       : 0;
+    }
+    if (!s->n)
+      return 0;
+    ma2 *m = &p->wt[(j - FM) / 8];
+    memset(m->wt + j % 8, 0, sizeof(ma2_wt));
+    if (ma2_wt_voice(m, j % 8, v, 40, s->p, s->n + 1))
+      return 0;
+    key = drum ? 60 : note;
+    ma2_wt_key(m->wt + j % 8, 1);
+    p->wt_notes++;
+  } else {
+    ma57_tone voice;
+    if (!ma57_load_fm(&voice, t ? t->payload + 1 : fallback,
+                      t ? t->size - 1 : 81, t ? t->format : 0))
+      return 0;
+    p->fm[j] = voice;
+    ma2_key(&p->fm[j].control, 1);
+    p->fm_notes++;
+  }
+  p->slots[j] =
+      (slot){1, 0, ch, note, e->b, key, p->frame, p->frame + 48ull * e->gate};
+  controls(p, j);
+  return 1;
+}
+static int event(void *ctx, const ma_event *e) {
+  player *p = ctx;
+  if (run(p, e->ms * 48))
+    return 1;
+  unsigned ch = e->channel;
+  channel *c = &p->ch[ch];
+  switch (e->status >> 4) {
+  case 15:
+    return e->status == 240 ? exclusive(p, e) : 0;
+  case 8:
+  case 9:
+    if (e->b && e->gate && !note(p, e))
+      p->skipped++;
+    return 0;
+  case 12:
+    c->bank = c->msb;
+    c->sub = c->lsb;
+    c->program = e->a;
+    return 0;
+  case 14:
+    c->bend = e->a + 128 * e->b;
+    break;
+  case 11:
+    switch (e->a) {
+    case 0:
+      c->msb = e->b;
+      return 0;
+    case 32:
+      c->lsb = e->b;
+      return 0;
+    case 1:
+      c->mod = e->b >> 5;
+      break;
+    case 7:
+      c->vol = e->b;
+      break;
+    case 10:
+      c->pan = e->b;
+      break;
+    case 11:
+      c->exp = e->b;
+      break;
+    case 64:
+      c->pedal = e->b >= 64;
+      break;
+    case 100:
+      c->rpn1 = e->b;
+      return 0;
+    case 101:
+      c->rpn2 = e->b;
+      return 0;
+    case 6:
+      if (!c->rpn1 && !c->rpn2)
+        c->bend_range = clamp(e->b, 24);
+      break;
+    case 120:
+    case 123:
+      for (int i = 0; i < VOICES; i++)
+        if (p->slots[i].channel == ch) {
+          if (e->a == 120)
+            p->slots[i].active = 0;
+          else
+            release(p, i);
+        }
+      return 0;
+    default:
+      p->unknown++;
+      return 0;
+    }
+    break;
+  default:
+    p->unknown++;
+    return 0;
+  }
+  for (int j = 0; j < VOICES; j++)
+    if (p->slots[j].active && p->slots[j].channel == ch)
+      controls(p, j);
+  return 0;
+}
+static void le(FILE *fp, unsigned x, unsigned n) {
+  for (unsigned i = 0; i < n; i++)
+    fputc((x >> (8 * i)) & 255, fp);
+}
+static void header(FILE *fp, unsigned frames) {
+  fwrite("RIFF", 1, 4, fp);
+  le(fp, 36 + 4 * frames, 4);
+  fwrite("WAVEfmt ", 1, 8, fp);
+  le(fp, 16, 4);
+  le(fp, 1, 2);
+  le(fp, 2, 2);
+  le(fp, RATE, 4);
+  le(fp, 4 * RATE, 4);
+  le(fp, 4, 2);
+  le(fp, 16, 2);
+  fwrite("data", 1, 4, fp);
+  le(fp, frames * 4, 4);
+}
+int main(int argc, char **argv) {
+  if (argc == 4) {
+    FILE *f = fopen(argv[3], "rb");
+    if (!f)
+      return 2;
+    have_rom = fread(rom7, 1, sizeof rom7, f) == sizeof rom7 &&
+               fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (!have_rom)
+      return 2;
+  }
+  if (argc != 3 && argc != 4) {
+    fprintf(stderr,
+            "usage: ma57render INPUT.mmf NEW.wav [ROM7.bin] (experimental)\n");
+    return 2;
+  }
+  FILE *in = fopen(argv[1], "rb");
+  if (!in) {
+    perror("input");
+    return 2;
+  }
+  if (fseek(in, 0, SEEK_END)) {
+    fclose(in);
+    return 2;
+  }
+  long size = ftell(in);
+  rewind(in);
+  if (size <= 0 || size > 16777216) {
+    fclose(in);
+    return 2;
+  }
+  uint8_t *data = malloc((size_t)size);
+  if (!data || fread(data, 1, size, in) != (size_t)size) {
+    free(data);
+    fclose(in);
+    return 2;
+  }
+  fclose(in);
+  ma_score_info info;
+  int crc = 0;
+  int rc = ma_score_file(data, size, &info, NULL, NULL, &crc);
+  if (rc || info.ms > 3600000 || info.events > 1000000) {
+    fprintf(stderr, "unsupported score rc=%d offset=%u\n", rc, info.offset);
+    free(data);
+    return 2;
+  }
+  static player p;
+  p.model = info.format == 3 ? 7 : 5;
+  p.master = 127;
+  for (int i = 0; i < 32; i++)
+    p.ch[i] = (channel){.vol = 100,
+                        .exp = 127,
+                        .pan = 64,
+                        .bend_range = 2,
+                        .bend = 8192,
+                        .rpn1 = 127,
+                        .rpn2 = 127};
+  ma57_init_waves(&p.waves, p.model);
+  p.out = fopen(argv[2], "wbx");
+  if (!p.out) {
+    perror("output");
+    free(data);
+    return 2;
+  }
+  streams(&p, data, size);
+  header(p.out, (unsigned)info.ms * 48);
+  rc = ma_score_file(data, size, &info, event, &p, NULL);
+  if (ferror(p.out))
+    rc = 1;
+  if (fclose(p.out))
+    rc = 1;
+  for (unsigned i = 0; i < 157; i++)
+    free(p.samples[i].p);
+  for (int i = 0; i < 256; i++)
+    free(p.clips[i].pcm);
+  free(data);
+  printf("preview MA%d crc=%d frames=%llu fm=%u wt=%u fallback=%u skipped=%u "
+         "steals=%u unhandled=%u filter_patches=%u stream_blocks=%u peak=%u "
+         "clipped=%u streams=%u\n",
+         p.model, crc, (unsigned long long)p.frame, p.fm_notes, p.wt_notes,
+         p.fallback, p.skipped, p.steals, p.unknown, p.filters, info.stream,
+         p.peak, p.clipped, p.triggers);
+  if (rc || !p.peak || p.frame != info.ms * 48) {
+    remove(argv[2]);
+    return 1;
+  }
+  return 0;
+}
