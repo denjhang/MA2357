@@ -3,6 +3,7 @@
 !/.gitattributes
 !/README.md
 !/FEATURES.md
+!/verify_voice_inventory.py
 !/METHOD.md
 !/CHANGELOG.md
 !/requirements.txt
