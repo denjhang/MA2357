@@ -796,8 +796,8 @@ static int note(player *p, const ma_event *e) {
       if (!s->active || s->off <= p->frame || s->channel != ch)
         continue;
       if (s->note == note) {
-        /* The pending drum key-off retains its FIFO position on retrigger. */
-        if (kind && drum)
+        /* FM and WT drums preserve the pending release on retrigger. */
+        if (drum)
           queued_off = s->off;
         j = i;
         break;

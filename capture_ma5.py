@@ -135,21 +135,29 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("song", type=Path)
     p.add_argument("seconds", type=int, nargs="?", metavar="SECONDS")
-    p.add_argument(
+    lengths = p.add_mutually_exclusive_group()
+    lengths.add_argument(
         "--match",
         type=Path,
-        help="Capture whole 20 ms blocks within this reference-mode WAV duration",
+        help="Capture only whole 20 ms blocks within this WAV (prefix comparison)",
+    )
+    lengths.add_argument(
+        "--cover",
+        type=Path,
+        help="Capture enough 20 ms blocks to cover this reference-mode WAV",
     )
     p.add_argument("--buses", action="store_true")
     args = p.parse_args()
-    if (args.seconds is None) == (args.match is None):
-        p.error("Specify seconds or --match WAV")
-    if args.match:
-        with wave.open(str(args.match), "rb") as w:
+    target = args.match or args.cover
+    if (args.seconds is None) == (target is None):
+        p.error("Specify seconds, --match WAV or --cover WAV")
+    if target:
+        with wave.open(str(target), "rb") as w:
             if w.getframerate() != 48000:
                 p.error("Expected a 48 kHz WAV")
-            blocks, tail = divmod(w.getnframes(), 960)
-            print("Frames outside whole capture blocks", tail)
+            frames = w.getnframes()
+            blocks = (frames + (959 if args.cover else 0)) // 960
+            print("Reference frames minus WAV frames", blocks * 960 - frames)
     else:
         blocks = args.seconds * 50
     if not 1 <= blocks <= 180000:

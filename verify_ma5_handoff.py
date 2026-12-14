@@ -1,4 +1,4 @@
-"""Check MA5 FM and dry buses against six original x86 captures."""
+"""Check MA5 FM and dry buses against seven original x86 captures."""
 
 import argparse
 import hashlib
@@ -9,6 +9,11 @@ import tempfile
 
 
 CAPTURES = {
+    "e05b4e0a82063390bb431be7ab72f56e721422a8bd69f1079262a4f8a657b05e": (
+        96000,
+        "75c9150c94d661361fca80f80ccfc298d330b269393ab69703107410a1d04238",
+        "c6aa93cc564e1bd0e30d853433ac18e8c98435a8c596cb86a7f83ab47f2eddc9",
+    ),
     "ceb1ef02e31b32c4d943497cb7868ffff3e76f0974c5edb3eb4e0ab2a96c77b1": (
         96000,
         "bcc2eaccaf46ac5822b5f675b8ff8c884423849739492f420675e56979d30fdb",

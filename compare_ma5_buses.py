@@ -24,14 +24,23 @@ def stats(x, y):
     )
 
 
-def check(folder, trace, wav=None):
+def check(folder, trace, wav=None, full_score=False):
     pcm = load(folder / "ma5u_test.wav")
     fm = read(folder / "fm.s32", 2)
     dry = read(folder / "dry.s32", 2)
     model = read(trace, 4)
-    n = len(pcm)
-    if not n or len(fm) != n or len(dry) != n or len(model) < n:
+    captured = len(pcm)
+    if not captured or len(fm) != captured or len(dry) != captured:
         raise ValueError("Incomplete or inconsistent bus capture")
+    if full_score:
+        n = len(model)
+        if not n or captured != (n + 959) // 960 * 960:
+            raise ValueError("Expected the full model duration rounded up to 20 ms")
+        fm, dry, pcm = fm[:n], dry[:n], pcm[:n]
+    else:
+        n = captured
+        if len(model) < n:
+            raise ValueError("Model shorter than capture, use --full-score for --cover")
     m = model[:n]
     output = (np.clip(dry, -32767, 32767) * 32767) >> 15
     zero_blocks = np.flatnonzero(
@@ -39,6 +48,7 @@ def check(folder, trace, wav=None):
     )
     report = dict(
         frames=n,
+        reference_tail=captured - n,
         model_tail=len(model) - n,
         fm=stats(fm, m[:, :2]),
         non_fm=stats(dry.astype(np.int64) - fm, m[:, 2:].astype(np.int64) - m[:, :2]),
@@ -61,8 +71,10 @@ if __name__ == "__main__":
     p.add_argument("model", type=Path)
     p.add_argument("--wav", type=Path, help="Also check PCM against the pre-host reference")
     p.add_argument("--strict", action="store_true", help="Fail on any bus or model PCM mismatch")
+    p.add_argument("--full-score", action="store_true",
+                   help="Require --cover capture and compare every model frame")
     args = p.parse_args()
-    report = check(args.capture, args.model, args.wav)
+    report = check(args.capture, args.model, args.wav, args.full_score)
     print(json.dumps(report, allow_nan=False))
     if args.strict:
         keys = ["fm", "non_fm", "dry"]

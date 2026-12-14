@@ -68,3 +68,4 @@
 !/compare_ma5_pcm.py
 !/verify_ma5_timer.py
 !/compare_ma5_buses.py
+!/test_ma5_buses.py
