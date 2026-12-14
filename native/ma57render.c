@@ -759,12 +759,13 @@ static int note(player *p, const ma_event *e) {
     }
   }
   if (stream_key) {
-    /* A stereo stream occupies both lanes until the next stream command.
-       The old pair stops at dispatch, before the new key-on latch. */
+    /* A stereo stream occupies both lanes. A mono gate ending on this
+       dispatch also stops before the next key-on latch. */
     if (p->model == 5 && p->reference_mode)
       for (int i = 0; i < 4; i++)
-        if (p->stream[i].source && p->stream[i].source->channels == 2 &&
-            p->stream[i].end > p->frame)
+        if (p->stream[i].source && p->stream[i].end > p->frame &&
+            (p->stream[i].source->channels == 2 ||
+             p->stream[i].end == p->frame + 48))
           p->stream[i].end = p->frame;
     int j = 0;
     for (int i = 1; i < 4; i++)
