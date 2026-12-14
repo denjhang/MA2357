@@ -57,3 +57,4 @@
 !/verify_ma5_noise.py
 !/ma5_batch.py
 !/verify_ma5_packed.py
+!/verify_ma5_mix.py

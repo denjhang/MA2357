@@ -260,8 +260,18 @@ static int run(player *p, uint64_t until) {
         n = (unsigned)(s->off - p->frame);
     }
     int32_t l[64] = {0}, r[64] = {0};
+#ifdef MA5_TRACE_PEAKS
+    int32_t buses[2][2][64] = {0};
+    int32_t by_ch[32][2][64] = {0}, last[2][64] = {0};
+#endif
     for (int j = 0; j < VOICES; j++) {
       slot *s = p->slots + j;
+#ifdef MA5_TRACE_PEAKS
+      if (j == FM) {
+        memcpy(buses[0][0], l, n * sizeof(*l));
+        memcpy(buses[0][1], r, n * sizeof(*r));
+      }
+#endif
       if (!s->active)
         continue;
       if (j < FM) {
@@ -306,7 +316,19 @@ static int run(player *p, uint64_t until) {
         if (!v->v[104])
           s->active = 0;
       }
+#ifdef MA5_TRACE_PEAKS
+      for (unsigned i = 0; i < n; i++) {
+        by_ch[s->channel][0][i] += l[i] - last[0][i];
+        by_ch[s->channel][1][i] += r[i] - last[1][i];
+        last[0][i] = l[i];
+        last[1][i] = r[i];
+      }
+#endif
     }
+#ifdef MA5_TRACE_PEAKS
+    memcpy(buses[1][0], l, n * sizeof(*l));
+    memcpy(buses[1][1], r, n * sizeof(*r));
+#endif
     mix_streams(p, l, r, n);
     int16_t pcm[128];
     for (unsigned j = 0; j < 2 * n; j++) {
@@ -314,9 +336,22 @@ static int run(player *p, uint64_t until) {
       unsigned mag = (unsigned)abs(x);
       if (mag > p->peak)
         p->peak = mag;
-      if (x > 32767 || x < -32768)
+      if (x > 32767 || x < (p->model == 5 ? -32767 : -32768)) {
         p->clipped++;
-      pcm[j] = x > 32767 ? 32767 : x < -32768 ? -32768 : x;
+#ifdef MA5_TRACE_PEAKS
+        unsigned side = j & 1, i = j / 2;
+        int fm = buses[0][side][i], dry = buses[1][side][i];
+        fprintf(stderr, "%llu,%u,%d,%d,%d", (unsigned long long)p->frame + i,
+                side, fm, dry - fm, (side ? r : l)[i] - dry);
+        for (int ch = 0; ch < 32; ch++)
+          fprintf(stderr, ",%d", by_ch[ch][side][i]);
+        fputc('\n', stderr);
+#endif
+      }
+      pcm[j] = p->model == 5 ? ma5_mix_output(x, 0, 0xf8, 0)
+               : x > 32767   ? 32767
+               : x < -32768  ? -32768
+                             : x;
     }
     if (p->out && fwrite(pcm, 4, n, p->out) != n)
       return 1;
