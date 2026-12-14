@@ -794,16 +794,6 @@ static int note(player *p, const ma_event *e) {
         t = v;
     }
   }
-  /* A closed or pedal hi-hat cuts a still-held open WT hi-hat. */
-  if (p->reference_mode && drum && (note == 42 || note == 44)) {
-    for (int i = FM; i < FM + 16; i++) {
-      slot *s = p->slots + i;
-      if (s->active && s->channel == ch && s->note == 46 && s->off > p->frame) {
-        s->active = 0;
-        s->off = p->frame;
-      }
-    }
-  }
   unsigned kind = 0, key = note;
   const uint8_t *fallback = NULL;
   if (!t) {
@@ -816,6 +806,16 @@ static int note(player *p, const ma_event *e) {
     kind = t->type & 1;
     if (drum)
       key = t->base & 127;
+  }
+  /* FM hats cannot reuse the WT slot. Silence the held open hat. */
+  if (p->reference_mode && drum && !kind && (note == 42 || note == 44)) {
+    for (int i = FM; i < FM + 16; i++) {
+      slot *s = p->slots + i;
+      if (s->active && s->channel == ch && s->note == 46 && s->off > p->frame) {
+        s->active = 0;
+        s->off = p->frame;
+      }
+    }
   }
   if (!kind && c->mono) {
     for (int i = 0; i < 32; i++) {
@@ -853,10 +853,10 @@ static int note(player *p, const ma_event *e) {
         j = i;
         break;
       }
-      /* A new hat takes over a held pedal/closed hat. The previous
+      /* A WT hat takes over any held WT hat. The previous
          key's release must not shorten the new key's gate. */
       if (kind && drum && (note == 42 || note == 44 || note == 46) &&
-          (s->note == 42 || s->note == 44)) {
+          (s->note == 42 || s->note == 44 || s->note == 46)) {
         j = i;
         break;
       }
