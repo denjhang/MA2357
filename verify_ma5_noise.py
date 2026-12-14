@@ -89,3 +89,36 @@ for j in range(128):
         assert ref == actual, (j, k, ref, actual)
         assert c[24:40] == u.mem_read(f.S, 8) + u.mem_read(f.S + 12, 8), (j, k)
 print("8192 LPF output and state checks passed")
+
+# The original controller writes a port packet to the transport callback.
+# Replace that callback only. The packet is left in the scratch buffer.
+f.load("dll/9bd7a8e24f9f/M5_EmuSmw5.dll")
+u = f.cpu
+u.mem_write(0x103820F8, pack("<I", f.S))
+u.mem_write(0x100AB060, b"\xc3")
+u.mem_write(f.S + 0x2D2E, b"\x80")
+for value in range(128):
+    for base in (0, 1, 15, 31):
+        sustain = rng.randrange(8192)
+        u.mem_write(f.S + 0x2D34, pack("<II", base, sustain))
+        raw = bytearray(27)
+        raw[1] = base
+        raw[8] = sustain >> 7
+        raw[9] = sustain & 127
+        lib.ma5_filter_control(c, bytes(raw), value, value)
+        for entry in (0x100C7B30, 0x100C7C20):
+            u.mem_write(f.SP, pack("<6I", f.STOP, 0, 0xFFFFFFFF, 0, value, 0))
+            u.reg_write(f.UC_X86_REG_ESP, f.SP)
+            u.emu_start(entry, f.STOP, count=1000)
+            assert u.reg_read(f.UC_X86_REG_EIP) == f.STOP
+            packet = u.mem_read(f.S + 4, 4)
+            if entry == 0x100C7B30:
+                assert packet[:2] == b"\x1a\x84"
+                q = 8064 - (packet[2] & 31) * 32
+                expected = 2 * (((q & 255) + 256) * 16 >> ((q >> 8) ^ 31))
+                assert unpack_from("<I", c, 60)[0] == expected
+            else:
+                assert packet[:2] == b"\x21\x84"
+                expected = ((packet[2] & 63) * 128 + (packet[3] & 127)) << 17
+                assert unpack_from("<I", c, 76)[0] == expected
+print("1024 MA5 filter controller port writes match")

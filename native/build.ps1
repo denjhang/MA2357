@@ -10,7 +10,8 @@ try {
   if ($LASTEXITCODE) { throw "Archive failed" }
   & gcc @flags hps.c libma2357.a -lm -o ma2render.exe
   if ($LASTEXITCODE) { throw "Renderer link failed" }
-  & gcc @flags ma57render.c libma2357.a -lm -o ma57render.exe
+  # Stable PE timestamp keeps the regression cache valid on unchanged builds.
+  & gcc @flags ma57render.c libma2357.a -lm "-Wl,--no-insert-timestamp" -o ma57render.exe
   if ($LASTEXITCODE) { throw "MA5/7 renderer link failed" }
   & gcc @flags test.c libma2357.a -o test.exe
   if ($LASTEXITCODE) { throw "Test link failed" }

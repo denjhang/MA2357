@@ -29,10 +29,20 @@ key = digest.hexdigest()[:12]
 cache = root / ("ma5_batch_" + key + ".csv")
 known = data(root / ("ma5_full_" + key + ".csv"))
 known.update(data(cache))
+fields = list(next(iter(route.values())))
 stage = sys.argv[1]
 
 
 def included(k, r):
+    if stage.startswith("sha-"):
+        return k.startswith(stage[4:])
+    if stage in ("controls", "peaks", "kits"):
+        return k in selected
+    if stage == "pan":
+        return (
+            k in route
+            and bytes.fromhex("4379077f0b") in (root / "57" / (k + ".mmf")).read_bytes()
+        )
     if stage == "missed":
         return (k in route and int(route[k]["skipped"])) or k[:8] in (
             "13f6eb08",
@@ -49,10 +59,21 @@ def included(k, r):
     raise ValueError(stage)
 
 
+if stage in ("controls", "peaks", "kits"):
+    metric = {"controls": "unhandled", "peaks": "clipped", "kits": "fallback"}[stage]
+    source = Path(os.getenv("MA5_SELECTION", root / "ma5_stage_summary.csv"))
+    previous = data(source)
+    if not previous:
+        raise SystemExit("Missing selection CSV")
+    route.update(previous)
+    selected = {k for k, r in previous.items() if int(r[metric])}
+    if not selected:
+        raise SystemExit("No pending cases for " + stage)
 cases = [k for k, r in baseline.items() if included(k, r)]
+if stage.startswith("sha-") and (len(cases) != 1 or len(stage) < 12):
+    raise SystemExit("Provide at least eight hex digits matching one file")
 todo = [k for k in cases if k not in known]
 print(stage, key, len(cases), "new", len(todo), flush=True)
-fields = list(next(iter(route.values())))
 
 
 def run(batch):
@@ -99,6 +120,18 @@ for label, rs in [
         },
         "skipped notes",
         sum(int(r["skipped"]) for r in rs),
+    )
+for metric in ("skipped", "clipped", "fallback", "unhandled"):
+    before = {k for k in cases if int(route.get(k, baseline[k])[metric] or 0)}
+    after = {k for k in cases if int(known[k][metric] or 0)}
+    print(
+        metric,
+        "resolved",
+        len(before - after),
+        "new",
+        len(after - before),
+        "new ids",
+        [k[:8] for k in sorted(after - before)[:12]],
     )
 with (root / ("ma5_" + stage + "_" + key + ".csv")).open("w", newline="") as f:
     w = csv.DictWriter(f, fields)

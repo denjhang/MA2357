@@ -25,4 +25,7 @@ void ma5_filter_init(ma5_filter_tables *tables);
 void ma5_filter_voice(ma7_lpf *f, const ma5_filter_tables *tables,
                       const uint8_t raw[27], uint32_t *noise);
 int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed);
+void ma5_filter_control(ma7_lpf *f, const uint8_t raw[27], unsigned resonance,
+                        unsigned cutoff);
+size_t ma5_unpack7(uint8_t *out, size_t cap, const uint8_t *src, size_t n);
 #endif

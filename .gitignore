@@ -56,3 +56,4 @@
 !/verify_ma5_stream.py
 !/verify_ma5_noise.py
 !/ma5_batch.py
+!/verify_ma5_packed.py

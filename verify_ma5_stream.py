@@ -40,3 +40,19 @@ for assigned in (False, True):
             else:
                 assert (cmd, ch, index) == (0, 9, key)
 print("512 MA5 x86 note/stream dispatch cases passed")
+
+for slot in range(32):
+    for mode in range(3):
+        for pan in range(128):
+            msg = bytes([240, 9, 67, 121, 7, 127, 11, slot + 1, mode, pan, 247])
+            u.mem_write(0x1038C874, pack("<II", len(msg), 0))
+            u.mem_write(0x1038D07C, pack("<I", f.S))
+            u.mem_write(f.S, msg)
+            f.run(0xD8EE0, 0, 0, 0, f.W)
+            assert unpack("<4I", u.mem_read(f.W + 8, 16)) == (
+                22,
+                slot,
+                (pan, 255, 128)[mode],
+                0,
+            )
+print("12288 MA5 stream pan decode cases passed")

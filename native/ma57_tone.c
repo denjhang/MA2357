@@ -321,3 +321,37 @@ int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed) {
   *seed = (old << 1) + (((old >> 31) ^ (old >> 2)) | (!old));
   return ((int32_t)old >> 16) * (int32_t)(((level >> 16) * gain) >> 15) >> 15;
 }
+
+/* M5_EmuSmw5 commands 0x24 and 0x25 update resonance and the
+   sustain target without resetting delay history or LFO phase. */
+void ma5_filter_control(ma7_lpf *f, const uint8_t raw[27], unsigned resonance,
+                        unsigned cutoff) {
+  int r =
+      (int)(raw[1] & 31) + (resonance == 127 ? 64 : (int)resonance - 64) / 2;
+  unsigned q = 8064 - 32 * (r < 0 ? 0 : r > 31 ? 31 : r);
+  f->q = 2 * (((q & 255) + 256) * 16 >> ((q >> 8) ^ 31));
+  int value = (raw[8] & 127) * 128 + (raw[9] & 127) +
+              (cutoff == 127 ? 64 : (int)cutoff - 64) * 128;
+  value = (value < 8      ? 8
+           : value > 8184 ? 8184
+                          : value) +
+          (raw[25] & 63) * 128 + (raw[26] & 127);
+  f->target[2] = (value > 8184 ? 8184 : value) << 17;
+}
+
+/* Compact in place or write to a separate buffer. The leading mask of
+   each group carries the high bits in descending order. */
+size_t ma5_unpack7(uint8_t *out, size_t cap, const uint8_t *src, size_t n) {
+  if (!out || !src || !cap || !n)
+    return 0;
+  size_t written = 0;
+  for (size_t j = 0; j < n;) {
+    unsigned mask = src[j++];
+    for (unsigned bit = 64; bit && j < n; bit >>= 1) {
+      if (written == cap)
+        return written;
+      out[written++] = (src[j++] & 127) | ((mask & bit) ? 128 : 0);
+    }
+  }
+  return written;
+}

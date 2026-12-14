@@ -21,7 +21,7 @@ enum { RATE = 48000, FM = 64, WT = 32, VOICES = FM + WT, MAX_PATCH = 1024 };
 typedef struct {
   uint8_t msb, lsb, bank, sub, program, vol, exp, pan, mod, pedal, bend_range,
       rpn1, rpn2;
-  unsigned bend;
+  unsigned bend, mono;
 } channel;
 typedef struct {
   uint8_t bank, sub, program, note, type, format, base;
@@ -42,10 +42,14 @@ typedef struct {
   FILE *out;
   unsigned char bypass[VOICES];
   unsigned wt_scale, stream_scale;
+  uint8_t *input;
+  unsigned started;
   ma57_waves waves;
   ma5_filter_tables table5;
   ma7_lpf filters5[VOICES][4];
   uint32_t filter_noise[VOICES][4], wave_noise[WT];
+  uint8_t filter_ch, resonance, cutoff;
+  const uint8_t *filter_data[VOICES];
   uint8_t filtered[VOICES], noise_mode[WT];
   ma57_tone fm[FM];
   ma2 wt[WT / 8];
@@ -53,7 +57,7 @@ typedef struct {
   slot slots[VOICES];
   sample samples[157];
   clip clips[256];
-  uint8_t declared[256];
+  uint8_t declared[256], stream_pan[256];
   playback stream[4];
   unsigned triggers, inactive_streams;
   patch bank[MAX_PATCH];
@@ -165,7 +169,8 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
       unsigned level = ma5_level(ma5_level(c->vol, p->master), c->exp);
       level = ma5_level(level, v->velocity);
       uint32_t pair[2];
-      ma5_gain(pair, 127, level, c->pan, 0, 0, 0);
+      unsigned pan = p->stream_pan[s - p->clips];
+      ma5_gain(pair, 127, level, c->pan, pan < 128, pan >> 2, pan == 128);
       gain.left = pair[0];
       gain.right = pair[1];
     } else {
@@ -337,6 +342,20 @@ static int allocate(player *p, int wave) {
 static int exclusive(player *p, const ma_event *e) {
   const uint8_t *v = e->data;
   size_t n = e->length;
+  if (p->model == 5 && n >= 6 && !memcmp(v, "\x43\x79\x06\x7f", 4)) {
+    if (n == 6 && v[4] == 127)
+      return 0;
+    /* Input is a private copy. Compact within the consumed SysEx only,
+       preserving the score cursor and all subsequent event offsets. */
+    uint8_t *dst = p->input + (v - p->input);
+    unsigned head = v[4] == 1 ? 10 : v[4] == 3 ? 7 : 0;
+    if (head && n > head + 1) {
+      size_t z = ma5_unpack7(dst + head, n - head - 1, v + head, n - head - 1);
+      n = head + z + 1;
+      dst[n - 1] = 247;
+    }
+    dst[2] = 7;
+  }
   if (n < 7 || v[0] != 67 || v[1] != 121 || v[3] != 127 ||
       (v[2] != 7 && v[2] != 8)) {
     p->unknown++;
@@ -344,7 +363,12 @@ static int exclusive(player *p, const ma_event *e) {
   }
   int m7 = v[2] == 8;
   unsigned cmd = v[4];
-  if (cmd == (m7 ? 32u : 0u)) {
+  if (!m7 && cmd == 13 && n == 7 && v[5] < 16) {
+    p->filter_ch = v[5];
+  } else if (!m7 && cmd == 11 && n == 9 && v[5] >= 1 && v[5] <= 32 &&
+             v[6] <= 2) {
+    p->stream_pan[v[5]] = v[6] == 0 ? (v[7] & 127) : v[6] == 1 ? 255 : 128;
+  } else if (cmd == (m7 ? 32u : 0u)) {
     p->master = v[5] & 127;
     for (int j = 0; j < VOICES; j++)
       if (p->slots[j].active)
@@ -438,6 +462,13 @@ static int load_bank(const char *path, unsigned slot) {
   }
   return 1;
 }
+static void adjust_filter(player *p, int j) {
+  const uint8_t *raw = p->filter_data[j];
+  if (!raw || p->slots[j].channel != p->filter_ch)
+    return;
+  for (int k = 0; k < (j < FM ? 4 : 1); k++)
+    ma5_filter_control(&p->filters5[j][k], raw, p->resonance, p->cutoff);
+}
 static int note(player *p, const ma_event *e) {
   unsigned ch = e->channel, note = e->a;
   channel *c = &p->ch[ch];
@@ -500,6 +531,22 @@ static int note(player *p, const ma_event *e) {
     if (drum)
       key = t->base & 127;
   }
+  if (!kind && c->mono) {
+    for (int i = 0; i < 32; i++) {
+      slot *old = p->slots + i;
+      if (old->active && !old->released && old->channel == ch) {
+        uint64_t end = p->frame + 48ull * e->gate;
+        if (old->off < end)
+          old->off = end;
+        old->note = note;
+        old->key = key;
+        old->velocity = e->b;
+        controls(p, i);
+        p->fm_notes++;
+        return 1;
+      }
+    }
+  }
   int j = allocate(p, kind);
   const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
                               ? t->payload - 27
@@ -561,6 +608,7 @@ static int note(player *p, const ma_event *e) {
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
   }
+  p->filter_data[j] = filter;
   p->filtered[j] = filter != NULL;
   if (filter) {
     for (int k = 0; k < (kind ? 1 : 4); k++)
@@ -573,6 +621,7 @@ static int note(player *p, const ma_event *e) {
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
   p->slots[j] =
       (slot){1, 0, ch, note, e->b, key, p->frame, p->frame + 48ull * e->gate};
+  adjust_filter(p, j);
   controls(p, j);
   return 1;
 }
@@ -587,6 +636,7 @@ static int event(void *ctx, const ma_event *e) {
     return e->status == 240 ? exclusive(p, e) : 0;
   case 8:
   case 9:
+    p->started = 1;
     if (e->b && e->gate && !note(p, e))
       p->skipped++;
     return 0;
@@ -626,6 +676,22 @@ static int event(void *ctx, const ma_event *e) {
       }
       c->bend_range = e->b;
       break;
+    case 71:
+    case 74:
+      if (p->model != 5) {
+        p->unknown++;
+        return 0;
+      }
+      if (ch == p->filter_ch) {
+        if (e->a == 71)
+          p->resonance = e->b;
+        else
+          p->cutoff = e->b;
+        for (int j = 0; j < VOICES; j++)
+          if (p->slots[j].active && p->filtered[j])
+            adjust_filter(p, j);
+      }
+      return 0;
     case 64:
       c->pedal = e->b >= 64;
       break;
@@ -635,10 +701,25 @@ static int event(void *ctx, const ma_event *e) {
     case 101:
       c->rpn2 = e->b;
       return 0;
+    case 38:
+      /* Both observed MA5 sequence dispatchers ignore Data Entry LSB. */
+      if (p->model != 5)
+        p->unknown++;
+      return 0;
     case 6:
+      if (p->model == 5 && e->b > 24)
+        return 0;
       if (!c->rpn1 && !c->rpn2)
         c->bend_range = clamp(e->b, 24);
       break;
+    case 126:
+      if (p->model != 5) {
+        p->unknown++;
+        return 0;
+      }
+      if (!p->started && e->b == 1)
+        c->mono = 1;
+      return 0;
     case 121:
       if (p->model != 5 || e->b) {
         p->unknown++;
@@ -759,6 +840,9 @@ static int render(int argc, char **argv, int check) {
   p.model = info.format == 3 ? 7 : 5;
   p.wt_scale = wt;
   p.stream_scale = p.model == 5 ? stream : 1;
+  memset(p.stream_pan, 255, sizeof p.stream_pan);
+  p.filter_ch = 255;
+  p.resonance = p.cutoff = 64;
   p.master = 127;
   for (int i = 0; i < 32; i++)
     p.ch[i] = (channel){.vol = 100,
@@ -778,6 +862,7 @@ static int render(int argc, char **argv, int check) {
     free(data);
     return 2;
   }
+  p.input = data;
   streams(&p, data, size);
   if (p.out)
     header(p.out, (unsigned)info.ms * 48);
