@@ -64,3 +64,4 @@
 !/capture_ma5.py
 !/compare_ma5_pcm.py
 !/verify_ma5_timer.py
+!/compare_ma5_buses.py

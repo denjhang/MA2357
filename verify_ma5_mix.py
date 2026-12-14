@@ -39,3 +39,26 @@ for bypass in (0, 1):
             )
             assert actual == expected, (regs, ch, bypass, actual, expected)
 print("32768 MA5 output samples match x86 across all gains and both aux modes")
+
+# Drive the real register dispatcher, including the WT object's far fields.
+u.mem_map(0x200000, 0x200000)
+base = 0x210000
+bus_gain = C.CDLL(str(Path("native/tone_test.dll").resolve())).ma5_bus_gain
+for port, ptr, offset in [
+    (0x29, 0x120, 0x5250),
+    (0x2A, 0x124, 0x1019CC),
+    (0x2B, 0x128, 0x9C8),
+]:
+    u.mem_write(f.S + ptr, pack("<I", base))
+    for code in range(256):
+        u.mem_write(f.S + 0xC4, bytes([port]))
+        f.run(0x4B04, 0, f.S, 0, code)
+        shift, gain = unpack("<II", u.mem_read(base + offset, 8))
+        assert (shift, gain) == (code & 3, bus_gain(code)), (
+            port,
+            code,
+            shift,
+            gain,
+            bus_gain(code),
+        )
+print("768 FM, WT and stream gain register writes match x86")

@@ -20,3 +20,12 @@ for note in range(128):
         assert actual == expected, (note, hz, actual, expected)
         n += 1
 print(n, "standard MA5 WT pitch codes match x86")
+from struct import pack, unpack
+
+for i, code in enumerate(unpack("<128H", f.cpu.mem_read(0x101AF910, 256))):
+    assert lib.ma5_fm_note(i) == ((code >> 10) << 16 | (code & 1023)), i
+f.cpu.mem_write(0x103820F8, pack("<I", f.S))
+f.cpu.mem_write(f.S + 0x437, bytes([127]))
+for v in range(128):
+    assert lib.ma5_level(v, 127) == f.run(0xC4DE0, 0, 0, 0, v)
+print("128 standard FM notes and 128 unity-volume velocities match")

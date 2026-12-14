@@ -57,6 +57,7 @@ typedef struct {
   ma2 wt[WT / 8];
   channel ch[32];
   slot slots[VOICES];
+  unsigned issued[VOICES], serial;
   sample samples[157];
   clip clips[256];
   uint8_t declared[256], stream_pan[256];
@@ -66,7 +67,10 @@ typedef struct {
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
       unknown, filters, peak, clipped;
   uint64_t frame, first, limit;
-  int fifo_clock;
+  int reference_mode;
+#ifdef MA5_TRACE_BUSES
+  FILE *bus_out;
+#endif
 } player;
 
 static unsigned clamp(unsigned x, unsigned max) { return x > max ? max : x; }
@@ -196,20 +200,25 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
 static void controls(player *p, int j) {
   slot *s = p->slots + j;
   channel *c = p->ch + s->channel;
+  /* M5_EmuSmw5 c4de0. Unity device volume still rounds via attenuation. */
+  unsigned velocity = p->model == 5 ? ma5_level(s->velocity, 127) : s->velocity;
   unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
                ma2_attenuation(p->master) + ma2_attenuation(s->velocity);
   a = clamp(a, 192);
   unsigned ratio = (unsigned)llround(
       65536.0 * exp2(((int)c->bend - 8192) * c->bend_range / 98304.0));
+  /* M5_EmuHw 4354 discards the low bit of the 14-bit ratio. */
+  if (p->model == 5)
+    ratio &= ~127u;
   if (j < FM) {
     ma2_fm *v = &p->fm[j].control;
-    unsigned key = ma2_note(s->key);
+    unsigned key = p->model == 5 ? ma5_fm_note(s->key) : ma2_note(s->key);
     ma2_volume(v, a);
     ma2_pan(v, c->pan);
     if (p->model == 5) {
       uint32_t pair[2];
-      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp),
-               s->velocity, c->pan, v->v[6], v->v[5], p->bypass[j]);
+      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp), velocity,
+               c->pan, v->v[6], v->v[5], p->bypass[j]);
       for (int side = 0; side < 2; side++)
         pair[side] = (pair[side] * p->bus_gain) >> 15;
       memcpy(v->v + 408, pair, 8);
@@ -223,8 +232,8 @@ static void controls(player *p, int j) {
     ma2_wt_pan(v, c->pan);
     if (p->model == 5) {
       uint32_t pair[2];
-      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp),
-               s->velocity, c->pan, v->v[66], v->v[64], p->bypass[j]);
+      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp), velocity,
+               c->pan, v->v[66], v->v[64], p->bypass[j]);
       memcpy(v->v + 56, pair, 8);
     }
     ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
@@ -271,12 +280,21 @@ static int run(player *p, uint64_t until) {
         n = (unsigned)(s->off - p->frame);
     }
     int32_t l[64] = {0}, r[64] = {0};
+#ifdef MA5_TRACE_BUSES
+    int32_t fm_bus[2][64];
+#endif
 #ifdef MA5_TRACE_PEAKS
     int32_t buses[2][2][64] = {0};
     int32_t by_ch[32][2][64] = {0}, last[2][64] = {0};
 #endif
     for (int j = 0; j < VOICES; j++) {
       slot *s = p->slots + j;
+#ifdef MA5_TRACE_BUSES
+      if (j == FM && p->bus_out) {
+        memcpy(fm_bus[0], l, n * sizeof(*l));
+        memcpy(fm_bus[1], r, n * sizeof(*r));
+      }
+#endif
 #ifdef MA5_TRACE_PEAKS
       if (j == FM) {
         memcpy(buses[0][0], l, n * sizeof(*l));
@@ -339,9 +357,18 @@ static int run(player *p, uint64_t until) {
     unsigned end = p->frame >= p->limit      ? 0
                    : p->limit - p->frame < n ? (unsigned)(p->limit - p->frame)
                                              : n;
+#ifdef MA5_TRACE_BUSES
+    if (p->bus_out) {
+      for (unsigned i = begin; i < end; i++) {
+        int32_t pair[4] = {fm_bus[0][i], fm_bus[1][i], l[i], r[i]};
+        if (fwrite(pair, sizeof pair, 1, p->bus_out) != 1)
+          return 1;
+      }
+    }
+#endif
     for (unsigned j = 2 * begin; j < 2 * end; j++) {
       int x = ((j & 1) ? r : l)[j / 2];
-      if (p->bus_gain == 32768)
+      if (!p->reference_mode)
         x /= 4;
       unsigned mag = (unsigned)abs(x);
       if (mag > p->peak)
@@ -362,6 +389,9 @@ static int run(player *p, uint64_t until) {
                : x > 32767   ? 32767
                : x < -32768  ? -32768
                              : x;
+      /* The Windows capture path applies unity-minus-one after saturation. */
+      if (p->reference_mode)
+        pcm[j] = ((int32_t)pcm[j] * 32767) >> 15;
     }
     if (p->out && end > begin &&
         fwrite(pcm + 2 * begin, 4, end - begin, p->out) != end - begin)
@@ -370,18 +400,44 @@ static int run(player *p, uint64_t until) {
   }
   return 0;
 }
-static int allocate(player *p, int wave) {
+static int allocate(player *p, int wave, int filter) {
   int first = wave ? FM : 0, last = wave ? VOICES : p->model == 7 ? FM : 32;
+  if (p->reference_mode) {
+    last = first + 16;
+    if (filter) {
+      if (p->slots[first].active && !p->slots[first].released &&
+          p->slots[first].off > p->frame)
+        p->steals++;
+      return first;
+    }
+    if (p->filters)
+      first++;
+  }
   int best = first;
   for (int j = first; j < last; j++) {
     slot *s = p->slots + j, *b = p->slots + best;
+    if (p->reference_mode) {
+      /* FIFO of released slots. Simultaneous gates retain issue order.
+         A decayed oscillator can remain assigned until the gate closes. */
+      if (!p->issued[j])
+        return j;
+      uint64_t at = s->off, bt = b->off;
+      if (!s->released && p->ch[s->channel].pedal)
+        at = UINT64_MAX;
+      if (!b->released && p->ch[b->channel].pedal)
+        bt = UINT64_MAX;
+      if (at < bt || (at == bt && p->issued[j] < p->issued[best]))
+        best = j;
+      continue;
+    }
     if (!s->active)
       return j;
     if (s->released > b->released ||
         (s->released == b->released && s->start < b->start))
       best = j;
   }
-  if (!p->slots[best].released)
+  if (p->slots[best].active && !p->slots[best].released &&
+      p->slots[best].off > p->frame)
     p->steals++;
   return best;
 }
@@ -517,7 +573,7 @@ static void adjust_filter(player *p, int j) {
 }
 static uint64_t event_frame(const player *p, uint64_t ms) {
   uint64_t origin = p->first / 48;
-  if (p->fifo_clock && ms > origin)
+  if (p->reference_mode && ms > origin)
     ms = origin + ma5_fifo_ms(ms - origin);
   return ms * 48;
 }
@@ -599,10 +655,11 @@ static int note(player *p, const ma_event *e) {
       }
     }
   }
-  int j = allocate(p, kind);
+
   const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
                               ? t->payload - 27
                               : NULL;
+  int j = allocate(p, kind, filter != NULL);
   int noise = kind && filter && (filter[0] & 2);
   if (kind) {
     uint8_t wt[40];
@@ -675,6 +732,7 @@ static int note(player *p, const ma_event *e) {
   }
   p->bypass[j] = t && t->format == 7 &&
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
+  p->issued[j] = ++p->serial;
   p->slots[j] = (slot){1,    0,   ch,       note,
                        e->b, key, p->frame, event_frame(p, e->ms + e->gate)};
   adjust_filter(p, j);
@@ -898,7 +956,7 @@ static int render(int argc, char **argv, int check) {
   memset(&p, 0, sizeof p);
   p.model = info.format == 3 ? 7 : 5;
   /* Captured 0x29=C8, 0x2A=CA and 0x2B=CA. Gain precedes bus shifts. */
-  p.bus_gain = p.model == 5 && measured ? 25031 : 32768;
+  p.bus_gain = p.model == 5 && measured ? ma5_bus_gain(0xc8) : 32768;
   p.wt_scale = wt;
   p.stream_scale = p.model == 5 ? stream : 1;
   memset(p.stream_pan, 255, sizeof p.stream_pan);
@@ -929,11 +987,23 @@ static int render(int argc, char **argv, int check) {
   if (p.model == 5 && measured)
     ma5_score_window(data, size, info.ms, &first, &limit);
   p.first = first * 48;
-  p.fifo_clock = p.model == 5 && measured;
+  p.reference_mode = p.model == 5 && measured;
   p.limit = event_frame(&p, limit);
   if (p.out)
     header(p.out, (unsigned)(p.limit - p.first));
-  rc = ma_score_file(data, size, &info, event, &p, NULL);
+#ifdef MA5_TRACE_BUSES
+  const char *trace = getenv("MA5_BUS_TRACE");
+  if (trace && !check)
+    p.bus_out = fopen(trace, "wbx");
+  if (trace && !check && !p.bus_out)
+    rc = 1;
+  else
+#endif
+    rc = ma_score_file(data, size, &info, event, &p, NULL);
+#ifdef MA5_TRACE_BUSES
+  if (p.bus_out && fclose(p.bus_out))
+    rc = 1;
+#endif
   if (p.out && ferror(p.out))
     rc = 1;
   if (p.out && fclose(p.out))

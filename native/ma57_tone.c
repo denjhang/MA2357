@@ -392,14 +392,18 @@ size_t ma5_unpack7(uint8_t *out, size_t cap, const uint8_t *src, size_t n) {
   return written;
 }
 
-int16_t ma5_mix_output(int32_t main_bus, int32_t aux_bus, uint8_t reg,
-                       int bypass) {
+uint32_t ma5_bus_gain(uint8_t reg) {
   static const int32_t level[32] = {
       0,     99,    245,   457,   733,   1074,  1481,  1952,
       2488,  3090,  3756,  4487,  5284,  6145,  7072,  8063,
       9119,  10241, 11427, 12679, 13995, 15377, 16823, 18335,
       19911, 21553, 23260, 25031, 26868, 28769, 30736, 32768};
-  int32_t gain = level[reg >> 3] << (reg & 3);
+  return level[reg >> 3];
+}
+
+int16_t ma5_mix_output(int32_t main_bus, int32_t aux_bus, uint8_t reg,
+                       int bypass) {
+  int32_t gain = ma5_bus_gain(reg) << (reg & 3);
   int64_t sum =
       (int64_t)main_bus * gain + (int64_t)aux_bus * (bypass ? 32768 : gain);
   int32_t sample = (int32_t)(sum >> 15);
@@ -433,4 +437,24 @@ uint64_t ma5_fifo_ms(uint64_t score_ms) {
       (uint32_t)((uint64_t)(0x3998u >> 2) * 0x43d0000u / 1000000u);
   const uint32_t delta = (uint32_t)((UINT64_C(1) << 32) / period);
   return score_ms - score_ms * (delta - 16384u) / delta;
+}
+
+/* Standard FM row of the M5 sequencer. The highest octave wraps F-number
+   while the block field remains saturated. */
+uint32_t ma5_fm_note(unsigned note) {
+  static const uint16_t low[36] = {
+      179, 189, 200, 212, 225, 238, 253,  268, 284, 300, 318, 337,
+      357, 378, 401, 425, 450, 477, 505,  535, 567, 601, 636, 674,
+      714, 757, 802, 850, 900, 954, 1010, 535, 567, 600, 636, 674};
+  static const uint16_t upper[12] = {714,  756, 801, 849, 900, 953,
+                                     1010, 535, 567, 600, 636, 674};
+  if (note > 127)
+    note = 127;
+  unsigned block = note < 31 ? 0 : 1 + (note - 31) / 12;
+  if (block > 7)
+    block = 7;
+  unsigned num = note < 36 ? low[note] : upper[note % 12];
+  if (note >= 36 && note < 60 && (note % 12 == 1 || note % 12 == 2))
+    num++;
+  return (block << 16) | num;
 }

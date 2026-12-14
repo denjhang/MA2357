@@ -30,6 +30,8 @@ def levels(x):
         rms=np.sqrt(power).round(2).tolist(),
         peak=np.max(np.abs(x), axis=0).tolist(),
         rail=(np.abs(x) >= 32767).sum(axis=0).tolist(),
+        positive_32766=(x == 32766).sum(axis=0).tolist(),
+        negative_32767=(x == -32767).sum(axis=0).tolist(),
         side_rms=round(float(np.sqrt(np.mean((x[:, 0] - x[:, 1]) ** 2)) / 2), 2),
     )
 

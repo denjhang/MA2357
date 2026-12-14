@@ -18,7 +18,7 @@ def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def build(src, dest, library):
+def build(src, dest, library, buses=False):
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
         ("M5_EmuHw.dll", "f2702720d017"),
@@ -54,6 +54,44 @@ def build(src, dest, library):
         if (!writes || fprintf(writes,"%u,%u,%u\n",g_dbg_mmfcb,reg,val)<0) abort();
         """ + anchor,
     )
+    if buses:
+        entry = "if (a == 0x100a7bc0u)"
+        s = replace_once(
+            s,
+            entry,
+            r"""
+    if (a==0x2b1c4e8u || a==0x2b01cd1u) {
+        static FILE *logs[2];
+        unsigned j=a==0x2b01cd1u;
+        uint32_t sp, base, ptr[2], n, block[2][1024];
+        uc_reg_read(uc,UC_X86_REG_ESP,&sp);
+        if(j){
+            uc_reg_read(uc,UC_X86_REG_EBX,&base);
+            if(uc_mem_read(uc,base+0x64b8,ptr,8) || uc_mem_read(uc,sp+0x24,&n,4)) abort();
+        }else{
+            if(uc_mem_read(uc,sp+4,ptr,8) || uc_mem_read(uc,sp+12,&n,4)) abort();
+        }
+        if (n>1024) abort();
+        if (!logs[j]) logs[j]=fopen(j?"dry.s32":"fm.s32","wb");
+        if(!logs[j] || uc_mem_read(uc,ptr[0],block[0],4*n) || uc_mem_read(uc,ptr[1],block[1],4*n)) abort();
+        for(unsigned i=0;i<n;i++){
+            uint32_t pair[2]={block[0][i],block[1][i]};
+            if(fwrite(pair,8,1,logs[j])!=1) abort();
+        }
+        return;
+    }
+    """ + entry,
+        )
+        anchor = "uc_hook_add(c->uc, &c->intr_hook,"
+        s = replace_once(
+            s,
+            anchor,
+            """
+    { uc_hook taps[2];
+      if(uc_hook_add(c->uc,&taps[0],UC_HOOK_CODE,hook_code,c,0x2b1c4e8,0x2b1c4e8) ||
+         uc_hook_add(c->uc,&taps[1],UC_HOOK_CODE,hook_code,c,0x2b01cd1,0x2b01cd1)) abort(); }
+    """ + anchor,
+        )
     (dest / "capture.c").write_text(s, encoding="utf8")
     stubs = (src / "win32_stubs.c").read_text(encoding="utf-8-sig")
     stubs = replace_once(stubs, "uint8_t code[14] = {", "uint8_t code[] = {")
@@ -92,6 +130,7 @@ def main():
         type=Path,
         help="Capture whole 20 ms blocks within this reference-mode WAV duration",
     )
+    p.add_argument("--buses", action="store_true")
     args = p.parse_args()
     if (args.seconds is None) == (args.match is None):
         p.error("Specify seconds or --match WAV")
@@ -106,7 +145,7 @@ def main():
     if not 1 <= blocks <= 180000:
         p.error("Duration must be 0.02 to 3600 seconds")
     dest = args.output.resolve()
-    build(args.source.resolve(), dest, args.unicorn.resolve())
+    build(args.source.resolve(), dest, args.unicorn.resolve(), args.buses)
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(

@@ -34,7 +34,9 @@ int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed);
 void ma5_filter_control(ma7_lpf *f, const uint8_t raw[27], unsigned resonance,
                         unsigned cutoff);
 size_t ma5_unpack7(uint8_t *out, size_t cap, const uint8_t *src, size_t n);
+uint32_t ma5_bus_gain(uint8_t reg);
 int16_t ma5_mix_output(int32_t main_bus, int32_t aux_bus, uint8_t reg,
                        int bypass);
 uint64_t ma5_fifo_ms(uint64_t score_ms);
+uint32_t ma5_fm_note(unsigned note);
 #endif
