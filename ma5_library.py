@@ -6,7 +6,7 @@ from collections import defaultdict, Counter
 from concurrent.futures import ThreadPoolExecutor
 
 root = Path("archive_test")
-exe = Path("native/ma57render.exe")
+exe = Path(os.environ.get("MA5_RENDERER", "native/ma57render.exe"))
 
 
 def rows(name):
@@ -58,7 +58,7 @@ write(
 )
 sample = set(selected.values())
 sample.update(r["sha"] for r in rows("ma5_sample.csv") if r["sha"] in scores)
-fields = "sha stage status ok frames crc fm wt fallback skipped steals unhandled filter_patches stream_blocks peak clipped streams".split()
+fields = "sha stage status ok frames crc fm wt fallback skipped steals unhandled filter_patches stream_blocks peak clipped streams inactive_streams".split()
 binary = hashlib.sha256(exe.read_bytes()).hexdigest()
 name = "ma5_full_" + binary[:12] + ".csv"
 
@@ -128,7 +128,7 @@ with (root / name).open("a", newline="") as fp, ThreadPoolExecutor(6) as pool:
             break
 report("total", scores)
 write(
-    "ma5_issues.csv",
+    "ma5_issues_" + binary[:12] + ".csv",
     fields,
     (
         [r.get(f, "") for f in fields]

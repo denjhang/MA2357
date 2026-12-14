@@ -18,7 +18,7 @@ def run(row):
         if wav.exists():wav.unlink()
 with ThreadPoolExecutor(4) as pool,open('archive_test/bench57.csv','w',newline='') as fp:
  w=csv.writer(fp)
- w.writerow('sha format app rc crc frames fm wt fallback skipped steals unhandled filter_patches stream_blocks peak clipped streams'.split())
+ w.writerow('sha format app rc crc frames fm wt fallback skipped steals unhandled filter_patches stream_blocks peak clipped streams inactive_streams'.split())
  for x in pool.map(run,cases):
     w.writerow(x)
     fp.flush()

@@ -55,7 +55,7 @@ with open(
 ) as fp, concurrent.futures.ThreadPoolExecutor(4) as pool:
     w = csv.DictWriter(
         fp,
-        "sha device ok crc frames fm wt fallback skipped steals unhandled filter_patches stream_blocks peak clipped streams".split(),
+        "sha device ok crc frames fm wt fallback skipped steals unhandled filter_patches stream_blocks peak clipped streams inactive_streams".split(),
     )
     w.writeheader()
     for r in pool.map(run, cases):

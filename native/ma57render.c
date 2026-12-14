@@ -49,8 +49,9 @@ typedef struct {
   slot slots[VOICES];
   sample samples[157];
   clip clips[256];
+  uint8_t declared[256];
   playback stream[4];
-  unsigned triggers;
+  unsigned triggers, inactive_streams;
   patch bank[MAX_PATCH];
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
       unknown, filters, peak, clipped;
@@ -130,6 +131,8 @@ static void streams(player *p, const uint8_t *data, size_t size) {
               p->unknown++;
               break;
             }
+            if (!memcmp(q + k, "Mwa", 3))
+              p->declared[q[k + 3]] = 1;
             if (memcmp(q + k, "Mwa", 3) ||
                 !decode_clip(p->clips + q[k + 3], q + k + 8, bytes))
               p->unknown++;
@@ -386,12 +389,27 @@ static int note(player *p, const ma_event *e) {
       break;
     }
   }
-  if (drum && !t && p->clips[note + 1].pcm) {
+  /* M5_EmuSmw5 100d88e0 dispatches drum keys 0..12 and 92..110
+     to stream slots 0..31. Unassigned slots emit command 0x1e. */
+  unsigned clip_id = note + 1;
+  int stream_key = drum && !t && p->clips[clip_id].pcm;
+  if (p->model == 5) {
+    stream_key = drum && (note < 13 || note >= 92);
+    if (note >= 92)
+      clip_id = note - 79 + 1;
+    if (stream_key && (clip_id > 32 || !p->clips[clip_id].pcm)) {
+      if (clip_id <= 32 && p->declared[clip_id])
+        return 0;
+      p->inactive_streams++;
+      return 1;
+    }
+  }
+  if (stream_key) {
     int j = 0;
     for (int i = 1; i < 4; i++)
       if (!p->stream[i].source || p->stream[i].end < p->stream[j].end)
         j = i;
-    p->stream[j] = (playback){&p->clips[note + 1], p->frame,
+    p->stream[j] = (playback){&p->clips[clip_id], p->frame,
                               p->frame + 48ull * e->gate, ch, e->b};
     p->triggers++;
     return 1;
@@ -679,10 +697,10 @@ static int render(int argc, char **argv, int check) {
   free(data);
   printf("preview MA%d crc=%d frames=%llu fm=%u wt=%u fallback=%u skipped=%u "
          "steals=%u unhandled=%u filter_patches=%u stream_blocks=%u peak=%u "
-         "clipped=%u streams=%u\n",
+         "clipped=%u streams=%u inactive_streams=%u\n",
          p.model, crc, (unsigned long long)p.frame, p.fm_notes, p.wt_notes,
          p.fallback, p.skipped, p.steals, p.unknown, p.filters, info.stream,
-         p.peak, p.clipped, p.triggers);
+         p.peak, p.clipped, p.triggers, p.inactive_streams);
   if (rc || !p.peak || p.frame != info.ms * 48) {
     if (!check)
       remove(argv[2]);
