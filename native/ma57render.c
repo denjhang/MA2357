@@ -788,12 +788,22 @@ static int note(player *p, const ma_event *e) {
                               ? t->payload - 27
                               : NULL;
   int j = -1;
+  uint64_t queued_off = 0;
   /* A repeated key retriggers its held slot, even across FIFO ticks. */
   if (p->reference_mode) {
     for (int i = kind ? FM : 0; i < (kind ? FM + 16 : 32); i++) {
       slot *s = p->slots + i;
-      if (s->active && s->off > p->frame && s->channel == ch &&
-          s->note == note) {
+      if (!s->active || s->off <= p->frame || s->channel != ch)
+        continue;
+      if (s->note == note) {
+        /* The pending drum key-off retains its FIFO position on retrigger. */
+        if (kind && drum)
+          queued_off = s->off;
+        j = i;
+        break;
+      }
+      /* An open hat takes over the held pedal/closed hat slot. */
+      if (kind && drum && note == 46 && (s->note == 42 || s->note == 44)) {
         j = i;
         break;
       }
@@ -901,10 +911,13 @@ static int note(player *p, const ma_event *e) {
   }
   p->bypass[j] = t && t->format == 7 &&
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
-  p->issued[j] = ++p->serial;
+  if (!queued_off)
+    p->issued[j] = ++p->serial;
   unsigned tuning = p->reference_mode && !drum ? ma5_tuning(c->program) : 0;
   p->slots[j] = (slot){1, 0, ch, note, e->b, key, tuning, p->frame,
                        event_frame(p, e->ms + e->gate)};
+  if (queued_off && queued_off < p->slots[j].off)
+    p->slots[j].off = queued_off;
   adjust_filter(p, j);
   controls(p, j);
   return 1;
