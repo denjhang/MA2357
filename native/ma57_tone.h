@@ -50,5 +50,6 @@ uint32_t ma5_bus_gain(uint8_t reg);
 int16_t ma5_mix_output(int32_t main_bus, int32_t aux_bus, uint8_t reg,
                        int bypass);
 uint64_t ma5_fifo_ms(uint64_t score_ms);
+uint64_t ma5_adpcm_ms(unsigned bytes, unsigned step);
 uint32_t ma5_fm_note(unsigned note);
 #endif

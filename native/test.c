@@ -31,6 +31,13 @@ int main(void) {
   CHECK(ma5_bus_gain(0xc8) == 21553);
   CHECK(ma5_wt_pitch_code(8000, 60) == 2389);
   CHECK(ma5_wt_pitch_code(24000, 60) == 4096);
+  CHECK(ma5_adpcm_ms(992, 32768) == 83);
+  CHECK(ma5_adpcm_ms(993, 32768) == 94);
+  CHECK(ma5_adpcm_ms(1120, 32768) == 94);
+  CHECK(ma5_adpcm_ms(1121, 32768) == 104);
+  CHECK(ma5_adpcm_ms(17763, 32768) == 1488);
+  CHECK(ma5_adpcm_ms(5444, 15048) == 993);
+  CHECK(ma5_adpcm_ms(2248, 21840) == 297);
   CHECK(ma5_tuning(127) == 5 && ma5_tuning(255) == 0);
   CHECK(ma5_wt_tuned(8000, 11, 5) == 2199);
   CHECK(ma5_wt_tuned(11000, 11, 5) == 2639);

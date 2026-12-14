@@ -494,6 +494,18 @@ unsigned ma5_wt_tuned(unsigned hz, unsigned note, unsigned tuning) {
   return code ? code : 1;
 }
 
+/* The mono FIFO transfers 128-byte chunks within a 992-byte page.
+   Stop on the first millisecond boundary past the last transfer. */
+uint64_t ma5_adpcm_ms(unsigned bytes, unsigned step) {
+  if (!step)
+    return 0;
+  unsigned tail = bytes % 992;
+  unsigned chunk = (tail + 127) & ~127u;
+  uint64_t total = (uint64_t)(bytes - tail) + (chunk > 992 ? 992 : chunk);
+  uint64_t per_ms = (uint64_t)step * 48;
+  return ((total << 17) + per_ms - 1) / per_ms;
+}
+
 /* M5_EmuHw 5dc0 / 5d08: one 16.16 increment per elapsed ms.
    23h=39h, 24h=98h encode a four-millisecond FIFO timebase. */
 uint64_t ma5_fifo_ms(uint64_t score_ms) {
