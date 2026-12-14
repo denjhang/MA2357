@@ -286,11 +286,10 @@ static void controls(player *p, int j) {
   unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
                ma2_attenuation(p->master) + ma2_attenuation(s->velocity);
   a = clamp(a, 192);
-  unsigned ratio = (unsigned)llround(
-      65536.0 * exp2(((int)c->bend - 8192) * c->bend_range / 98304.0));
+  unsigned ratio;
   if (p->model == 5) {
-    /* SMW5 rounds to 1/1024 before M5_EmuHw 4354 drops bit zero. */
-    ratio = (ratio + 32u) & ~127u;
+    /* M5_EmuHw 4354 drops bit zero of the 12-bit FIFO multiplier. */
+    ratio = (ma5_bend_code(c->bend >> 7, c->bend_range) & ~1u) << 6;
     c->gain_target =
         ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
     ma5_pan_indices(c->pan_target, c->pan);
@@ -299,7 +298,9 @@ static void controls(player *p, int j) {
       memcpy(c->pan_pos, c->pan_target, sizeof c->pan_pos);
     }
     c->gain_set = 1;
-  }
+  } else
+    ratio = (unsigned)llround(
+        65536.0 * exp2(((int)c->bend - 8192) * c->bend_range / 98304.0));
   if (j < FM) {
     ma2_fm *v = &p->fm[j].control;
     unsigned key = p->model == 5 ? ma5_fm_tuned(s->key, s->tuning) : ma2_note(s->key);
@@ -562,6 +563,16 @@ static int allocate(player *p, int wave, int filter) {
     p->steals++;
   return best;
 }
+static void latch_initial_levels(player *p) {
+  for (int i = 0; i < 16; i++) {
+    channel *q = p->ch + i;
+    ma5_pan_indices(q->pan_pos, q->pan);
+    ma5_pan_indices(q->pan_target, q->pan);
+    q->gain_set = 1;
+    q->gain_pos = q->gain_target =
+        ma5_gain_index(ma5_level(ma5_level(q->vol, p->master), q->exp));
+  }
+}
 static int exclusive(player *p, const ma_event *e) {
   const uint8_t *v = e->data;
   size_t n = e->length;
@@ -593,6 +604,10 @@ static int exclusive(player *p, const ma_event *e) {
     p->stream_pan[v[5]] = v[6] == 0 ? (v[7] & 127) : v[6] == 1 ? 255 : 128;
   } else if (cmd == (m7 ? 32u : 0u)) {
     p->master = v[5] & 127;
+    /* The initial master write commits the channel levels. Subsequent
+       CC7/CC10 writes at the same timestamp ramp from these values. */
+    if (p->reference_mode && !p->frame && !p->started)
+      latch_initial_levels(p);
     for (int j = 0; j < VOICES; j++)
       if (p->slots[j].active)
         controls(p, j);
@@ -823,8 +838,10 @@ static int note(player *p, const ma_event *e) {
         j = i;
         break;
       }
-      /* An open hat takes over the held pedal/closed hat slot. */
-      if (kind && drum && note == 46 && (s->note == 42 || s->note == 44)) {
+      /* A new hat takes over a held pedal/closed hat. The previous
+         key's release must not shorten the new key's gate. */
+      if (kind && drum && (note == 42 || note == 44 || note == 46) &&
+          (s->note == 42 || s->note == 44)) {
         j = i;
         break;
       }
@@ -903,6 +920,12 @@ static int note(player *p, const ma_event *e) {
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
   }
+  /* A WT filter upload at FIFO 0x219 replaces its delay state. A
+     one-byte retrigger of the same parameters retains the integrators.
+     Exclude the per-key tracking offset from the patch comparison. */
+  int reload_wt = kind && filter && p->reference_mode &&
+                  (!p->filtered[j] ||
+                   memcmp(p->filter_patch[j] + 1, filter + 1, 24) != 0);
   if (filter && (!kind || p->reference_mode)) {
     unsigned offset = ma5_filter_tracking(note, filter[26]);
     uint8_t *patch = p->filter_patch[j];
@@ -929,7 +952,7 @@ static int note(player *p, const ma_event *e) {
           f->random_target = random_target;
         }
       }
-      if (!kind || p->reference_mode) {
+      if (!kind || (p->reference_mode && !reload_wt)) {
         f->first = first;
         f->second = second;
       }
@@ -961,16 +984,8 @@ static int event(void *ctx, const ma_event *e) {
     /* A zero-time NOP can separate the initial controller levels from
        the first ramped writes even before the first note. */
     if (p->reference_mode && !p->started && e->status == 255 && e->a == 0 &&
-        p->frame == p->first) {
-      for (int i = 0; i < 16; i++) {
-        channel *q = p->ch + i;
-        ma5_pan_indices(q->pan_pos, q->pan);
-        ma5_pan_indices(q->pan_target, q->pan);
-        q->gain_set = 1;
-        q->gain_pos = q->gain_target =
-            ma5_gain_index(ma5_level(ma5_level(q->vol, p->master), q->exp));
-      }
-    }
+        p->frame == p->first)
+      latch_initial_levels(p);
     return e->status == 240 ? exclusive(p, e) : 0;
   case 8:
   case 9:

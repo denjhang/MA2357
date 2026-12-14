@@ -15,6 +15,8 @@ int ma57_load_fm(ma57_tone *t, const uint8_t *v, size_t n, int format);
 void ma57_mix_fm(ma57_tone *t, const ma57_waves *waves, int model, int32_t *l,
                  int32_t *r, unsigned n);
 unsigned ma5_gain_index(unsigned level);
+/* SMW5 pitch multiplier before hardware truncation, unity = 1024. */
+unsigned ma5_bend_code(unsigned high, unsigned semitones);
 unsigned ma5_gain_scale(unsigned pos);
 void ma5_pan_indices(unsigned indices[2], unsigned pan);
 void ma5_gain_ramp(uint32_t out[2], unsigned pos, unsigned velocity,

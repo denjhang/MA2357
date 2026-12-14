@@ -23,6 +23,15 @@ int main(void) {
   CHECK(pan5[0] == 0 && pan5[1] == 1024);
   CHECK(ma5_gain_scale(0) == 0 && ma5_gain_scale(1024) == 32768);
   CHECK(ma5_gain_index(84) == 884 && ma5_gain_index(93) == 917);
+  CHECK(ma5_bend_code(126, 2) == 1145);
+  CHECK(ma5_bend_code(127, 2) == 1149);
+  CHECK(ma5_bend_code(127, 24) == 4095);
+  /* Word-wise checksum of 3,200 captured x86 FIFO pitch writes. */
+  uint32_t bend_hash = 2166136261u;
+  for (unsigned range = 0; range <= 24; range++)
+    for (unsigned high = 0; high < 128; high++)
+      bend_hash = (bend_hash ^ ma5_bend_code(high, range)) * 16777619u;
+  CHECK(bend_hash == 0x0baf5362u);
   CHECK(ma5_gain_scale(884) == 15393 && ma5_gain_scale(917) == 18393);
   CHECK(ma5_filter_tracking(74, 0) == 0);
   CHECK(ma5_filter_tracking(74, 1) == 1596);

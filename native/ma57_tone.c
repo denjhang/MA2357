@@ -137,6 +137,14 @@ void ma5_gain(uint32_t out[2], unsigned level, unsigned velocity, unsigned pan,
               unsigned fixed, unsigned index, unsigned bypass) {
   ma5_gain_at(out, ma5_gain_index(level), velocity, pan, fixed, index, bypass);
 }
+unsigned ma5_bend_code(unsigned high, unsigned semitones) {
+  if (high > 127 || semitones > 24)
+    return 1024;
+  int delta = high == 127 ? 64 : (int)high - 64;
+  unsigned code = (unsigned)llround(1024.0 * exp2(delta * (double)semitones / 768.0));
+  return code > 4095 ? 4095 : code;
+}
+
 unsigned ma5_gain_index(unsigned level) {
   static const unsigned short target[32] = {
       0,   1,   117, 233, 320, 391, 451, 502,  547,  587, 623,
