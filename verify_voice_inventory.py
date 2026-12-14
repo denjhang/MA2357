@@ -19,10 +19,22 @@ def array(text, name):
     return [int(n, 0) for n in re.findall(r"-?0x[0-9a-fA-F]+|-?\d+", body)]
 
 
+def melody_rows():
+    doc = Path(__file__).with_name("FEATURES.md").read_text(encoding="utf8")
+    table = doc.split("### 旋律程序表", 1)[1].split("### 打击乐键位表", 1)[0]
+    rows = [line.strip("| ").split(" | ") for line in table.splitlines()
+            if re.match(r"^\| [0-9]+ \|", line)]
+    require(len(rows) == 128 and all(len(row) == 6 and row[0] == str(i)
+                                     for i, row in enumerate(rows)), "documented PCs")
+    return rows
+
+
 def check_tables(dm, dll_root):
     text = (Path(__file__).parent / "native/tables.inc").read_text(encoding="utf8")
     melody = bytes(array(text, "t_melody"))
     presets = [melody[i:i+81] for i in range(0, len(melody), 81)]
+    for pc, row in enumerate(melody_rows()):
+        require(row[3] == str(presets[pc][4]), f"MA2 ALG PC {pc}")
     types = array(text, "t_perctype")
     wt = bytes(array(text, "t_percwt"))
     require(len(set(presets)) == len(presets) == 128, "melody records")
@@ -139,6 +151,7 @@ def check_banks(root):
     hv = []
     for mode in ("16", "32"):
         keys = set()
+        melodies = {}
         algorithms = Counter()
         for suffix in (mode, mode + "U"):
             a = (root / f"DefMA3_{suffix}.vm3").read_bytes()
@@ -155,6 +168,9 @@ def check_banks(root):
                 require(a[i+3:i+8] == b[i+19:i+24] and a[i+24:j] == b[i+24:j],
                         f"VM3/VM5 voice mismatch at {suffix} offset {i}")
                 msb, lsb, pc, note, kind = b[i+19:i+24]
+                if msb == 124:
+                    name = b[i+2:i+17].strip(b"\0 ").decode("ascii")
+                    melodies[lsb, pc] = (name, b[i+24:j])
                 if msb == 125:
                     wt_keys = (31, 33, 35, 36, 38, 40, 41, 42, 43, 44, 45,
                                46, 47, 48, 49, 50, 51, 52, 55, 57, 59)
@@ -185,6 +201,22 @@ def check_banks(root):
             else:
                 require(tag == b"WVM5" and size == 20, "WVM5")
         require(len(keys) == 2277, "factory addresses")
+        distinct = len({params for _, params in melodies.values()})
+        require(distinct == (256 if mode == "16" else 146), "unique FM parameters")
+        changed = 0
+        for pc, row in enumerate(melody_rows()):
+            name, base = melodies[0, pc]
+            other, alt = melodies[10, pc]
+            require(name == other == row[2], f"program name {mode}/{pc}")
+            require(all(melodies[l, pc] == (name, base) for l in range(1, 10)),
+                    f"LSB 1-9 {mode}/{pc}")
+            changed += base != alt
+            pair = f"{base[2] & 7} / {alt[2] & 7}"
+            if mode == "32" and base != alt:
+                pair += " ★"
+            require(row[4 if mode == "16" else 5] == pair, f"ALG {mode}/{pc}")
+        require(changed == (128 if mode == "16" else 18), "LSB 10 changes")
+        print(mode, distinct, "distinct melodies,", changed, "LSB 10 changes")
         expected = [326, 0, 30, 285, 105, 1178, 31, 112] if mode == "16" else [1843, 224] + [0]*6
         require([algorithms[i] for i in range(8)] == expected, "bank algorithms")
     require(hv[0] == hv[1], "HVM5 variants differ")
