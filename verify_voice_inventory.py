@@ -1,4 +1,4 @@
-"""Recheck FEATURES.md against tables.inc and optional local reference trees."""
+"""Recheck VOICES.md against tables.inc and optional local reference trees."""
 
 import argparse
 import hashlib
@@ -20,7 +20,7 @@ def array(text, name):
 
 
 def melody_rows():
-    doc = Path(__file__).with_name("FEATURES.md").read_text(encoding="utf8")
+    doc = Path(__file__).with_name("VOICES.md").read_text(encoding="utf8")
     table = doc.split("### 旋律程序表", 1)[1].split("### 打击乐键位表", 1)[0]
     rows = [line.strip("| ").split(" | ") for line in table.splitlines()
             if re.match(r"^\| [0-9]+ \|", line)]
@@ -141,7 +141,7 @@ def check_editor(path):
                         labels[rid] = pe.get_data(addr, length).decode("utf-16le")
                     addr += length
     require(set(labels) == set(range(1321, 1351)) - {1323}, "MA7 editor string IDs")
-    doc = Path(__file__).with_name("FEATURES.md").read_text(encoding="utf8")
+    doc = Path(__file__).with_name("VOICES.md").read_text(encoding="utf8")
     for rid, label in labels.items():
         require(f"| {rid} | {label} |" in doc, f"editor label {rid}")
     print("29 MA7 editor labels match (resource IDs only, not wave ID assignments)")
