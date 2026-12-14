@@ -487,7 +487,8 @@ static int event(void *ctx, const ma_event *e) {
     c->program = e->a;
     return 0;
   case 14:
-    c->bend = e->a + 128 * e->b;
+    /* M5_EmuSmw5 100d7de0 and 100d8ee0 consume but discard the LSB. */
+    c->bend = (p->model == 5 ? 0 : e->a) + 128 * e->b;
     break;
   case 11:
     switch (e->a) {
@@ -508,6 +509,13 @@ static int event(void *ctx, const ma_event *e) {
       break;
     case 11:
       c->exp = e->b;
+      break;
+    case 15:
+      if (p->model != 5 || e->b > 24) {
+        p->unknown++;
+        return 0;
+      }
+      c->bend_range = e->b;
       break;
     case 64:
       c->pedal = e->b >= 64;
