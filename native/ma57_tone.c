@@ -291,7 +291,7 @@ void ma5_filter_voice(ma7_lpf *f, const ma5_filter_tables *tables,
   }
   f->stage = MA7_KEY_ON;
 }
-int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed) {
+static int32_t wt_envelope(ma2_wt *v) {
   uint8_t *s = v->v;
   uint32_t stage = get32(s + 104), level = get32(s + 152),
            gain = get32(s + 164);
@@ -315,11 +315,46 @@ int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed) {
   }
   memcpy(s + 104, &stage, 4);
   memcpy(s + 152, &level, 4);
-  if (!gain)
+  return (int32_t)(((level >> 16) * gain) >> 15);
+}
+
+int32_t ma5_wt_sample(ma2_wt *v, ma5_wt_tail *tail, const int16_t *wave) {
+  uint8_t *s = v->v;
+  uint32_t stage = get32(s + 104), end = get32(s + 32), loop = get32(s + 28);
+  if (!stage || !end || end > 65535 || !wave)
+    return 0;
+  int32_t amp = wt_envelope(v);
+  if (tail->ended)
+    return (tail->last * amp) >> 15;
+  uint32_t pos = stage == 2 ? 0 : get32(s + 116);
+  uint32_t i = pos >> 16;
+  if (i > end)
+    i = end;
+  uint32_t next = i + 1 < end ? i + 1 : loop < end ? loop : i;
+  int32_t value =
+      wave[i] + (((int64_t)(wave[next] - wave[i]) * (pos & 65535)) >> 16);
+  tail->last = (value * amp) >> 15;
+  pos += get32(s + 168);
+  uint32_t limit = end << 16;
+  if (pos >= limit) {
+    if (loop < end)
+      pos = (pos - limit + (loop << 16)) % limit;
+    else
+      tail->ended = 1;
+  }
+  memcpy(s + 116, &pos, 4);
+  return tail->last;
+}
+
+int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed) {
+  if (!get32(v->v + 104))
+    return 0;
+  int32_t amp = wt_envelope(v);
+  if (!get32(v->v + 164))
     return 0;
   uint32_t old = *seed;
   *seed = (old << 1) + (((old >> 31) ^ (old >> 2)) | (!old));
-  return ((int32_t)old >> 16) * (int32_t)(((level >> 16) * gain) >> 15) >> 15;
+  return ((int32_t)old >> 16) * amp >> 15;
 }
 
 /* M5_EmuSmw5 commands 0x24 and 0x25 update resonance and the

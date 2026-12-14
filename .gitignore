@@ -58,3 +58,4 @@
 !/ma5_batch.py
 !/verify_ma5_packed.py
 !/verify_ma5_mix.py
+!/verify_ma5_wt.py

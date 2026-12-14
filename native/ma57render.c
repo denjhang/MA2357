@@ -50,6 +50,7 @@ typedef struct {
   uint32_t filter_noise[VOICES][4], wave_noise[WT];
   uint8_t filter_ch, resonance, cutoff;
   const uint8_t *filter_data[VOICES];
+  ma5_wt_tail tail[WT];
   uint8_t filtered[VOICES], noise_mode[WT];
   ma57_tone fm[FM];
   ma2 wt[WT / 8];
@@ -287,29 +288,16 @@ static int run(player *p, uint64_t until) {
         ma2_wt *v = m->wt + j % 8;
         ma3_wt_tick(v, n);
         if (p->model == 5) {
-          int32_t wl[64] = {0}, wr[64] = {0};
-          if (p->filtered[j]) {
-            uint32_t gain[2];
-            memcpy(gain, v->v + 56, 8);
-            if (!p->noise_mode[j - FM]) {
-              const uint32_t mono[2] = {32768, 0};
-              memcpy(v->v + 56, mono, 8);
-              ma2_wt_add(v, m->samples[j % 8], wl, wr, n);
-              memcpy(v->v + 56, gain, 8);
-            }
-            for (unsigned i = 0; i < n; i++) {
-              int x = p->noise_mode[j - FM]
-                          ? ma5_noise_sample(v, &p->wave_noise[j - FM])
-                          : wl[i];
+          uint32_t gain[2];
+          memcpy(gain, v->v + 56, 8);
+          for (unsigned i = 0; i < n; i++) {
+            int x = p->noise_mode[j - FM]
+                        ? ma5_noise_sample(v, &p->wave_noise[j - FM])
+                        : ma5_wt_sample(v, &p->tail[j - FM], m->samples[j % 8]);
+            if (p->filtered[j])
               x = ma5_lpf_step(&p->filters5[j][0], x);
-              wl[i] = (int64_t)x * gain[0] >> 15;
-              wr[i] = (int64_t)x * gain[1] >> 15;
-            }
-          } else
-            ma2_wt_add(v, m->samples[j % 8], wl, wr, n);
-          for (unsigned k = 0; k < n; k++) {
-            l[k] += (int)p->wt_scale * wl[k];
-            r[k] += (int)p->wt_scale * wr[k];
+            l[i] += (int)p->wt_scale * (int32_t)(((int64_t)x * gain[0]) >> 15);
+            r[i] += (int)p->wt_scale * (int32_t)(((int64_t)x * gain[1]) >> 15);
           }
         } else
           ma2_wt_add(v, m->samples[j % 8], l, r, n);
@@ -630,6 +618,7 @@ static int note(player *p, const ma_event *e) {
     memset(m->wt + j % 8, 0, sizeof(ma2_wt));
     if (ma2_wt_voice(m, j % 8, v, 40, s->p, s->n + 1))
       return 0;
+    p->tail[j - FM] = (ma5_wt_tail){0};
     p->noise_mode[j - FM] = noise;
     key = drum ? 60 : note;
     ma2_wt_key(m->wt + j % 8, 1);
