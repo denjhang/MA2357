@@ -34,6 +34,23 @@ def levels(x):
     )
 
 
+def drift(x, y):
+    # Half-second stereo windows every three seconds. Do not realign the error metrics.
+    lags = np.arange(-2400, 2401)
+    out = []
+    for i in range(0, len(x) - 23999, 144000):
+        a, b = x[i : i + 24000], y[i : i + 24000]
+        energy = np.sqrt(np.sum(a * a) * np.sum(b * b))
+        if not energy:
+            continue
+        f = np.fft.rfft(a, 65536, axis=0)
+        g = np.fft.rfft(b, 65536, axis=0)
+        cc = np.fft.irfft((f * g.conj()).sum(axis=1), 65536)
+        k = int(lags[cc[lags].argmax()])
+        out.append([i // 48000, k, round(float(cc[k] / energy), 6)])
+    return out
+
+
 def compare(a, b):
     i, j = onset(a), onset(b)
     n = min(len(a) - i, len(b) - j)
@@ -55,6 +72,7 @@ def compare(a, b):
         frames=[len(a), len(b)],
         onset=[i, j],
         compared=n,
+        lag_windows=drift(x, y),
         tail=[len(a) - i - n, len(b) - j - n],
         reference=levels(x),
         candidate=levels(y),

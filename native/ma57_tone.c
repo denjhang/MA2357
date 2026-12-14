@@ -425,3 +425,12 @@ unsigned ma5_wt_pitch_code(unsigned hz, unsigned note) {
   unsigned code = (block << 10) | (rounded & 1023);
   return code ? code : 1;
 }
+
+/* M5_EmuHw 5dc0 / 5d08: one 16.16 increment per elapsed ms.
+   23h=39h, 24h=98h encode a four-millisecond FIFO timebase. */
+uint64_t ma5_fifo_ms(uint64_t score_ms) {
+  const uint32_t period =
+      (uint32_t)((uint64_t)(0x3998u >> 2) * 0x43d0000u / 1000000u);
+  const uint32_t delta = (uint32_t)((UINT64_C(1) << 32) / period);
+  return score_ms - score_ms * (delta - 16384u) / delta;
+}

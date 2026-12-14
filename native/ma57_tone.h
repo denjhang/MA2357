@@ -36,4 +36,5 @@ void ma5_filter_control(ma7_lpf *f, const uint8_t raw[27], unsigned resonance,
 size_t ma5_unpack7(uint8_t *out, size_t cap, const uint8_t *src, size_t n);
 int16_t ma5_mix_output(int32_t main_bus, int32_t aux_bus, uint8_t reg,
                        int bypass);
+uint64_t ma5_fifo_ms(uint64_t score_ms);
 #endif

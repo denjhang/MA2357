@@ -66,6 +66,7 @@ typedef struct {
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
       unknown, filters, peak, clipped;
   uint64_t frame, first, limit;
+  int fifo_clock;
 } player;
 
 static unsigned clamp(unsigned x, unsigned max) { return x > max ? max : x; }
@@ -514,6 +515,12 @@ static void adjust_filter(player *p, int j) {
   for (int k = 0; k < (j < FM ? 4 : 1); k++)
     ma5_filter_control(&p->filters5[j][k], raw, p->resonance, p->cutoff);
 }
+static uint64_t event_frame(const player *p, uint64_t ms) {
+  uint64_t origin = p->first / 48;
+  if (p->fifo_clock && ms > origin)
+    ms = origin + ma5_fifo_ms(ms - origin);
+  return ms * 48;
+}
 static int note(player *p, const ma_event *e) {
   unsigned ch = e->channel, note = e->a;
   channel *c = &p->ch[ch];
@@ -550,7 +557,7 @@ static int note(player *p, const ma_event *e) {
       if (!p->stream[i].source || p->stream[i].end < p->stream[j].end)
         j = i;
     p->stream[j] = (playback){&p->clips[clip_id], p->frame,
-                              p->frame + 48ull * e->gate, ch, e->b};
+                              event_frame(p, e->ms + e->gate), ch, e->b};
     p->triggers++;
     return 1;
   }
@@ -580,7 +587,7 @@ static int note(player *p, const ma_event *e) {
     for (int i = 0; i < 32; i++) {
       slot *old = p->slots + i;
       if (old->active && !old->released && old->channel == ch) {
-        uint64_t end = p->frame + 48ull * e->gate;
+        uint64_t end = event_frame(p, e->ms + e->gate);
         if (old->off < end)
           old->off = end;
         old->note = note;
@@ -668,15 +675,15 @@ static int note(player *p, const ma_event *e) {
   }
   p->bypass[j] = t && t->format == 7 &&
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
-  p->slots[j] =
-      (slot){1, 0, ch, note, e->b, key, p->frame, p->frame + 48ull * e->gate};
+  p->slots[j] = (slot){1,    0,   ch,       note,
+                       e->b, key, p->frame, event_frame(p, e->ms + e->gate)};
   adjust_filter(p, j);
   controls(p, j);
   return 1;
 }
 static int event(void *ctx, const ma_event *e) {
   player *p = ctx;
-  if (run(p, e->ms * 48))
+  if (run(p, event_frame(p, e->ms)))
     return 1;
   unsigned ch = e->channel;
   channel *c = &p->ch[ch];
@@ -922,7 +929,8 @@ static int render(int argc, char **argv, int check) {
   if (p.model == 5 && measured)
     ma5_score_window(data, size, info.ms, &first, &limit);
   p.first = first * 48;
-  p.limit = limit * 48;
+  p.fifo_clock = p.model == 5 && measured;
+  p.limit = event_frame(&p, limit);
   if (p.out)
     header(p.out, (unsigned)(p.limit - p.first));
   rc = ma_score_file(data, size, &info, event, &p, NULL);
@@ -941,7 +949,7 @@ static int render(int argc, char **argv, int check) {
          p.model, crc, (unsigned long long)(p.limit - p.first), p.fm_notes,
          p.wt_notes, p.fallback, p.skipped, p.steals, p.unknown, p.filters,
          info.stream, p.peak, p.clipped, p.triggers, p.inactive_streams);
-  if (rc || !p.peak || p.frame != info.ms * 48) {
+  if (rc || !p.peak || p.frame != event_frame(&p, info.ms)) {
     if (!check)
       remove(argv[2]);
     return 1;

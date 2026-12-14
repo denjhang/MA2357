@@ -86,22 +86,39 @@ def main():
     p.add_argument("unicorn", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("song", type=Path)
-    p.add_argument("seconds", type=int, choices=range(1, 3601), metavar="SECONDS")
+    p.add_argument("seconds", type=int, nargs="?", metavar="SECONDS")
+    p.add_argument(
+        "--match",
+        type=Path,
+        help="Capture whole 20 ms blocks within this reference-mode WAV duration",
+    )
     args = p.parse_args()
+    if (args.seconds is None) == (args.match is None):
+        p.error("Specify seconds or --match WAV")
+    if args.match:
+        with wave.open(str(args.match), "rb") as w:
+            if w.getframerate() != 48000:
+                p.error("Expected a 48 kHz WAV")
+            blocks, tail = divmod(w.getnframes(), 960)
+            print("Frames outside whole capture blocks", tail)
+    else:
+        blocks = args.seconds * 50
+    if not 1 <= blocks <= 180000:
+        p.error("Duration must be 0.02 to 3600 seconds")
     dest = args.output.resolve()
     build(args.source.resolve(), dest, args.unicorn.resolve())
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(
-            [dest / "capture.exe", "input.mmf", str(args.seconds)],
+            [dest / "capture.exe", "input.mmf", str(blocks / 50)],
             cwd=dest,
             stdout=log,
             stderr=log,
             check=True,
-            timeout=120 + 60 * args.seconds,
+            timeout=120 + 60 * (blocks / 50),
         )
     with wave.open(str(dest / "ma5u_test.wav"), "rb") as w:
-        n = args.seconds * 48000
+        n = blocks * 960
         if (w.getframerate(), w.getsampwidth(), w.getnchannels(), w.getnframes()) != (
             48000,
             2,
