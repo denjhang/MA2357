@@ -18,7 +18,7 @@ def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def build(src, dest, library, buses=False):
+def build(src, dest, library, buses=False, bus_frames=0):
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
         ("M5_EmuHw.dll", "f2702720d017"),
@@ -74,9 +74,17 @@ def build(src, dest, library, buses=False):
         if (n>1024) abort();
         if (!logs[j]) logs[j]=fopen(j?"dry.s32":"fm.s32","wb");
         if(!logs[j] || uc_mem_read(uc,ptr[0],block[0],4*n) || uc_mem_read(uc,ptr[1],block[1],4*n)) abort();
+        static uint32_t captured[2];
+        const uint32_t target=MA5_BUS_FRAMES;
+        if(target && n>target-captured[j]) n=target-captured[j];
         for(unsigned i=0;i<n;i++){
             uint32_t pair[2]={block[0][i],block[1][i]};
             if(fwrite(pair,8,1,logs[j])!=1) abort();
+        }
+        captured[j]+=n;
+        if(target && captured[0]==target && captured[1]==target){
+            if(fclose(logs[0]) || fclose(logs[1])) abort();
+            exit(0);
         }
         return;
     }
@@ -92,6 +100,8 @@ def build(src, dest, library, buses=False):
          uc_hook_add(c->uc,&taps[1],UC_HOOK_CODE,hook_code,c,0x2b01cd1,0x2b01cd1)) abort(); }
     """ + anchor,
         )
+    if buses:
+        s = f"#define MA5_BUS_FRAMES {bus_frames}u\n" + s
     (dest / "capture.c").write_text(s, encoding="utf8")
     stubs = (src / "win32_stubs.c").read_text(encoding="utf-8-sig")
     stubs = replace_once(stubs, "uint8_t code[14] = {", "uint8_t code[] = {")
@@ -147,11 +157,15 @@ def main():
         help="Capture enough 20 ms blocks to cover this reference-mode WAV",
     )
     p.add_argument("--buses", action="store_true")
+    lengths.add_argument("--bus-frames", type=int,
+                         help="Stop at exactly N internal bus frames, without a host WAV")
     args = p.parse_args()
     target = args.match or args.cover
-    if (args.seconds is None) == (target is None):
-        p.error("Specify seconds, --match WAV or --cover WAV")
-    if target:
+    if sum(x is not None for x in (args.seconds, target, args.bus_frames)) != 1:
+        p.error("Specify seconds, --match WAV, --cover WAV or --bus-frames N")
+    if args.bus_frames is not None:
+        blocks = (args.bus_frames + 959) // 960
+    elif target:
         with wave.open(str(target), "rb") as w:
             if w.getframerate() != 48000:
                 p.error("Expected a 48 kHz WAV")
@@ -163,7 +177,8 @@ def main():
     if not 1 <= blocks <= 180000:
         p.error("Duration must be 0.02 to 3600 seconds")
     dest = args.output.resolve()
-    build(args.source.resolve(), dest, args.unicorn.resolve(), args.buses)
+    build(args.source.resolve(), dest, args.unicorn.resolve(),
+          args.buses or bool(args.bus_frames), args.bus_frames or 0)
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(
@@ -174,6 +189,13 @@ def main():
             check=True,
             timeout=120 + 60 * (blocks / 50),
         )
+    if args.bus_frames:
+        (dest / "ma5u_test.wav").unlink(missing_ok=True)
+        for name in ("fm.s32", "dry.s32"):
+            if (dest / name).stat().st_size != args.bus_frames * 8:
+                raise ValueError("Incomplete reference bus capture")
+        print("Captured", args.bus_frames, "internal frames")
+        return
     with wave.open(str(dest / "ma5u_test.wav"), "rb") as w:
         n = blocks * 960
         if (w.getframerate(), w.getsampwidth(), w.getnchannels(), w.getnframes()) != (

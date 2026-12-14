@@ -36,6 +36,18 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(result["dry"]["first_frame"], n - 1)
                 self.assertEqual(result["non_fm"]["different_samples"], 1)
 
+    def test_exact_buses_without_host(self):
+        self.capture(1200)
+        (self.root / "ma5u_test.wav").unlink()
+        self.trace.write_bytes(bytes(1200 * 16))
+        report = check(self.root, self.trace, bus_only=True)
+        self.assertNotIn("capture_vs_scaled_dry", report)
+        self.assertEqual(report["dry"]["different_samples"], 0)
+        for frames in (1199, 1201):
+            self.trace.write_bytes(bytes(frames * 16))
+            with self.assertRaises(ValueError):
+                check(self.root, self.trace, bus_only=True)
+
     def test_wrong_capture_length(self):
         self.trace.write_bytes(bytes(1200 * 16))
         for n in (960, 1200, 1919, 2880):

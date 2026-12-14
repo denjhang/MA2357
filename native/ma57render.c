@@ -1236,7 +1236,12 @@ static int render(int argc, char **argv, int check) {
          p.model, crc, (unsigned long long)(p.limit - p.first), p.fm_notes,
          p.wt_notes, p.fallback, p.skipped, p.steals, p.unknown, p.filters,
          info.stream, p.peak, p.clipped, p.triggers, p.inactive_streams);
-  if (rc || !p.peak || p.frame != event_frame(&p, info.ms)) {
+  /* A valid reference score may be silent even with assigned FM notes.
+     Keep peak=0 visible to batch diagnostics and reject empty renders. */
+  int silent_score = p.reference_mode && p.model == 5 && p.limit > p.first &&
+                     (p.fm_notes || p.wt_notes || p.triggers) &&
+                     !p.skipped && !p.unknown;
+  if (rc || (!p.peak && !silent_score) || p.frame != event_frame(&p, info.ms)) {
     if (!check)
       remove(argv[2]);
     return 1;

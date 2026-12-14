@@ -1,4 +1,4 @@
-"""Check MA5 FM and dry buses against seven original x86 captures."""
+"""Check MA5 FM and dry buses against original x86 captures."""
 
 import argparse
 import hashlib
@@ -6,9 +6,16 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import wave
 
 
+SILENT = "609875c400e83007f27ace6e9cc037b74ad3a97cc45f9dceebdfc8a01111c7c1"
 CAPTURES = {
+    SILENT: (
+        28416,
+        "2d188bd44694bc5f5711cecb33f79f25dbd84eb791cd753ffc5e1a09f6e42716",
+        "2d188bd44694bc5f5711cecb33f79f25dbd84eb791cd753ffc5e1a09f6e42716",
+    ),
     "e05b4e0a82063390bb431be7ab72f56e721422a8bd69f1079262a4f8a657b05e": (
         96000,
         "75c9150c94d661361fca80f80ccfc298d330b269393ab69703107410a1d04238",
@@ -62,6 +69,11 @@ def verify(renderer, score):
             raw = fp.read(frames * 16)
         if len(raw) != frames * 16:
             raise ValueError("Short trace")
+        if key == SILENT:
+            with wave.open(str(Path(folder) / "out.wav"), "rb") as w:
+                if (w.getparams()[:4] != (2, 2, 48000, frames)
+                        or w.readframes(frames) != bytes(4 * frames)):
+                    raise ValueError("Expected a complete silent stereo WAV")
         pairs = memoryview(raw).cast("Q")
         for lane, label, expected in ((0, "FM", expected_fm), (1, "dry", expected_dry)):
             if hashlib.sha256(pairs[lane::2].tobytes()).hexdigest() != expected:
