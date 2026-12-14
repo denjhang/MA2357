@@ -7,6 +7,12 @@ from unicorn.x86_const import UC_X86_REG_ECX,UC_X86_REG_ESP,UC_X86_REG_EIP
 f.load('dll/f2702720d017/M5_EmuHw.dll')
 cpu=f.cpu
 lib=C.CDLL(str(Path('native/tone_test.dll').resolve()))
+indices=(C.c_uint*2)()
+for pan in range(128):
+    lib.ma5_pan_indices(indices,pan)
+    expected=tuple(unpack('<I',cpu.mem_read(base+4*(pan//4),4))[0]>>16
+                   for base in (0x10033480,0x10033500))
+    assert tuple(indices)==expected,(pan,tuple(indices),expected)
 def call(addr,*args):
     cpu.mem_write(f.SP,pack('<I',f.STOP)+pack('<%dI'%len(args),*args))
     cpu.reg_write(UC_X86_REG_ECX,f.S)

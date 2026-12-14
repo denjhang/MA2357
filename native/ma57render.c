@@ -22,6 +22,7 @@ typedef struct {
   uint8_t msb, lsb, bank, sub, program, vol, exp, pan, mod, pedal, bend_range,
       rpn1, rpn2;
   unsigned bend, mono, gain_pos, gain_target, gain_set;
+  unsigned pan_pos[2], pan_target[2];
 } channel;
 typedef struct {
   uint8_t bank, sub, program, note, type, format, base;
@@ -68,7 +69,7 @@ typedef struct {
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
       unknown, filters, peak, clipped;
   uint64_t frame, first, limit;
-  int reference_mode;
+  int reference_mode, extended_fm;
 #ifdef MA5_TRACE_BUSES
   FILE *bus_out;
 #endif
@@ -135,6 +136,10 @@ static void streams(player *p, const uint8_t *data, size_t size) {
     size_t n = be32(data + i + 4);
     if (n > size - i - 8)
       return;
+    /* CNTI content type selects the extra FM page at FIFO 0x110.
+       SysEx 07 alone does not determine the slot count. */
+    if (n >= 2 && !memcmp(data + i, "CNTI", 4))
+      p->extended_fm = data[i + 9] >= 0x36 && data[i + 9] <= 0x38;
     if (!memcmp(data + i, "MTR", 3)) {
       const uint8_t *body = data + i + 8;
       for (size_t j = body[0] == 3 ? 36 : 20; j + 8 <= n;) {
@@ -224,14 +229,15 @@ static void gain5(player *p, int j) {
   uint32_t pair[2];
   if (j < FM) {
     uint8_t *v = p->fm[j].control.v;
-    ma5_gain_at(pair, c->gain_pos, velocity, c->pan, v[6], v[5], p->bypass[j]);
+    ma5_gain_ramp(pair, c->gain_pos, velocity, c->pan_pos, v[6], v[5],
+                  p->bypass[j]);
     for (int side = 0; side < 2; side++)
       pair[side] = (pair[side] * p->bus_gain) >> 15;
     memcpy(v + 408, pair, 8);
   } else {
     uint8_t *v = p->wt[(j - FM) / 8].wt[j % 8].v;
-    ma5_gain_at(pair, c->gain_pos, velocity, c->pan, v[66], v[64],
-                p->bypass[j]);
+    ma5_gain_ramp(pair, c->gain_pos, velocity, c->pan_pos, v[66], v[64],
+                  p->bypass[j]);
     memcpy(v + 56, pair, 8);
   }
 }
@@ -249,8 +255,11 @@ static void controls(player *p, int j) {
     ratio = (ratio + 32u) & ~127u;
     c->gain_target =
         ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
-    if (!c->gain_set || !p->reference_mode)
+    ma5_pan_indices(c->pan_target, c->pan);
+    if (!c->gain_set || !p->reference_mode) {
       c->gain_pos = c->gain_target;
+      memcpy(c->pan_pos, c->pan_target, sizeof c->pan_pos);
+    }
     c->gain_set = 1;
   }
   if (j < FM) {
@@ -293,6 +302,18 @@ static void release(player *p, int j) {
     ma2_key(&p->fm[j].control, 0);
   else
     ma2_wt_key(&p->wt[(j - FM) / 8].wt[j % 8], 0);
+}
+static int advance_gain(unsigned *current, unsigned target, unsigned n) {
+  int diff = (int)target - (int)*current;
+  if (!diff)
+    return 0;
+  if (abs(diff) <= (int)n + 1)
+    *current = target;
+  else if (diff > 0)
+    *current += n;
+  else
+    *current -= n;
+  return 1;
 }
 static int run(player *p, uint64_t until) {
   if (until > 3600ull * RATE)
@@ -440,12 +461,11 @@ static int run(player *p, uint64_t until) {
     if (p->reference_mode) {
       for (unsigned ch = 0; ch < 32; ch++) {
         channel *c = p->ch + ch;
-        if (c->gain_pos == c->gain_target)
+        int changed = advance_gain(&c->gain_pos, c->gain_target, n);
+        for (int side = 0; side < 2; side++)
+          changed |= advance_gain(&c->pan_pos[side], c->pan_target[side], n);
+        if (!changed)
           continue;
-        int diff = (int)c->gain_target - (int)c->gain_pos;
-        c->gain_pos += diff > (int)n ? (int)n : diff < -(int)n ? -(int)n : diff;
-        if (abs((int)c->gain_target - (int)c->gain_pos) <= 1)
-          c->gain_pos = c->gain_target;
         for (int j = 0; j < VOICES; j++)
           if (p->slots[j].active && p->slots[j].channel == ch)
             gain5(p, j);
@@ -458,7 +478,7 @@ static int run(player *p, uint64_t until) {
 static int allocate(player *p, int wave, int filter) {
   int first = wave ? FM : 0, last = wave ? VOICES : p->model == 7 ? FM : 32;
   if (p->reference_mode) {
-    last = first + 16;
+    last = first + (!wave && p->extended_fm ? 32 : 16);
     if (filter) {
       if (p->slots[first].active && !p->slots[first].released &&
           p->slots[first].off > p->frame)
@@ -709,7 +729,8 @@ static int note(player *p, const ma_event *e) {
   if (!kind && c->mono) {
     for (int i = 0; i < 32; i++) {
       slot *old = p->slots + i;
-      if (old->active && !old->released && old->channel == ch) {
+      if (old->active && !old->released && old->channel == ch &&
+          (!p->reference_mode || old->off > p->frame)) {
         uint64_t end = event_frame(p, e->ms + e->gate);
         if (old->off < end)
           old->off = end;
@@ -845,6 +866,8 @@ static int event(void *ctx, const ma_event *e) {
         p->frame == p->first) {
       for (int i = 0; i < 16; i++) {
         channel *q = p->ch + i;
+        ma5_pan_indices(q->pan_pos, q->pan);
+        ma5_pan_indices(q->pan_target, q->pan);
         q->gain_set = 1;
         q->gain_pos = q->gain_target =
             ma5_gain_index(ma5_level(ma5_level(q->vol, p->master), q->exp));
@@ -886,7 +909,17 @@ static int event(void *ctx, const ma_event *e) {
       c->vol = e->b;
       break;
     case 10:
+      if (p->reference_mode && !c->gain_set && p->first &&
+          p->frame >= p->first) {
+        c->gain_set = 1;
+        c->gain_pos = c->gain_target =
+            ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
+        ma5_pan_indices(c->pan_pos, c->pan);
+      }
       c->pan = e->b;
+      ma5_pan_indices(c->pan_target, c->pan);
+      if (!c->gain_set)
+        ma5_pan_indices(c->pan_pos, c->pan);
       break;
     case 11:
       c->exp = e->b;

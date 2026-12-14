@@ -16,6 +16,11 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  unsigned pan5[2];
+  ma5_pan_indices(pan5, 64);
+  CHECK(pan5[0] == 960 && pan5[1] == 960);
+  ma5_pan_indices(pan5, 127);
+  CHECK(pan5[0] == 0 && pan5[1] == 1024);
   CHECK(ma5_gain_scale(0) == 0 && ma5_gain_scale(1024) == 32768);
   CHECK(ma5_gain_index(84) == 884 && ma5_gain_index(93) == 917);
   CHECK(ma5_gain_scale(884) == 15393 && ma5_gain_scale(917) == 18393);

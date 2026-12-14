@@ -151,18 +151,28 @@ unsigned ma5_gain_scale(unsigned pos) {
 }
 void ma5_gain_at(uint32_t out[2], unsigned pos, unsigned velocity, unsigned pan,
                  unsigned fixed, unsigned index, unsigned bypass) {
-  static const unsigned short left[32] = {
-      32768, 32768, 32591, 32416, 32068, 31723, 31214, 30713,
-      30057, 29257, 28478, 27570, 26548, 25564, 24352, 23197,
-      23197, 21979, 20712, 19309, 17903, 16422, 14902, 13377,
-      11752, 10159, 8501,  6814,  5146,  3433,  1720,  0};
+  unsigned indices[2];
+  ma5_pan_indices(indices, pan);
+  ma5_gain_ramp(out, pos, velocity, indices, fixed, index, bypass);
+}
+void ma5_pan_indices(unsigned indices[2], unsigned pan) {
+  static const uint16_t left[32] = {
+      1024, 1024, 1023, 1022, 1020, 1018, 1015, 1012, 1008, 1003, 998,
+      992,  985,  978,  969,  960,  960,  950,  939,  926,  912,  896,
+      878,  858,  834,  807,  774,  733,  681,  606,  478,  0};
+  unsigned k = (pan & 127) >> 2;
+  indices[0] = left[k];
+  indices[1] = left[31 - k];
+}
+void ma5_gain_ramp(uint32_t out[2], unsigned pos, unsigned velocity,
+                   const unsigned indices[2], unsigned fixed, unsigned index,
+                   unsigned bypass) {
   unsigned v = t_gain[t_att[(velocity & 124) | 3]];
   unsigned a = (v * ma5_gain_scale(pos)) >> 15;
-  unsigned k = (pan & 127) >> 2;
   for (unsigned i = 0; i < 2; i++) {
     unsigned b = bypass  ? 32768
                  : fixed ? t_gain[t_fixed[2 * (index & 31) + i]]
-                         : left[i ? 31 - k : k];
+                         : ma5_gain_scale(indices[i]);
     out[i] = (a * b) >> 15;
   }
 }
