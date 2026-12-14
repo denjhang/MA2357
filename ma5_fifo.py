@@ -100,21 +100,79 @@ def execution(rows, events):
     return count, splits
 
 
+def predict(rows, library):
+    """Pass command metadata to C, retaining callback IDs only for validation."""
+    import ctypes as ct
+
+    items = []
+    first = None
+
+    def value(tick, address, raw):
+        nonlocal first
+        if first is None:
+            first = raw
+
+    for tick, address, spans in commands(rows, value):
+        if len(spans) != 1:
+            raise ValueError(f"callback split inside command at {tick} ms")
+        items.append((tick, address, spans[0][1], first or 0, spans[0][0]))
+        first = None
+
+    header = [(192, 19), (208, 19), (224, 19), (240, 35)]
+
+    def setup(i):
+        return [(r, n) for t, r, n, _, _ in items[i:i + 4] if not t] == header
+
+    repeat = next((i for i in range(4, min(128, len(items))) if setup(i)), 0)
+    prefix = [item[:4] for item in items[:2 * repeat]]
+    if not repeat or not setup(0) or prefix[:repeat] != prefix[repeat:]:
+        raise ValueError("unrecognized initialization")
+    items = items[2 * repeat:]
+    command = ct.c_uint32 * 6
+    data = (command * len(items))(*(command(*item[:4]) for item in items))
+    plan = ct.CDLL(str(library.resolve())).ma5_fifo_plan
+    plan.argtypes = [ct.POINTER(command), ct.c_size_t]
+    plan.restype = ct.c_int
+    if not plan(data, len(data)):
+        raise ValueError("invalid FIFO sequence")
+    splits = []
+    for i in range(1, len(items)):
+        # Both preloaded packets share the initialization callback.
+        boundary = data[i][4] >= 2 and data[i][4] != data[i - 1][4]
+        if boundary != (items[i][-1] != items[i - 1][-1]):
+            raise ValueError(f"refill mismatch at score command {i}, tick {items[i][0]}")
+        if data[i][5] != data[i - 1][5]:
+            splits.append((data[i][0], data[i][1], data[i][5]))
+    return data[-1][4] + 1, splits
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
     parser.add_argument("--min-callbacks", type=int, default=3)
     parser.add_argument("--dispatch", action="store_true",
                         help="Verify dispatch.csv and report splits by audio frame")
+    parser.add_argument("--predict", type=Path, metavar="LIBRARY",
+                        help="Check native packet predictions against callback boundaries")
     args = parser.parse_args()
     for folder in args.captures:
         with (folder / "writes.csv").open(newline="") as f:
             rows = (tuple(map(int, row)) for row in csv.reader(f))
+            if args.predict:
+                rows = list(rows)
+                packets, predicted = predict(rows, args.predict)
+                print(folder.name, packets, "packets", predicted)
+                if not args.dispatch:
+                    continue
             if args.dispatch:
                 with (folder / "dispatch.csv").open(newline="") as log:
                     events = (tuple(map(int, row)) for row in csv.reader(log))
                     count, splits = execution(rows, events)
                 print(folder.name, count, "register bytes matched")
+                if args.predict:
+                    got = [(t, addr, end - start) for t, start, end, _, addr in splits]
+                    if got != [(t, addr, 48) for t, addr, _ in predicted]:
+                        raise ValueError(f"dispatch mismatch: {got} vs {predicted}")
                 for split in splits:
                     print(folder.name, *split)
                 continue

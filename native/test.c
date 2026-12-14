@@ -1,5 +1,6 @@
 #include "ma2.h"
 #include "ma5_voice.h"
+#include "ma5_fifo.h"
 #include "ma57_tone.h"
 #include "ma7_fm.h"
 #include "ma_adpcm.h"
@@ -17,6 +18,24 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  {
+    ma5_fifo_command q[] = {
+        {4, 192, 256, 0, 0, 0}, {4, 208, 244, 0, 0, 0},
+        {4, 5, 4, 176, 0, 0},   {4, 0, 9, 64, 0, 0},
+        {8, 224, 244, 0, 0, 0}, {8, 240, 256, 0, 0, 0},
+        {8, 12, 9, 64, 0, 0}};
+    CHECK(ma5_fifo_plan(q, 7));
+    CHECK(q[0].packet == 0 && q[1].packet == 1 && !q[1].delay_ms);
+    CHECK(q[2].packet == 2 && q[3].packet == 2 && q[2].delay_ms == 1);
+    CHECK(q[4].packet == 3 && q[4].delay_ms == 1);
+    CHECK(q[5].packet == 4 && q[5].delay_ms == 1);
+    CHECK(q[6].packet == 5 && q[6].delay_ms == 2);
+    q[0].bytes = 257;
+    CHECK(!ma5_fifo_plan(q, 7));
+    q[0].bytes = 1;
+    q[0].address = 22528;
+    CHECK(!ma5_fifo_plan(q, 3));
+  }
   unsigned pan5[2];
   ma5_pan_indices(pan5, 64);
   CHECK(pan5[0] == 960 && pan5[1] == 960);
