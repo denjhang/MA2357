@@ -22,6 +22,7 @@ typedef struct {
   int32_t k[8192], lfo[8][4096];
 } ma5_filter_tables;
 void ma5_filter_init(ma5_filter_tables *tables);
+unsigned ma5_filter_tracking(unsigned note, unsigned flags);
 void ma5_filter_voice(ma7_lpf *f, const ma5_filter_tables *tables,
                       const uint8_t raw[27], uint32_t *noise);
 typedef struct {

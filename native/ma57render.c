@@ -49,6 +49,7 @@ typedef struct {
   ma7_lpf filters5[VOICES][4];
   uint32_t filter_noise[VOICES][4], wave_noise[WT];
   uint8_t filter_ch, resonance, cutoff;
+  uint8_t filter_patch[VOICES][27];
   const uint8_t *filter_data[VOICES];
   ma5_wt_tail tail[WT];
   unsigned wt_hz[WT];
@@ -309,7 +310,8 @@ static int run(player *p, uint64_t until) {
         int alive = 0;
         for (int k = 0; k < 4; k++)
           alive |= t->fm.op[k].stage;
-        if (!alive)
+        /* The MA5 filter keeps running on zero input after operator decay. */
+        if (!alive && !p->filtered[j])
           s->active = 0;
       } else {
         ma2 *m = &p->wt[(j - FM) / 8];
@@ -721,12 +723,27 @@ static int note(player *p, const ma_event *e) {
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
   }
+  if (filter && !kind) {
+    unsigned offset = ma5_filter_tracking(note, filter[26]);
+    uint8_t *patch = p->filter_patch[j];
+    memcpy(patch, filter, 27);
+    patch[25] = (filter[25] & 64) | (offset >> 7);
+    patch[26] = offset & 127;
+    filter = patch;
+  }
   p->filter_data[j] = filter;
   p->filtered[j] = filter != NULL;
   if (filter) {
-    for (int k = 0; k < (kind ? 1 : 4); k++)
-      ma5_filter_voice(&p->filters5[j][k], &p->table5, filter,
-                       &p->filter_noise[j][k]);
+    for (int k = 0; k < (kind ? 1 : 4); k++) {
+      ma7_lpf *f = &p->filters5[j][k];
+      int32_t first = f->first, second = f->second;
+      ma5_filter_voice(f, &p->table5, filter, &p->filter_noise[j][k]);
+      /* FM key-on resets the envelope but retains the slot integrators. */
+      if (!kind) {
+        f->first = first;
+        f->second = second;
+      }
+    }
     if (!kind)
       p->fm[j].fm.filter = p->filters5[j];
   }

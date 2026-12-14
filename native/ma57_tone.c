@@ -259,6 +259,12 @@ void ma5_filter_init(ma5_filter_tables *tables) {
     }
 }
 
+unsigned ma5_filter_tracking(unsigned note, unsigned flags) {
+  /* SMW5 FIFO 0x232. The high end jumps directly to full scale. */
+  if (!(flags & 1) || note <= 36)
+    return 0;
+  return note >= 118 ? 8191 : (note - 36) * 42;
+}
 void ma5_filter_voice(ma7_lpf *f, const ma5_filter_tables *tables,
                       const uint8_t raw[27], uint32_t *noise) {
   static const int32_t rates[] = {

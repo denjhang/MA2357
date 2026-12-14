@@ -29,3 +29,10 @@ f.cpu.mem_write(f.S + 0x437, bytes([127]))
 for v in range(128):
     assert lib.ma5_level(v, 127) == f.run(0xC4DE0, 0, 0, 0, v)
 print("128 standard FM notes and 128 unity-volume velocities match")
+
+# FIFO 0x232 writes captured with a filtered FM patch and varied note/flags.
+for note, offset in [(0, 0), (35, 0), (36, 0), (37, 42), (74, 1596),
+                     (100, 2688), (117, 3402), (118, 8191), (127, 8191)]:
+    for flags in [0, 1, 2, 3, 4, 8, 16, 64, 127]:
+        assert lib.ma5_filter_tracking(note, flags) == (offset if flags & 1 else 0)
+print("MA5 FM filter tracking boundary tests passed")
