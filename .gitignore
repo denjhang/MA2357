@@ -72,3 +72,5 @@
 !/verify_ma5_timer.py
 !/compare_ma5_buses.py
 !/test_ma5_buses.py
+!/ma5_fifo.py
+!/test_ma5_fifo.py
