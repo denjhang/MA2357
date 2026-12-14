@@ -817,6 +817,41 @@ static int note(player *p, const ma_event *e) {
       }
     }
   }
+  const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
+                              ? t->payload - 27
+                              : NULL;
+  if (p->reference_mode && filter) {
+    /* The two AL engines share the filter channel. A change of engine
+       cuts the old tail. Overlapping keys on one patch retune the held
+       slot without resetting its phase, sample cursor or envelopes. */
+    int i = kind ? FM : 0, other = kind ? 0 : FM;
+    if (p->filtered[other] && p->slots[other].channel == ch)
+      p->slots[other].active = 0;
+    slot *old = p->slots + i;
+    uint8_t *patch = p->filter_patch[i];
+    if (old->active && !old->released && old->channel == ch &&
+        old->off > p->frame && p->filtered[i] &&
+        !memcmp(patch, filter, 25)) {
+      unsigned offset = ma5_filter_tracking(note, filter[26]);
+      patch[25] = (filter[25] & 64) | (offset >> 7);
+      patch[26] = offset & 127;
+      ma7_lpf targets;
+      ma5_filter_voice(&targets, &p->table5, patch, &p->filter_noise[i][0]);
+      for (int k = 0; k < (kind ? 1 : 4); k++)
+        memcpy(p->filters5[i][k].target, targets.target, sizeof targets.target);
+      adjust_filter(p, i);
+      old->note = note;
+      old->key = kind ? (drum ? 60 : note) : key;
+      old->velocity = e->b;
+      old->off = event_frame(p, e->ms + e->gate);
+      controls(p, i);
+      if (kind)
+        p->wt_notes++;
+      else
+        p->fm_notes++;
+      return 1;
+    }
+  }
   if (!kind && c->mono) {
     for (int i = 0; i < 32; i++) {
       slot *old = p->slots + i;
@@ -835,9 +870,6 @@ static int note(player *p, const ma_event *e) {
     }
   }
 
-  const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
-                              ? t->payload - 27
-                              : NULL;
   int j = -1;
   uint64_t queued_off = 0;
   /* A repeated key retriggers its held slot, even across FIFO ticks. */
@@ -847,8 +879,8 @@ static int note(player *p, const ma_event *e) {
       if (!s->active || s->off <= p->frame || s->channel != ch)
         continue;
       if (s->note == note) {
-        /* FM and WT drums preserve the pending release on retrigger. */
-        if (drum)
+        /* FM keys and WT drums preserve the pending release on retrigger. */
+        if (drum || !kind)
           queued_off = s->off;
         j = i;
         break;
