@@ -40,6 +40,13 @@ typedef struct {
   size_t n;
 } sample;
 typedef struct {
+  unsigned channel, note, order;
+  uint64_t off;
+} gate;
+
+typedef struct {
+  gate *pending;
+  size_t gate_count, gate_capacity;
   int model;
   FILE *out;
   unsigned char bypass[VOICES];
@@ -728,6 +735,33 @@ static uint64_t event_frame(const player *p, uint64_t ms) {
     ms = origin + ma5_fifo_ms(ms - origin);
   return ms * 48;
 }
+/* Each note schedules its own key-off. A retrigger may consume the
+   earlier gate, leaving a later one to release a subsequent note.
+   Simultaneous releases keep the order of the original gate writes. */
+static void schedule_gate(player *p, int j, gate next) {
+  slot *s = p->slots + j;
+  if (!p->reference_mode) {
+    p->issued[j] = next.order;
+    return;
+  }
+  size_t used = 0;
+  for (size_t i = 0; i < p->gate_count; i++) {
+    gate g = p->pending[i];
+    if (g.off <= p->frame)
+      continue;
+    if (g.channel == next.channel && g.note == next.note &&
+        (g.off < next.off || (g.off == next.off && g.order < next.order))) {
+      gate tmp = next;
+      next = g;
+      g = tmp;
+    }
+    p->pending[used++] = g;
+  }
+  p->gate_count = used;
+  s->off = next.off;
+  p->issued[j] = next.order;
+}
+
 static int note(player *p, const ma_event *e) {
   unsigned ch = e->channel, note = e->a;
   channel *c = &p->ch[ch];
@@ -872,7 +906,7 @@ static int note(player *p, const ma_event *e) {
   }
 
   int j = -1;
-  uint64_t queued_off = 0;
+
   /* A repeated key retriggers its held slot, even across FIFO ticks. */
   if (p->reference_mode) {
     for (int i = kind ? FM : 0; i < (kind ? FM + 16 : 32); i++) {
@@ -880,9 +914,17 @@ static int note(player *p, const ma_event *e) {
       if (!s->active || s->off <= p->frame || s->channel != ch)
         continue;
       if (s->note == note) {
-        /* FM keys and WT drums preserve the pending release on retrigger. */
-        if (drum || !kind)
-          queued_off = s->off;
+        if (p->gate_count == p->gate_capacity) {
+          size_t cap = p->gate_capacity ? 2 * p->gate_capacity : 8;
+          if (cap < p->gate_capacity || cap > SIZE_MAX / sizeof(gate))
+            return 0;
+          gate *more = realloc(p->pending, cap * sizeof(gate));
+          if (!more)
+            return 0;
+          p->pending = more;
+          p->gate_capacity = cap;
+        }
+        p->pending[p->gate_count++] = (gate){ch, note, p->issued[i], s->off};
         j = i;
         break;
       }
@@ -1011,13 +1053,10 @@ static int note(player *p, const ma_event *e) {
   }
   p->bypass[j] = t && t->format == 7 &&
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
-  if (!queued_off)
-    p->issued[j] = ++p->serial;
   unsigned tuning = p->reference_mode && !drum ? ma5_tuning(c->program) : 0;
   p->slots[j] = (slot){1, 0, ch, note, e->b, key, tuning, p->frame,
                        event_frame(p, e->ms + e->gate)};
-  if (queued_off && queued_off < p->slots[j].off)
-    p->slots[j].off = queued_off;
+  schedule_gate(p, j, (gate){ch, note, ++p->serial, p->slots[j].off});
   adjust_filter(p, j);
   controls(p, j);
   return 1;
@@ -1322,6 +1361,7 @@ static int render(int argc, char **argv, int check) {
     free(p.samples[i].p);
   for (int i = 0; i < 256; i++)
     free(p.clips[i].pcm);
+  free(p.pending);
   free(data);
   printf("preview MA%d crc=%d frames=%llu fm=%u wt=%u fallback=%u skipped=%u "
          "steals=%u unhandled=%u filter_patches=%u stream_blocks=%u peak=%u "
