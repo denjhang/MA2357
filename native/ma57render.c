@@ -43,6 +43,10 @@ typedef struct {
   unsigned char bypass[VOICES];
   unsigned wt_scale, stream_scale;
   ma57_waves waves;
+  ma5_filter_tables table5;
+  ma7_lpf filters5[VOICES][4];
+  uint32_t filter_noise[VOICES][4], wave_noise[WT];
+  uint8_t filtered[VOICES], noise_mode[WT];
   ma57_tone fm[FM];
   ma2 wt[WT / 8];
   channel ch[32];
@@ -224,6 +228,9 @@ static void release(player *p, int j) {
   if (!s->active || s->released)
     return;
   s->released = 1;
+  if (p->filtered[j])
+    for (int k = 0; k < 4; k++)
+      p->filters5[j][k].stage = MA7_RELEASE;
   if (j < FM)
     ma2_key(&p->fm[j].control, 0);
   else
@@ -266,7 +273,25 @@ static int run(player *p, uint64_t until) {
         ma3_wt_tick(v, n);
         if (p->model == 5) {
           int32_t wl[64] = {0}, wr[64] = {0};
-          ma2_wt_add(v, m->samples[j % 8], wl, wr, n);
+          if (p->filtered[j]) {
+            uint32_t gain[2];
+            memcpy(gain, v->v + 56, 8);
+            if (!p->noise_mode[j - FM]) {
+              const uint32_t mono[2] = {32768, 0};
+              memcpy(v->v + 56, mono, 8);
+              ma2_wt_add(v, m->samples[j % 8], wl, wr, n);
+              memcpy(v->v + 56, gain, 8);
+            }
+            for (unsigned i = 0; i < n; i++) {
+              int x = p->noise_mode[j - FM]
+                          ? ma5_noise_sample(v, &p->wave_noise[j - FM])
+                          : wl[i];
+              x = ma5_lpf_step(&p->filters5[j][0], x);
+              wl[i] = (int64_t)x * gain[0] >> 15;
+              wr[i] = (int64_t)x * gain[1] >> 15;
+            }
+          } else
+            ma2_wt_add(v, m->samples[j % 8], wl, wr, n);
           for (unsigned k = 0; k < n; k++) {
             l[k] += (int)p->wt_scale * wl[k];
             r[k] += (int)p->wt_scale * wr[k];
@@ -374,6 +399,45 @@ static size_t rom_sample(unsigned id, int16_t *out) {
       end = offsets[i];
   return ma2_decode(0, rom7 + begin, end - begin, out, 65535);
 }
+
+/* Factory VOM5 banks are local user data. Keep the backing buffers alive for
+   as long as their indexed patch payloads may be referenced. */
+static patch factory[2][11][128];
+static uint8_t banks[2][262144];
+static int load_bank(const char *path, unsigned slot) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp)
+    return 0;
+  uint8_t *b = banks[slot];
+  size_t size = fread(b, 1, sizeof banks[slot], fp);
+  int ok = !ferror(fp) && fgetc(fp) == EOF;
+  fclose(fp);
+  if (!ok || size < 8 || memcmp(b, "VOM5", 4) || be32(b + 4) > size - 8)
+    return 0;
+  size_t end = 8 + be32(b + 4);
+  if (end == 8)
+    return 0;
+  for (size_t i = 8; i < end;) {
+    if (end - i < 19)
+      return 0;
+    unsigned len = b[i + 17] * 256u + b[i + 18];
+    i += 19;
+    if (len > end - i || len < 5)
+      return 0;
+    uint8_t *v = b + i;
+    if ((v[0] != 124 && v[0] != 125) || v[2] > 127 || v[3] > 127 ||
+        !((v[4] == 0 && len == 36) || (v[4] == 1 && len == 21)))
+      return 0;
+    unsigned drum = v[0] == 125, group = drum ? v[2] : v[1],
+             key = drum ? v[3] : v[2];
+    if (group > 10)
+      return 0;
+    factory[drum][group][key] =
+        (patch){v[0], v[1], v[2], v[3], v[4], 7, v[5], v + 5, len - 5};
+    i += len;
+  }
+  return 1;
+}
 static int note(player *p, const ma_event *e) {
   unsigned ch = e->channel, note = e->a;
   channel *c = &p->ch[ch];
@@ -414,6 +478,15 @@ static int note(player *p, const ma_event *e) {
     p->triggers++;
     return 1;
   }
+  if (!t && p->model == 5 &&
+      (c->bank == 0 || c->bank == 124 || c->bank == 125)) {
+    unsigned group = drum ? c->program : c->sub;
+    if (group <= 10) {
+      const patch *v = &factory[drum][group][drum ? note : c->program];
+      if (v->payload)
+        t = v;
+    }
+  }
   unsigned kind = 0, key = note;
   const uint8_t *fallback = NULL;
   if (!t) {
@@ -428,6 +501,10 @@ static int note(player *p, const ma_event *e) {
       key = t->base & 127;
   }
   int j = allocate(p, kind);
+  const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
+                              ? t->payload - 27
+                              : NULL;
+  int noise = kind && filter && (filter[0] & 2);
   if (kind) {
     uint8_t wt[40];
     const uint8_t *v = fallback;
@@ -445,10 +522,18 @@ static int note(player *p, const ma_event *e) {
         return 0;
       v = wt;
     }
+    if (noise) {
+      /* The noise oscillator does not read PCM. Supply a nonempty range
+         only for the shared WT control initializer. */
+      wt[28] = 1;
+      wt[29] = wt[30] = wt[31] = 0;
+    }
     unsigned id = v[32];
-    if (id >= 157)
+    if (!noise && id >= 157)
       return 0;
-    sample *s = p->samples + id;
+    static int16_t dummy[2];
+    sample placeholder = {.p = dummy, .n = 1};
+    sample *s = noise ? &placeholder : p->samples + id;
     if (id >= 128 && !s->p) {
       s->p = calloc(65536, sizeof *s->p);
       if (!s->p)
@@ -463,6 +548,7 @@ static int note(player *p, const ma_event *e) {
     memset(m->wt + j % 8, 0, sizeof(ma2_wt));
     if (ma2_wt_voice(m, j % 8, v, 40, s->p, s->n + 1))
       return 0;
+    p->noise_mode[j - FM] = noise;
     key = drum ? 60 : note;
     ma2_wt_key(m->wt + j % 8, 1);
     p->wt_notes++;
@@ -474,6 +560,14 @@ static int note(player *p, const ma_event *e) {
     p->fm[j] = voice;
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
+  }
+  p->filtered[j] = filter != NULL;
+  if (filter) {
+    for (int k = 0; k < (kind ? 1 : 4); k++)
+      ma5_filter_voice(&p->filters5[j][k], &p->table5, filter,
+                       &p->filter_noise[j][k]);
+    if (!kind)
+      p->fm[j].fm.filter = p->filters5[j];
   }
   p->bypass[j] = t && t->format == 7 &&
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
@@ -675,6 +769,8 @@ static int render(int argc, char **argv, int check) {
                         .rpn1 = 127,
                         .rpn2 = 127};
   ma57_init_waves(&p.waves, p.model);
+  if (p.model == 5)
+    ma5_filter_init(&p.table5);
   if (!check)
     p.out = fopen(argv[2], "wbx");
   if (!check && !p.out) {
@@ -710,6 +806,12 @@ static int render(int argc, char **argv, int check) {
 }
 
 int main(int argc, char **argv) {
+  const char *paths[2] = {getenv("MA5_VM5"), getenv("MA5_VM5_USER")};
+  for (unsigned i = 0; i < 2; i++)
+    if (paths[i] && *paths[i] && !load_bank(paths[i], i)) {
+      fprintf(stderr, "Invalid VOM5 bank: %s\n", paths[i]);
+      return 2;
+    }
   if (argc == 2 && !strcmp(argv[1], "--check-list")) {
     char path[4096];
     char *args[] = {argv[0], path, NULL};

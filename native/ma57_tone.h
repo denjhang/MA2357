@@ -17,4 +17,12 @@ void ma57_mix_fm(ma57_tone *t, const ma57_waves *waves, int model, int32_t *l,
 void ma5_gain(uint32_t out[2], unsigned level, unsigned velocity, unsigned pan,
               unsigned fixed, unsigned index, unsigned bypass);
 unsigned ma5_level(unsigned a, unsigned b);
+
+typedef struct {
+  int32_t k[8192], lfo[8][4096];
+} ma5_filter_tables;
+void ma5_filter_init(ma5_filter_tables *tables);
+void ma5_filter_voice(ma7_lpf *f, const ma5_filter_tables *tables,
+                      const uint8_t raw[27], uint32_t *noise);
+int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed);
 #endif

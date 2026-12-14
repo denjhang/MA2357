@@ -54,3 +54,5 @@
 !/ma5_library.py
 !/ma5_report.py
 !/verify_ma5_stream.py
+!/verify_ma5_noise.py
+!/ma5_batch.py

@@ -59,7 +59,12 @@ write(
 sample = set(selected.values())
 sample.update(r["sha"] for r in rows("ma5_sample.csv") if r["sha"] in scores)
 fields = "sha stage status ok frames crc fm wt fallback skipped steals unhandled filter_patches stream_blocks peak clipped streams inactive_streams".split()
-binary = hashlib.sha256(exe.read_bytes()).hexdigest()
+digest = hashlib.sha256(exe.read_bytes())
+for var in ("MA5_VM5", "MA5_VM5_USER"):
+    if os.getenv(var):
+        digest.update(var.encode())
+        digest.update(hashlib.sha256(Path(os.environ[var]).read_bytes()).digest())
+binary = digest.hexdigest()
 name = "ma5_full_" + binary[:12] + ".csv"
 
 

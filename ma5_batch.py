@@ -1,0 +1,106 @@
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import csv, subprocess, re, sys, os, hashlib
+
+root = Path("archive_test")
+
+
+def read(path):
+    if path.exists():
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            yield from csv.DictReader(f)
+
+
+def data(path):
+    return {r["sha"]: r for r in read(path)}
+
+
+baseline = data(Path(os.getenv("MA5_BASELINE", root / "ma5_full_cd5459116fa9.csv")))
+route = data(Path(os.getenv("MA5_ROUTE", root / "ma5_full_41a013c0df06.csv")))
+if not baseline or not route:
+    raise SystemExit("Set MA5_BASELINE and MA5_ROUTE to completed CSV files")
+exe = Path(os.environ.get("MA5_RENDERER", "native/ma57render.exe"))
+digest = hashlib.sha256(exe.read_bytes())
+for var in ("MA5_VM5", "MA5_VM5_USER"):
+    if os.getenv(var):
+        digest.update(var.encode())
+        digest.update(hashlib.sha256(Path(os.environ[var]).read_bytes()).digest())
+key = digest.hexdigest()[:12]
+cache = root / ("ma5_batch_" + key + ".csv")
+known = data(root / ("ma5_full_" + key + ".csv"))
+known.update(data(cache))
+stage = sys.argv[1]
+
+
+def included(k, r):
+    if stage == "missed":
+        return (k in route and int(route[k]["skipped"])) or k[:8] in (
+            "13f6eb08",
+            "f0fb6576",
+        )
+    if stage == "filters":
+        return k in route and int(route[k]["filter_patches"])
+    if stage == "banks":
+        return k in route and int(route[k]["fallback"])
+    if stage == "silent":
+        return r["status"] == "1"
+    if stage == "clip":
+        return k in route and int(route[k]["clipped"])
+    raise ValueError(stage)
+
+
+cases = [k for k, r in baseline.items() if included(k, r)]
+todo = [k for k in cases if k not in known]
+print(stage, key, len(cases), "new", len(todo), flush=True)
+fields = list(next(iter(route.values())))
+
+
+def run(batch):
+    inputs = "".join(str(root / "57" / (k + ".mmf")) + "\n" for k in batch)
+    p = subprocess.run(
+        [exe, "--check-list"],
+        text=True,
+        input=inputs,
+        capture_output=True,
+        timeout=300,
+        check=True,
+    )
+    parts = p.stdout.split("status=")
+    assert len(parts) == len(batch) + 1
+    for j, k in enumerate(batch):
+        r = dict(re.findall(r"(\w+)=(\d+)", parts[j]))
+        code = int(parts[j + 1].splitlines()[0])
+        ok = (
+            code == 0
+            and r.get("frames") == baseline[k]["frames"]
+            and int(r["peak"]) > 0
+        )
+        yield dict(sha=k, stage=stage, status=code, ok=int(ok), **r)
+
+
+with cache.open("a", newline="") as f, ThreadPoolExecutor(4) as pool:
+    w = csv.DictWriter(f, fields)
+    if not f.tell():
+        w.writeheader()
+    for batch in pool.map(lambda i: list(run(todo[i : i + 4])), range(0, len(todo), 4)):
+        for r in batch:
+            known[r["sha"]] = r
+            w.writerow(r)
+        f.flush()
+for label, rs in [
+    ("before", [route.get(k, baseline[k]) for k in cases]),
+    ("after", [known[k] for k in cases]),
+]:
+    print(
+        label,
+        {
+            field: sum(int(r.get(field) or 0) > 0 for r in rs)
+            for field in "ok skipped clipped fallback unhandled".split()
+        },
+        "skipped notes",
+        sum(int(r["skipped"]) for r in rs),
+    )
+with (root / ("ma5_" + stage + "_" + key + ".csv")).open("w", newline="") as f:
+    w = csv.DictWriter(f, fields)
+    w.writeheader()
+    w.writerows(known[k] for k in cases)
