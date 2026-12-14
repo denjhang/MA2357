@@ -769,6 +769,11 @@ static int note(player *p, const ma_event *e) {
   int drum = c->bank == 125 || (c->bank == 0 && ch == 9);
   for (unsigned i = p->count; i; i--) {
     const patch *v = &p->bank[i - 1];
+    /* The extended FM page uses two operators per voice. Ignore a
+       four-operator FM definition rather than shadowing the factory bank. */
+    if (p->reference_mode && p->extended_fm && v->format == 7 &&
+        v->type == 0 && v->size >= 3 && (v->payload[2] & 7) >= 2)
+      continue;
     if (v->bank == c->bank && v->sub == c->sub && v->program == c->program &&
         (drum ? note == v->note
               : v->format != 8 || !(v->note & 128) ||
