@@ -82,7 +82,10 @@ void ma57_mix_fm(ma57_tone *t, const ma57_waves *waves, int model, int32_t *l,
   if (!s[4])
     return;
   unsigned flags = s[0];
-  ma3_tick(&t->control, n);
+  if (model == 5 && f->filter)
+    ma5_fm_tick(&t->control, n, t->al_pitch);
+  else
+    ma3_tick(&t->control, n);
   if (flags & 2)
     memset(f->history, 0, sizeof f->history);
   f->volume = 32768;

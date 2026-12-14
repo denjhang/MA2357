@@ -175,7 +175,7 @@ static u32 modulated(u32 val, u8 on, u8 depth, u32 pos, const u32 *table,
   return on ? scale(val, table[(depth & 3) * 4096 + pos], shift) : val;
 }
 
-static void tick(ma2_fm *c, unsigned n, int ma3) {
+static void tick(ma2_fm *c, unsigned n, int ma3, const u8 *pitch) {
   u8 *s = c->v;
   unsigned flags = s[0], mode = flags & 6 ? s[10] : 0;
   if ((flags & 6) == 6 && !mode)
@@ -205,10 +205,20 @@ static void tick(ma2_fm *c, unsigned n, int ma3) {
     }
     if (flags & 6)
       gate(op + 20, op + 68, (u8)mode, op[15], rd(s + 24));
-    if (flags & 9)
+    unsigned key = s[400];
+    if (pitch && (pitch[2 * j] & 64)) {
+      /* MA5 AL operator override, before detune and multiplier. */
+      unsigned hi = pitch[2 * j];
+      unsigned oct = (u8)(s[7] + ((hi >> 3) & 7));
+      oct = oct >= 128 ? 0 : smaller(oct, 7);
+      unsigned fnum = ((hi & 7) << 7) | (pitch[2 * j + 1] & 127);
+      key = 2 * oct + (fnum >> 9);
+      if (flags & 9)
+        tune(op, scale((fnum << oct) * 4096u, rd(s + 16), 16), oct, fnum, 1);
+    } else if (flags & 9)
       tune(op, rd(s + 396), block, num, ma3);
     if (flags & 0x69)
-      rates(op + 48, op[8] ? s[400] : s[400] >> 2, op[5], op[3], op[4], op[2],
+      rates(op + 48, op[8] ? key : key >> 2, op[5], op[3], op[4], op[2],
             ma3);
     if (flags & 17)
       vibrato(op + 72, s[20], op[12], op[10]);
@@ -485,7 +495,7 @@ static void mix(ma2 *m, i32 *l, i32 *r, size_t n, int ma3) {
       u8 *s = c->v;
       if (!s[4] && !s[0])
         continue;
-      tick(c, len, ma3);
+      tick(c, len, ma3, NULL);
       const int16_t *w[4] = {0};
       for (unsigned j = 0; j < s[4] && j < 4; j++) {
         unsigned id = s[45 + 84 * j] & 31;
@@ -619,11 +629,14 @@ void ma2_pcm_gain(ma2_pcm *p, u8 attenuation, u8 pan) {
 int16_t ma2_output(int32_t sample, uint16_t gain) {
   return (int16_t)q15(clip(sample), gain);
 }
-void ma2_tick(ma2_fm *c, unsigned n) { tick(c, n, 0); }
+void ma2_tick(ma2_fm *c, unsigned n) { tick(c, n, 0, NULL); }
 void ma2_wt_tick(ma2_wt *c, unsigned n) { wt_tick(c, n, 0, 0); }
 void ma2_mix(ma2 *m, int32_t *l, int32_t *r, size_t n) { mix(m, l, r, n, 0); }
 void ma2_render(ma2 *m, int16_t *out, size_t n) { render(m, out, n, 0); }
-void ma3_tick(ma2_fm *c, unsigned n) { tick(c, n, 1); }
+void ma3_tick(ma2_fm *c, unsigned n) { tick(c, n, 1, NULL); }
+void ma5_fm_tick(ma2_fm *c, unsigned n, const uint8_t pitch[8]) {
+  tick(c, n, 1, pitch);
+}
 void ma5_wt_tick(ma2_wt *c, unsigned n) { wt_tick(c, n, 1, 1); }
 void ma3_wt_tick(ma2_wt *c, unsigned n) { wt_tick(c, n, 1, 0); }
 void ma3_mix(ma2 *m, int32_t *l, int32_t *r, size_t n) { mix(m, l, r, n, 1); }

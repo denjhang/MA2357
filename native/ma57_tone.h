@@ -8,6 +8,7 @@ typedef struct {
 void ma57_init_waves(ma57_waves *waves, int model);
 typedef struct {
   ma2_fm control;
+  uint8_t al_pitch[8];
   ma7_fm fm;
   uint8_t patch7[140], extended;
 } ma57_tone;

@@ -972,8 +972,10 @@ static int note(player *p, const ma_event *e) {
         f->second = second;
       }
     }
-    if (!kind)
+    if (!kind) {
+      memcpy(p->fm[j].al_pitch, filter + 17, 8);
       p->fm[j].fm.filter = p->filters5[j];
+    }
   }
   p->bypass[j] = t && t->format == 7 &&
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));

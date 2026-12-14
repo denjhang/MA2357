@@ -7,6 +7,7 @@
 #include "ma_score.h"
 #include "ma_spatial.h"
 #include <inttypes.h>
+#include <string.h>
 #include <stdio.h>
 #define CHECK(x)                                                               \
   do {                                                                         \
@@ -104,6 +105,19 @@ int main(void) {
     ma7_motion_set(&motion, &c, &e);
     CHECK(ma7_motion_tick(&motion, &c, result) == 7);
     CHECK(result[11] == (sign > 0 ? 568194 : 568192));
+  }
+  {
+    ma2_fm voice = {0};
+    const uint8_t pitch[8] = {0, 0, 0x1d, 0x4a, 0x74, 0x41, 0x4d, 0x45};
+    voice.v[4] = 4;
+    voice.v[28 + 3 * 84] = 5;
+    ma2_pitch(&voice, 4, 849, 65536);
+    ma5_fm_tick(&voice, 32, pitch);
+    uint32_t step[4];
+    for (int i = 0; i < 4; i++)
+      memcpy(step + i, voice.v + 28 + 84 * i + 80, 4);
+    CHECK(step[0] == 27820032 && step[1] == step[0]);
+    CHECK(step[2] == 75628544 && step[3] == 29040640);
   }
   static const uint8_t score[] = {
       [0] = 3, [2] = 2, [3] = 2, [36] = 'M', 't', 's',  'q', 0, 0, 0,   13, 0,
