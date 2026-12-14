@@ -42,7 +42,7 @@ def export_wave15(snapshot, dest):
         fp.write(raw)
 
 
-def build(src, dest, library, buses=False, bus_frames=0):
+def build(src, dest, library, buses=False, bus_frames=0, load_only=False):
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
         ("M5_EmuHw.dll", "f2702720d017"),
@@ -142,6 +142,9 @@ def build(src, dest, library, buses=False, bus_frames=0):
     (dest / "stubs.c").write_text(stubs, encoding="utf8")
     runner = (src / "test_render_u.c").read_text(encoding="utf-8-sig")
     runner = replace_once(runner, "(int)(secs * 48.0)", "(int)(secs * 50.0 + 0.5)")
+    if load_only:
+        runner = replace_once(runner, "if (ma5u_open_standby_start(c) != 0)",
+                              "return 0;\n    if (ma5u_open_standby_start(c) != 0)")
     (dest / "runner.c").write_text(runner, encoding="utf8")
     subprocess.run(
         [

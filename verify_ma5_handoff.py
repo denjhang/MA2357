@@ -1,6 +1,7 @@
 """Check MA5 FM and dry buses against original x86 captures."""
 
 import argparse
+import binascii
 import hashlib
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import wave
 
 
 FULL_SCORES = {
+    "02786f5b7fb69d6833b707816b7e47f4ca49b0dd9441b1ebb562608f7582deb6",
     "fa1c538338b459482f33dbf506059f02360c2f80379b1729c3824f3f3ace1fea",
     "52bda8b99b01de00a7a3a9600f1ac2a0881045d2fd1ef492bd230a56ce922694",
     "ff2a7601ad144484a123f9e71be6a1e61840a06d7609107d5d86cba9c3da3238",
@@ -36,6 +38,36 @@ FULL_SCORES = {
 }
 
 CAPTURES = {
+    "02786f5b7fb69d6833b707816b7e47f4ca49b0dd9441b1ebb562608f7582deb6": (
+        192000,
+        "e4b6df3c788ccd69041e71fadf49121855c36ce2226bae6f4ddcda15885b337c",
+        "e4b6df3c788ccd69041e71fadf49121855c36ce2226bae6f4ddcda15885b337c",
+    ),
+    "90a70e29ea8e95981d8066cc56460c671dd848b3781a8eb15222f1bad96fabed": (
+        96000,
+        "351a8054b23144894668c6a51d5dbba82f56523ef43cc45b6f4d7060a969c31a",
+        "e937183c1c07af0a6fc8c01ffef4b24d8ab6da3b6d7922dd7f801675ce895ce6",
+    ),
+    "603808804736163f46c0c88f7b2469edddbee0b05cfdc25d1b777d7becc19782": (
+        96000,
+        "5d5e0a62666cf335a748ae6c282510c84928636ae689c9435a09f975d9897f6a",
+        "1459e1583b16b9919c145e4fb61d79ba19c95007bdf2774d3159aeacc1bdb77f",
+    ),
+    "210c3dff3ad76b38238e75f1f82543abec676c4d15c43a4f2093a38880d32ff9": (
+        96000,
+        "351a8054b23144894668c6a51d5dbba82f56523ef43cc45b6f4d7060a969c31a",
+        "457d447f2e5db07b1d56c5e16311bb71a35c2389692bbf9ea8ece1573ec94b1a",
+    ),
+    "1692159bec2e28f18cab42c6d02624b2ec9644b964d3d0a53f3752b25c24cc03": (
+        96000,
+        "dc8e78ace821d08c9ccee69e68e8519ae3e8534a222247e198cdacb092af3028",
+        "dff94adcdb53217328df0aaa5edfc2e3fd5b10fc2988b9177569337b3463a721",
+    ),
+    "0d2139bfd39e88919016a502aac534baa03cd4bda448091b4bd3f5bf49c69821": (
+        96000,
+        "f47c1de5e700d5f916dc4af1dc36b85616a81bd8418e8b7a407be053a3258399",
+        "c36889a21f3235c9f24ab96072a184d0e5ced7c21385192e8d75862ab5ea5383",
+    ),
     "fa1c538338b459482f33dbf506059f02360c2f80379b1729c3824f3f3ace1fea": (
         143808,
         "168fb6975bb8c40cf803e99a89195ca71ae013293438755b18f2ad9c6b338514",
@@ -294,12 +326,43 @@ CAPTURES = {
 }
 
 
-def verify(renderer, score):
-    key = hashlib.sha256(score.read_bytes()).hexdigest()
-    if key not in CAPTURES:
-        raise ValueError(f"No reference for {key}")
-    frames, expected_fm, expected_dry = CAPTURES[key]
+CNTI_PROBES = {
+    "b65fcec81820a84ed2496216ac4ddcccb4e1405d4d425ddf4d449cef1103afd9": (
+        "7736a485ce547d9c4ee5229c73ee15aaa48941c11d45c29b969fafb29da52902",
+        112896, True,
+        "b53d32c63f3c51d9414de9b8032ec5a9399c93e3201984fa66b48812dd27ce90",
+        "b53d32c63f3c51d9414de9b8032ec5a9399c93e3201984fa66b48812dd27ce90",
+    ),
+    "bd60d8948251fcf86ce107fefe76c0a55062b7a9778e2b85f15bfb91b6bbac54": (
+        "4f4c82bcfd76970bde2efa7dd0935349a11a062748358b90a03db661af4a56d4",
+        96000, False,
+        "6ca8a9d7d5544cd8e678317fa5cb08da7eb8e068171ab4701c3546ecff11fb03",
+        "d03864b67c5c79d277600714441ebad4fd8a92182e3d8c1727a552dfc2e086d8",
+    ),
+}
+
+
+def verify(renderer, score, normalize_cnti=False):
+    data = score.read_bytes()
+    key = hashlib.sha256(data).hexdigest()
     with tempfile.TemporaryDirectory() as folder:
+        if normalize_cnti:
+            # Separate diagnostic captures. The original loader rejected these files.
+            digest, frames, full, expected_fm, expected_dry = CNTI_PROBES[key]
+            copy = bytearray(data)
+            copy[16] = 0
+            crc = binascii.crc_hqx(copy[:-2], 65535) ^ 65535
+            copy[-2:] = crc.to_bytes(2, "big")
+            if hashlib.sha256(copy).hexdigest() != digest:
+                raise ValueError("Unexpected diagnostic input")
+            score = Path(folder) / "diagnostic.mmf"
+            score.write_bytes(copy)
+            print("CNTI-normalized diagnostic", end=" ")
+        else:
+            if key not in CAPTURES:
+                raise ValueError(f"No reference for {key}")
+            frames, expected_fm, expected_dry = CAPTURES[key]
+            full = key in FULL_SCORES
         trace = Path(folder) / "trace.s32"
         subprocess.run(
             [renderer.resolve(), "--ma5-mix=x86", score, Path(folder) / "out.wav"],
@@ -309,7 +372,7 @@ def verify(renderer, score):
             raw = fp.read(frames * 16)
         if len(raw) != frames * 16:
             raise ValueError("Short trace")
-        if key in FULL_SCORES and trace.stat().st_size != frames * 16:
+        if full and trace.stat().st_size != frames * 16:
             raise ValueError("Unexpected model tail")
         pairs = memoryview(raw).cast("Q")
         for lane, label, expected in ((0, "FM", expected_fm), (1, "dry", expected_dry)):
@@ -336,6 +399,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("renderer", type=Path, help="ma57render built with -DMA5_TRACE_BUSES")
     parser.add_argument("score", type=Path, nargs="+")
+    parser.add_argument("--normalize-cnti", action="store_true",
+                        help="Run separate diagnostic copies of two rejected inputs")
     args = parser.parse_args()
     for score in args.score:
-        verify(args.renderer, score)
+        verify(args.renderer, score, args.normalize_cnti)

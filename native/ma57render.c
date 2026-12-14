@@ -280,6 +280,15 @@ static void gain5(player *p, int j) {
   }
 }
 
+static int advance_gain(unsigned *current, unsigned target, unsigned n);
+
+static void set_gain_target(channel *c, unsigned master) {
+  c->gain_target = ma5_gain_index(ma5_level(ma5_level(c->vol, master), c->exp));
+  /* Like pan, a one-index change (including 1 -> mute) takes effect
+     at the control write, before the next audio block. */
+  advance_gain(&c->gain_pos, c->gain_target, 0);
+}
+
 static void controls(player *p, int j) {
   slot *s = p->slots + j;
   channel *c = p->ch + s->channel;
@@ -290,8 +299,7 @@ static void controls(player *p, int j) {
   if (p->model == 5) {
     /* M5_EmuHw 4354 drops bit zero of the 12-bit FIFO multiplier. */
     ratio = (ma5_bend_code(c->bend >> 7, c->bend_range) & ~1u) << 6;
-    c->gain_target =
-        ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
+    set_gain_target(c, p->master);
     ma5_pan_indices(c->pan_target, c->pan);
     if (!c->gain_set || !p->reference_mode) {
       c->gain_pos = c->gain_target;
@@ -334,9 +342,16 @@ static void release(player *p, int j) {
   if (!s->active || s->released)
     return;
   s->released = 1;
-  if (p->filtered[j])
-    for (int k = 0; k < 4; k++)
+  if (p->filtered[j]) {
+    for (int k = 0; k < 4; k++) {
+      /* On MA5 an FM operator with XOF set ignores key-off on both
+         the amplitude envelope and its own filter envelope. */
+      if (p->reference_mode && j < FM &&
+          p->fm[j].control.v[28 + 84 * k + 15])
+        continue;
       p->filters5[j][k].stage = MA7_RELEASE;
+    }
+  }
   if (j < FM)
     ma2_key(&p->fm[j].control, 0);
   else
@@ -1126,8 +1141,7 @@ static int event(void *ctx, const ma_event *e) {
     return 0;
   }
   if (p->reference_mode && c->gain_set)
-    c->gain_target =
-        ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
+    set_gain_target(c, p->master);
   for (int j = 0; j < VOICES; j++)
     if (p->slots[j].active && p->slots[j].channel == ch)
       controls(p, j);

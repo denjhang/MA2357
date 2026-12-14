@@ -65,6 +65,7 @@
 !/verify_ma5_wt_control.py
 !/verify_ma5_pitch.py
 !/capture_ma5.py
+!/audit_ma5_load.py
 !/compare_ma5_pcm.py
 !/verify_ma5_timer.py
 !/compare_ma5_buses.py
