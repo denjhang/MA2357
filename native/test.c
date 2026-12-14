@@ -75,6 +75,11 @@ int main(void) {
   v.op[1].phase = 0;
   CHECK(ma5_fm_run(&v, 0, NULL, l, right, 4, 0));
   CHECK(l[2] == -246 && right[3] == -124);
+  int32_t win[3] = {0, 0, 1000};
+  CHECK(ma7_polar_windows(win) && win[2] == 999);
+  uint8_t raw7[58] = {0, 2}, voice7[140];
+  CHECK(ma7_patch(voice7, raw7, 58, 0, 0) && voice7[5] == 2);
+  CHECK(!ma7_patch(voice7, raw7, 41, 0, 0));
   static ma2 m;
   static int16_t buf[65536];
   uint32_t hash = 2166136261u;

@@ -18,7 +18,13 @@ lfo=(C.c_int32*4096)(*[rng.randrange(-256,256) for _ in range(4096)])
 u.mem_write(0x630000,bytes(coeff))
 u.mem_write(0x640000,bytes(lfo))
 lpstages=[0x15a350,0x15a368,0x15a1d8,0x15a248,0x15a2b8,0x15a2fc]
+import sys
+hardware=[]
+if '--x86' in sys.argv:
+    from ma7_x86 import Hardware
+    hardware=[Hardware(key,samples,coeff,lfo) for key in ['9943a62862e2','d1aec3bbc9bb']]
 def check(alg,wide,seed):
+    filt=noise=None
     slot=bytearray(0x300)
     c=C.create_string_buffer(248)
     for j in range(4):
@@ -69,6 +75,7 @@ def check(alg,wide,seed):
             ref[off]=filt[97+j]=rng.randrange(8 if j==4 else 2)
         u.mem_write(0x650000,bytes(ref))
     u.mem_write(a,bytes(slot))
+    for hw in hardware: hw.setup(c,filt,noise)
     for n in [1,7,64]:
         arr=C.c_int32*n
         amp=arr(*[rng.randrange(32769) for _ in range(n)])
@@ -76,6 +83,7 @@ def check(alg,wide,seed):
         out=[arr() for _ in range(3)]
         call(algs[wide][alg],a,b,m,r,n)
         assert lib.ma7_fm_run(c,alg,wide,amp,*out,n)
+        for hw in hardware: hw.compare(alg,wide,seed,amp,out,c,filt,noise)
         if wide:
             ref=u.mem_read(0x650000,208)
             for j,off in reversed(list(enumerate([0,4,16,20,52,96,100,104,108,112,116,120,124,128,132,176,180,184]))):

@@ -21,4 +21,5 @@ unsigned ma7_doppler(const ma7_motion *m, const ma7_control *c,
                      int32_t result[9]);
 /* Position and velocity only. Returns -1 for unsupported controls. */
 int ma7_motion_tick(ma7_motion *m, ma7_control *c, int32_t out[12]);
+int ma7_polar_windows(int32_t v[3]);
 #endif

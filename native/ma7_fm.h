@@ -43,4 +43,6 @@ int ma7_fm_run(ma7_fm *voice, unsigned algorithm, int filtered,
 int ma5_fm_run(ma7_fm *voice, unsigned algorithm, ma7_lpf filters[4],
                int32_t *left, int32_t *right, size_t n, unsigned shift);
 int32_t ma5_lpf_step(ma7_lpf *f, int32_t input);
+int ma7_patch(uint8_t out[140], const uint8_t *p, size_t n, unsigned channel,
+              int extended);
 #endif

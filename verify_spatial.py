@@ -1,4 +1,5 @@
 from ma7_oracle import a,b,m,r,put,words,call
+from pathlib import Path
 import ctypes as C
 from random import Random
 lib=C.CDLL(str(Path('native/spatial_test.dll').resolve()))

@@ -42,3 +42,6 @@
 !/verify_ma7_fm.py
 !/archive57.py
 !/MA57.md
+!/verify_ma7_versions.py
+!/verify_ma7_patch.py
+!/ma7_x86.py

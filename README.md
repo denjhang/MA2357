@@ -4,6 +4,8 @@
 
 [下载发布版](https://github.com/denjhang/MA2357/releases/latest) · [接口和状态布局](native/README.md) · [黑盒逆向实录](METHOD.md) · [版本记录](CHANGELOG.md)
 
+[MA-5、MA-7 模块和跨平台验证](MA57.md) 记录了当前独立测试范围。两代暂未提供整曲渲染。
+
 ## 快速开始
 
 Windows x64 用户解压发布包，在 native 目录用 PowerShell 执行。输入使用自己的HPS 或 Mobile Standard 文件，输出文件名必须未被占用。

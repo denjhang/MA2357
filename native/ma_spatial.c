@@ -269,3 +269,31 @@ int ma7_motion_tick(ma7_motion *m, ma7_control *c, int32_t out[12]) {
     m->elapsed = 0;
   return mask;
 }
+/* Windows normalizes the radius into [16384,32767] before two Q15
+   products.
+ * The final signed right shift rounds toward negative infinity. */
+int ma7_polar_windows(int32_t v[3]) {
+  int az = v[0], el = v[1], r = v[2];
+  if (az < -180 || az > 180 || el < -90 || el > 90 || r < 0)
+    return 0;
+  if (!r) {
+    v[0] = v[1] = 0;
+    return 1;
+  }
+  int shift = 0;
+  while (r < 16384) {
+    r *= 2;
+    shift--;
+  }
+  while (r >= 32768) {
+    r >>= 1;
+    shift++;
+  }
+  int flat = (r * sine(el + 90)) >> 15;
+  v[0] = (flat * sine(az)) >> 15;
+  v[1] = (r * sine(el)) >> 15;
+  v[2] = (flat * sine(az + 90)) >> 15;
+  for (int j = 0; j < 3; j++)
+    v[j] = shift < 0 ? v[j] >> -shift : v[j] * (1 << shift);
+  return 1;
+}

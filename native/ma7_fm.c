@@ -1,4 +1,5 @@
 #include "ma7_fm.h"
+#include <string.h>
 
 static void envelope(ma7_operator *op) {
   uint32_t rate;
@@ -246,4 +247,69 @@ int32_t ma5_lpf_step(ma7_lpf *f, int32_t input) {
   f->second = clip20(f->second + (((int64_t)f->first * k) >> 13));
   int z = f->second * 2;
   return z > 32767 ? 32767 : z < -32768 ? -32768 : z;
+}
+/* Expand a hardware-format FM patch into the 140-byte SetVoice layout.
+   The low rate bit only participates if the high nibble is nonzero. */
+static uint8_t rate5(unsigned high, unsigned low) {
+  return high ? (high << 1) | (low & 1) : 0;
+}
+int ma7_patch(uint8_t out[140], const uint8_t *p, size_t n, unsigned channel,
+              int extended) {
+  if (!p || n < 2 || channel >= 64)
+    return 0;
+  unsigned ops = (p[1] & 7) < 2 ? 2 : 4;
+  size_t end = 2 + 10 * ops;
+  if (n != end && n != end + 16)
+    return 0;
+  memset(out, 0, 140);
+  out[0] = p[0] >> 3;
+  out[1] = p[1] >> 5 & 1;
+  out[2] = p[1] >> 4 & 1;
+  out[3] = p[0] & 3;
+  out[4] = p[1] >> 6;
+  out[5] = p[1] & 7;
+  out[6] = channel >= 32 && extended ? 0 : p[1] >> 3 & 1;
+  for (unsigned j = 0; j < ops; j++) {
+    const uint8_t *v = p + 2 + j * 10;
+    uint8_t op[] = {v[0] >> 3 & 1,
+                    v[0] >> 2 & 1,
+                    v[0] >> 1 & 1,
+                    v[0] & 1,
+                    rate5(v[2] >> 4, v[5] >> 3),
+                    rate5(v[1] & 15, v[5] >> 2),
+                    rate5(v[0] >> 4, v[5] >> 1),
+                    rate5(v[1] >> 4, v[5]),
+                    v[2] & 15,
+                    v[3] >> 2,
+                    v[3] & 3,
+                    v[4] >> 5 & 3,
+                    v[4] >> 4 & 1,
+                    v[4] >> 1 & 3,
+                    v[4] & 1,
+                    v[9] >> 4,
+                    v[9] & 15,
+                    v[6] >> 3,
+                    j % 2 ? 0 : v[6] & 7,
+                    v[7] >> 2 & 7,
+                    v[8],
+                    v[7] & 3};
+    memcpy(out + 8 + 24 * j, op, sizeof op);
+  }
+  if (n > end) {
+    const uint8_t *f = p + end;
+    out[108] = f[0] & 31;
+    for (int i = 0; i < 5; i++) {
+      out[112 + 4 * i] = f[3 + 2 * i];
+      out[113 + 4 * i] = f[2 + 2 * i] & 31;
+    }
+    for (int i = 0; i < 4; i++) {
+      out[104 + i] = f[12 + i] >> 7;
+      out[132 + i] = f[12 + i] & 31;
+    }
+    out[136] = f[1] >> 5;
+    out[137] = f[1] >> 4 & 1;
+    out[138] = f[1] & 7;
+    out[139] = f[1] >> 3 & 1;
+  }
+  return 1;
 }
