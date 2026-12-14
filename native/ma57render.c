@@ -40,6 +40,8 @@ typedef struct {
 typedef struct {
   int model;
   FILE *out;
+  unsigned char bypass[VOICES];
+  unsigned wt_scale, stream_scale;
   ma57_waves waves;
   ma57_tone fm[FM];
   ma2 wt[WT / 8];
@@ -150,7 +152,19 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
     unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
                  ma2_attenuation(p->master) + ma2_attenuation(v->velocity);
     ma2_pcm gain = {0};
-    ma2_pcm_gain(&gain, clamp(a, 192), c->pan);
+    if (p->model == 5) {
+      /* The stream block has one level register and two pan inputs.
+         Combining score controls into that register is still provisional. */
+      unsigned level = (c->vol * c->exp + 63) / 127;
+      level = (level * p->master + 63) / 127;
+      level = (level * v->velocity + 63) / 127;
+      uint32_t pair[2];
+      ma5_gain(pair, 127, level, c->pan, 0, 0, 0);
+      gain.left = pair[0];
+      gain.right = pair[1];
+    } else {
+      ma2_pcm_gain(&gain, clamp(a, 192), c->pan);
+    }
     for (unsigned k = 0; k < n && p->frame + k < v->end; k++) {
       uint64_t idx = (p->frame + k - v->begin) * s->rate / RATE;
       if (idx >= s->frames) {
@@ -158,8 +172,9 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
         break;
       }
       const int16_t *src = s->pcm + idx * s->channels;
-      l[k] += ((int64_t)src[0] * gain.left) >> 15;
-      r[k] += ((int64_t)src[s->channels - 1] * gain.right) >> 15;
+      l[k] += p->stream_scale * (((int64_t)src[0] * gain.left) >> 15);
+      r[k] += p->stream_scale *
+              (((int64_t)src[s->channels - 1] * gain.right) >> 15);
     }
   }
 }
@@ -177,6 +192,13 @@ static void controls(player *p, int j) {
     unsigned key = ma2_note(s->key);
     ma2_volume(v, a);
     ma2_pan(v, c->pan);
+    if (p->model == 5) {
+      uint32_t pair[2];
+      ma5_gain(pair, (c->vol * c->exp + 63) / 127,
+               (s->velocity * p->master + 63) / 127, c->pan, v->v[6], v->v[5],
+               p->bypass[j]);
+      memcpy(v->v + 408, pair, 8);
+    }
     ma2_pitch(v, key >> 16, key & 65535, ratio);
     ma2_vibrato(v, c->mod);
     ma2_sustain(v, c->pedal);
@@ -184,6 +206,13 @@ static void controls(player *p, int j) {
     ma2_wt *v = &p->wt[(j - FM) / 8].wt[j % 8];
     ma2_wt_volume(v, a);
     ma2_wt_pan(v, c->pan);
+    if (p->model == 5) {
+      uint32_t pair[2];
+      ma5_gain(pair, (c->vol * c->exp + 63) / 127,
+               (s->velocity * p->master + 63) / 127, c->pan, v->v[66], v->v[64],
+               p->bypass[j]);
+      memcpy(v->v + 56, pair, 8);
+    }
     ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
                  ratio);
     ma2_wt_vibrato(v, c->mod);
@@ -205,8 +234,9 @@ static int run(player *p, uint64_t until) {
     return 1;
   while (p->frame < until) {
     unsigned n = (unsigned)(until - p->frame);
-    if (n > 64)
-      n = 64;
+    unsigned block = p->model == 5 ? 32 : 64;
+    if (n > block)
+      n = block;
     for (int j = 0; j < VOICES; j++) {
       slot *s = p->slots + j;
       if (!s->active || s->released)
@@ -234,7 +264,15 @@ static int run(player *p, uint64_t until) {
         ma2 *m = &p->wt[(j - FM) / 8];
         ma2_wt *v = m->wt + j % 8;
         ma3_wt_tick(v, n);
-        ma2_wt_add(v, m->samples[j % 8], l, r, n);
+        if (p->model == 5) {
+          int32_t wl[64] = {0}, wr[64] = {0};
+          ma2_wt_add(v, m->samples[j % 8], wl, wr, n);
+          for (unsigned k = 0; k < n; k++) {
+            l[k] += (int)p->wt_scale * wl[k];
+            r[k] += (int)p->wt_scale * wr[k];
+          }
+        } else
+          ma2_wt_add(v, m->samples[j % 8], l, r, n);
         if (!v->v[104])
           s->active = 0;
       }
@@ -422,6 +460,8 @@ static int note(player *p, const ma_event *e) {
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
   }
+  p->bypass[j] = t && t->format == 7 &&
+                 (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
   p->slots[j] =
       (slot){1, 0, ch, note, e->b, key, p->frame, p->frame + 48ull * e->gate};
   controls(p, j);
@@ -525,6 +565,18 @@ static void header(FILE *fp, unsigned frames) {
   le(fp, frames * 4, 4);
 }
 int main(int argc, char **argv) {
+  unsigned wt = 4, stream = 1;
+  if (argc >= 4 && !strncmp(argv[1], "--ma5-mix=", 10)) {
+    const char *mode = argv[1] + 10;
+    if (!strcmp(mode, "flat"))
+      wt = 1;
+    else if (!strcmp(mode, "both"))
+      stream = 4;
+    else if (strcmp(mode, "wt"))
+      return 2;
+    argc--;
+    argv++;
+  }
   if (argc == 4) {
     FILE *f = fopen(argv[3], "rb");
     if (!f)
@@ -536,8 +588,8 @@ int main(int argc, char **argv) {
       return 2;
   }
   if (argc != 3 && argc != 4) {
-    fprintf(stderr,
-            "usage: ma57render INPUT.mmf NEW.wav [ROM7.bin] (experimental)\n");
+    fprintf(stderr, "usage: ma57render [--ma5-mix=flat|wt|both] INPUT.mmf "
+                    "NEW.wav [ROM7.bin] (experimental)\n");
     return 2;
   }
   FILE *in = fopen(argv[1], "rb");
@@ -572,6 +624,8 @@ int main(int argc, char **argv) {
   }
   static player p;
   p.model = info.format == 3 ? 7 : 5;
+  p.wt_scale = wt;
+  p.stream_scale = p.model == 5 ? stream : 1;
   p.master = 127;
   for (int i = 0; i < 32; i++)
     p.ch[i] = (channel){.vol = 100,
