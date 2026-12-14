@@ -28,6 +28,7 @@ typedef struct {
   uint32_t ended;
   int32_t last;
 } ma5_wt_tail;
+unsigned ma5_wt_pitch_code(unsigned hz, unsigned note);
 int32_t ma5_wt_sample(ma2_wt *v, ma5_wt_tail *tail, const int16_t *wave);
 int32_t ma5_noise_sample(ma2_wt *v, uint32_t *seed);
 void ma5_filter_control(ma7_lpf *f, const uint8_t raw[27], unsigned resonance,

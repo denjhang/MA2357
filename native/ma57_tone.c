@@ -1,5 +1,6 @@
 #include "ma57_tone.h"
 #include "ma7_tables.h"
+#include <math.h>
 #include <string.h>
 /* Shared numeric tables. Unused tables are eliminated at compile time. */
 #include "tables.inc"
@@ -403,4 +404,24 @@ int16_t ma5_mix_output(int32_t main_bus, int32_t aux_bus, uint8_t reg,
       (int64_t)main_bus * gain + (int64_t)aux_bus * (bypass ? 32768 : gain);
   int32_t sample = (int32_t)(sum >> 15);
   return sample > 32767 ? 32767 : sample < -32767 ? -32767 : sample;
+}
+
+/* M5_EmuSmw5 0xc4a70, standard tuning row. The fitted Q15 reference
+   reproduces all 128 rounded ratios. Preserve the 32-bit product. */
+unsigned ma5_wt_pitch_code(unsigned hz, unsigned note) {
+  uint32_t ratio =
+      (uint32_t)llround(32771.201 * exp2(((int)(note & 127) - 60) / 12.0));
+  uint32_t product = (((uint32_t)hz << 16) / 24000 + 1) / 2 * ratio;
+  if (product >= 0x80000000u)
+    return 5u << 10;
+  if (product <= 0x4000000u)
+    return 1;
+  uint32_t rounded = (product + 32768u) >> 16;
+  unsigned block = 0;
+  while (block < 5 && rounded >= 2048u) {
+    block++;
+    rounded >>= 1;
+  }
+  unsigned code = (block << 10) | (rounded & 1023);
+  return code ? code : 1;
 }

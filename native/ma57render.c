@@ -51,6 +51,7 @@ typedef struct {
   uint8_t filter_ch, resonance, cutoff;
   const uint8_t *filter_data[VOICES];
   ma5_wt_tail tail[WT];
+  unsigned wt_hz[WT];
   uint8_t filtered[VOICES], noise_mode[WT];
   ma57_tone fm[FM];
   ma2 wt[WT / 8];
@@ -225,6 +226,12 @@ static void controls(player *p, int j) {
     }
     ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
                  ratio);
+    if (p->model == 5 && p->wt_hz[j - FM]) {
+      unsigned code = ma5_wt_pitch_code(p->wt_hz[j - FM], s->key);
+      v->v[44] = code >> 10;
+      v->v[46] = (uint8_t)code;
+      v->v[47] = (code >> 8) & 3;
+    }
     ma2_wt_vibrato(v, c->mod);
     ma2_wt_sustain(v, c->pedal);
   }
@@ -579,6 +586,7 @@ static int note(player *p, const ma_event *e) {
   int noise = kind && filter && (filter[0] & 2);
   if (kind) {
     uint8_t wt[40];
+    unsigned sample_hz = 0;
     const uint8_t *v = fallback;
     if (t) {
       const uint8_t *src = t->payload;
@@ -586,6 +594,7 @@ static int note(player *p, const ma_event *e) {
       if (t->size < (size_t)(16 + m7))
         return 0;
       unsigned hz = src[0] * 256u + src[1];
+      sample_hz = hz;
       uint8_t tmp[14];
       memcpy(tmp, src + 2, 7);
       memcpy(tmp + 7, src + 9 + m7, 7);
@@ -620,6 +629,7 @@ static int note(player *p, const ma_event *e) {
     memset(m->wt + j % 8, 0, sizeof(ma2_wt));
     if (ma2_wt_voice(m, j % 8, v, 40, s->p, s->n + 1))
       return 0;
+    p->wt_hz[j - FM] = sample_hz;
     p->tail[j - FM] = (ma5_wt_tail){0};
     p->noise_mode[j - FM] = noise;
     key = drum ? 60 : note;
