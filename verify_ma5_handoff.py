@@ -4,14 +4,25 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import wave
 
 
-SILENT = "609875c400e83007f27ace6e9cc037b74ad3a97cc45f9dceebdfc8a01111c7c1"
+FULL_SCORES = {
+    "609875c400e83007f27ace6e9cc037b74ad3a97cc45f9dceebdfc8a01111c7c1",
+    "98c3746158ff81fc9df332aa003c1eb83557301f2497194b67158eda05cbb995",
+    "9aea3c4b28398638d2c19298fb42ad7be51a060daddecb3bc72532e57dc1f76b",
+    "af1c76b840f0b974272a16cae663784f2d6467aa58e60d9e0fd8c50e7985ed85",
+    "bf810fd76a2783d9879db5d040c9925d2c871dc86644c3b02be3f40bab11e37f",
+    "6113af688bb10db2765573f2fb5089be30c78cb1a70b472eca3cd336ab0867bc",
+    "6f5523e0cc3f788d165c76a2954d68f4bb975c003958d6b4661544d6a4dd54a8",
+    "e65832141baa78ce650195cd4100cd5fe3c62d1eedfc067e0cb35e542667fc37",
+}
+
 CAPTURES = {
-    SILENT: (
+    "609875c400e83007f27ace6e9cc037b74ad3a97cc45f9dceebdfc8a01111c7c1": (
         28416,
         "2d188bd44694bc5f5711cecb33f79f25dbd84eb791cd753ffc5e1a09f6e42716",
         "2d188bd44694bc5f5711cecb33f79f25dbd84eb791cd753ffc5e1a09f6e42716",
@@ -32,24 +43,54 @@ CAPTURES = {
         "ab18aa7d1238e5846d413f7b49432b17e08d4862529eb6fb579b4e15b1072336",
     ),
     "bf810fd76a2783d9879db5d040c9925d2c871dc86644c3b02be3f40bab11e37f": (
-        1418880,
-        "d9e07c03fcc94d96f5f0ca65b6339ab48ef0a8a901de90b328753a1dff8c587c",
-        "77793f1dcdcb9a8c3aed7916389af7134d911ec9ef559df711a446707d69ecbe",
+        1419120,
+        "f0e6e63f1e367e6e1476ef392073d433dc65bdc56c136c92759f878966798e3e",
+        "152d5581692cbce6d1a546a0881c565c4f310e5c5d2e76c08b26984326664ea7",
     ),
     "6113af688bb10db2765573f2fb5089be30c78cb1a70b472eca3cd336ab0867bc": (
-        2382720,
-        "72285d04683b976caa50ba5eac7c556e0a606e9db97402a20eb80c817bfc4a32",
-        "922ee3b81e3980f7a57ff3cea964c10312029e76f875620ac2f07a7271b4ad7c",
+        2383008,
+        "b340991b34702dca0a93acc19118f39cd4d0710e95a895198d28fc0f39ab778b",
+        "c3e054dad6d8b2178a5daffc9764b1a103f38deed96ed38b8ac2baca5b4dd4de",
     ),
     "6f5523e0cc3f788d165c76a2954d68f4bb975c003958d6b4661544d6a4dd54a8": (
-        2382720,
-        "4184ab9a9029e8752c0c53981dd64a9134ff7284e2a664698b012a4c798afe16",
-        "60a87b95a54588208c27798e06defaef162e626ad23515c727797216cc672da8",
+        2383008,
+        "b2955ecc452ca86216bb82ff424fea34ad7cb15d355e4df11ba26ce2a654ae82",
+        "b2498cd9688d5836189ab9ca86fc161529136f9e08d802c155b5be92e1ed0a1c",
     ),
     "e65832141baa78ce650195cd4100cd5fe3c62d1eedfc067e0cb35e542667fc37": (
-        2193600,
-        "2813d1e3b1eac61d8c2572cff4c6c65db9adb527fb3d974252ba059f05211691",
-        "5313fd80db9648a8ad4863c46d6a63966e7dcf8ec4020ae3bef16fd014975655",
+        2193744,
+        "72152eb2b56ac00f7ce57b4aed2f8c8bbec5ea9223efc86031b69a0f8861daef",
+        "87acb73ec099916ee4c44d750d73dc51b553f3a29bd293b6a73d00744a44190b",
+    ),
+    "98c3746158ff81fc9df332aa003c1eb83557301f2497194b67158eda05cbb995": (
+        29376,
+        "234dca974a9148f2846c93763b8bd6df13da2e9cc76e26c5f6f98492c74cba78",
+        "234dca974a9148f2846c93763b8bd6df13da2e9cc76e26c5f6f98492c74cba78",
+    ),
+    "9aea3c4b28398638d2c19298fb42ad7be51a060daddecb3bc72532e57dc1f76b": (
+        221952,
+        "84f99155e0a78b4c8de1121cc4b6e59836f70c776986af738a2e88242e2a71e5",
+        "84f99155e0a78b4c8de1121cc4b6e59836f70c776986af738a2e88242e2a71e5",
+    ),
+    "af1c76b840f0b974272a16cae663784f2d6467aa58e60d9e0fd8c50e7985ed85": (
+        17088,
+        "e64f5e5c1143e4920275d83725e112f4b2941956d95e378737ee96ef12897eeb",
+        "e64f5e5c1143e4920275d83725e112f4b2941956d95e378737ee96ef12897eeb",
+    ),
+    "06423efe3a68ad99eb1507bfde7085fc6e293fc3711a20a1bfd32bd5bc1d57a6": (
+        96000,
+        "15f80aa04ef806fef9f07b535afb4e3c77bf560e603c17f8ceaa9d534a915262",
+        "72e26abd293f5343dad840167265f331bb36188948d57d9cf2e16fd5797f6ecf",
+    ),
+    "48fef720393e9b9c61dfe2d286862ae6a8c828de80d0cfc0a9fc04fa9f8d84dd": (
+        96000,
+        "3a9885ea2dfbe198be07dbbe356c78a90d2b59487998f208b9c6d5a93d754309",
+        "d1c01095c094a42e267a3e572393479cfc14df694c4fd756ce715a9fe22a4495",
+    ),
+    "c0866040baaaaca2c0918191d6bf4c8f1408fe1556928101918fc01c31b354e8": (
+        96000,
+        "aa3bda3464e1a09be1de320df4031579e451a95a6a6550838bf5b6294bcbf7b8",
+        "61c94ce4e78587e206fd1b8349aacd69e00399c189b73f399c06b537b2edc022",
     ),
 }
 
@@ -69,16 +110,27 @@ def verify(renderer, score):
             raw = fp.read(frames * 16)
         if len(raw) != frames * 16:
             raise ValueError("Short trace")
-        if key == SILENT:
-            with wave.open(str(Path(folder) / "out.wav"), "rb") as w:
-                if (w.getparams()[:4] != (2, 2, 48000, frames)
-                        or w.readframes(frames) != bytes(4 * frames)):
-                    raise ValueError("Expected a complete silent stereo WAV")
+        if key in FULL_SCORES and trace.stat().st_size != frames * 16:
+            raise ValueError("Unexpected model tail")
         pairs = memoryview(raw).cast("Q")
         for lane, label, expected in ((0, "FM", expected_fm), (1, "dry", expected_dry)):
             if hashlib.sha256(pairs[lane::2].tobytes()).hexdigest() != expected:
                 raise ValueError(f"{key[:8]} {label} bus mismatch")
-        print(f"{key[:8]} FM and dry buses match over {frames} frames", flush=True)
+        # The dry bus is now authenticated against the original x86 capture.
+        with wave.open(str(Path(folder) / "out.wav"), "rb") as w:
+            if w.getparams()[:4] != (2, 2, 48000, trace.stat().st_size // 16):
+                raise ValueError("WAV format or length mismatch")
+            pcm = w.readframes(frames)
+            if len(pcm) != frames * 4:
+                raise ValueError("Short WAV")
+            for i, ((x,), (sample,)) in enumerate(zip(
+                struct.iter_unpack("<i", pairs[1::2].tobytes()),
+                struct.iter_unpack("<h", pcm),
+            )):
+                expected = (max(-32767, min(32767, x)) * 32767) >> 15
+                if sample != expected:
+                    raise ValueError(f"{key[:8]} PCM mismatch at frame {i // 2}, side {i % 2}")
+        print(f"{key[:8]} FM, dry and PCM match over {frames} frames", flush=True)
 
 
 if __name__ == "__main__":

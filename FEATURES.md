@@ -1,6 +1,6 @@
 # MA1、MA2、MA3、MA5、MA7 特性与实现一览
 
-实现基线为 [8e7c031](https://github.com/denjhang/MA2357/commit/8e7c031)（MA5 第 36 批）。各代章节分别说明原厂创作工具允许制作什么、原版软件音源表现出什么行为，以及 C11 模型实际能还原什么。参考输出来自软件音源，尚无五代真机录音的统一对照。
+MA5 验收数据更新至第 41 批。各代章节分别说明原厂创作工具允许制作什么、原版软件音源表现出什么行为，以及 C11 模型实际能还原什么。参考输出来自软件音源，尚无五代真机录音的统一对照。
 
 ## 目录
 
@@ -423,7 +423,7 @@ MA7 创作套件中保留了 `MAxHVDLL.dll`。核对 PE 导出表时，哈希前
 | MA1 早期铃声 | `ma2render`，也可加 `--ma3` | 兼容的早期 SMAF，采样率随所选模型 | 8 首曲子各走两条兼容路径，16 组整曲对照 |
 | MA2 | `ma2render` | HPS、部分 Mobile Standard，44.1 kHz | 有整曲 PCM、FM 指令和状态回归 |
 | MA3 | `ma2render --ma3` | HPS、部分 Mobile Standard，48 kHz | X300 和 J-SH010 两首验收曲有逐块 FM 状态及逐帧立体声对照 |
-| MA5 | `ma57render --ma5-mix=x86` | 单条未压缩 MTR 格式 2，48 kHz | 四首重点曲的已捕获区间逐采样一致，另有曲库批测 |
+| MA5 | `ma57render --ma5-mix=x86` | 单条未压缩 MTR 格式 2，48 kHz | 四首重点曲的完整播放区间逐采样一致，另有曲库批测 |
 | MA7 | `ma57render` | 单条未压缩 MTR 格式 3，48 kHz | 可预览整曲，FM 内核经过 Windows x86 和 Android ARM64 交叉对照 |
 
 两个程序都输出 16 位立体声 WAV。MA1 没有独立合成核心。MA5 的 `x86` 是纯 C 中的参考行为选项，渲染时无需原版 DLL、Unicorn 或声卡。MA7 的 3D 控制计算已有测试，完整空间音频尚未验收。
@@ -502,7 +502,7 @@ MA7 的可选 ROM 文件须恰好为 65,536 字节。缺少 ROM 时部分采样�
 | MA2、MA3 固定清单 | 每代 26 首指令回归，[WAV 清单](native/wave_checks.csv)含 MA2 6 组、MA3 10 组 | 逐通道 FM 指令不覆盖 WT、PCM 或全局事件顺序 |
 | MA5 全库基线 | 16,434 个独立输入中 16,427 个有声，5 个原版也静音，2 个结构损坏 | 早期 16 版音色库基线，后续针对异常集复测，未逐首对照原版波形 |
 | MA5 第 32 批机型抽样 | 17 品牌、493 个机型标签、523 个独立输入全部渲染，跳音、回退和未处理计数均为零 | 使用 32 版音色库，368 首触及限幅，需对照原版判断 |
-| MA5 第 36 批短片段 | 30 段各取前 96,000 帧，21 段两条总线一致，7 段仅 FM 有差异，2 段仅非 FM 有差异 | 另测 NEC 930CA 全曲 115,776 帧，内部干声总线一致 |
+| MA5 第 41 批短片段 | 30 段各取前 96,000 帧，27 段两条总线一致，3 段仅 FM 有差异 | 另测 NEC 930CA 全曲 115,776 帧，内部干声总线一致 |
 | MA7 跨平台 | 两份 x86 DLL、ARM64 和 C 各跑 73,728 个单声部采样帧，比较三路输出和块末状态 | 使用等效初值与系数，未覆盖整曲音色分配和最终效果链 |
 
 ### 重点验收曲
@@ -511,17 +511,17 @@ MA7 的可选 ROM 文件须恰好为 65,536 字节。缺少 ROM 时部分采样�
 |---|---|---|---:|
 | MA3 | Panasonic X300 | Reggae on the Mountain | 1,973,952 |
 | MA3 | Sharp J-SH010 | Sekai Ni Hitotsu Dake No Hana | 4,408,128 |
-| MA5 | LG KG920 | Shape of My Heart | 2,193,600 |
-| MA5 | LG LF1200 | Every Breath You Take | 2,382,720 |
-| MA5 | LG LP4500 | Every Breath You Take | 2,382,720 |
-| MA5 | Samsung SPH-W4700 | Speedy Highway | 1,418,880 |
+| MA5 | LG KG920 | Shape of My Heart | 2,193,744 |
+| MA5 | LG LF1200 | Every Breath You Take | 2,383,008 |
+| MA5 | LG LP4500 | Every Breath You Take | 2,383,008 |
+| MA5 | Samsung SPH-W4700 | Speedy Highway | 1,419,120 |
 
-MA3 可用 [accept_ma3.py](accept_ma3.py) 复测。MA5 四首共 8,377,920 帧，FM、非 FM、干声总线和按原版干声换算的 WAV 在已捕获区间内均一致。四首末尾合计 960 帧未被原版宿主采集，未计入通过帧数。比较方法见 [compare_ma5_buses.py](compare_ma5_buses.py)。
+MA3 可用 [accept_ma3.py](accept_ma3.py) 复测。MA5 四首共 8,378,880 帧，含直接从 x86 内部总线补抓的 960 个曲尾帧。按 Pro05 播放区间核对，FM、非 FM、干声总线和按原版干声换算的模型 WAV 均逐采样一致。宿主缓冲区的静音和最终交付行为另计。复测见 [verify_ma5_handoff.py](verify_ma5_handoff.py) 和 [compare_ma5_buses.py](compare_ma5_buses.py)。
 
 ### 仍需验证的范围
 
 * **格式**　MMMD、MFi/MLD 的 `melo`、`ma3a` 和 `mfmp` 分开筛选。制作工具字段出现 MA3 不能证明播放器能解码。部分循环、控制器和厂商扩展仍有缺口。
-* **MA5**　Motorola A668 的第 15 号波形引用原版进程内数据，独立版仍使用零表。ZTE E850 仍有 FM 偏差。立体声 ADPCM 填充、重叠流分配和其他时间基尚需验证。
+* **MA5**　短片段仍有 Motorola A668、Kyocera KE301 和 Brionvega N7010 的 dazzle 三处 FM 差异。A668 的第 15 号波形引用原版进程内数据，独立版仍使用零表。立体声 ADPCM 填充、重叠流分配和其他时间基尚需验证。
 * **MA7**　1,005 个格式 3 样本中有 646 个使用高 16 通道。这是读谱统计，实际声部分配、采样映射、效果返回和整曲混音还需对照。
 
 继续阅读 [C 接口与状态布局](native/README.md)、[MA5 和 MA7 分批验证](MA57.md)、[逆向方法](METHOD.md)及[曲库变体筛选](ARCHIVE.md)。
