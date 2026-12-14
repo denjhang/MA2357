@@ -34,3 +34,11 @@
 !/archive_replay.py
 !/archive_parse.py
 !/native/archive_checks.csv
+
+!/verify_voice.py
+!/verify_spatial.py
+!/ma7_oracle.py
+!/verify_ma5_fm.py
+!/verify_ma7_fm.py
+!/archive57.py
+!/MA57.md

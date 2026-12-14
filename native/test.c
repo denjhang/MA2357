@@ -1,6 +1,10 @@
 #include "ma2.h"
+#include "ma5_voice.h"
+#include "ma7_fm.h"
 #include "ma_adpcm.h"
 #include "ma_ports.h"
+#include "ma_score.h"
+#include "ma_spatial.h"
 #include <inttypes.h>
 #include <stdio.h>
 #define CHECK(x)                                                               \
@@ -11,6 +15,66 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  static ma5_bus b;
+  ma5_bus_reset(&b);
+  const uint8_t bytes[] = {0, 0, 1, 0x82, 0xab, 0xcd};
+  for (unsigned i = 0; i < sizeof bytes; i++)
+    CHECK(ma5_bus_write(&b, 2, bytes[i]));
+  CHECK(b.memory[0x4000] == 0xab && b.memory[0x4001] == 0xcd &&
+        b.tx.phase == 3);
+  CHECK(ma5_route(0x1a8, 2, &b.event) && b.event.engine == MA5_RAM_WAVE &&
+        !b.event.channel);
+  CHECK(ma5_route(0x1cf, 8, &b.event) && b.event.engine == MA5_AUX &&
+        b.event.channel == 4);
+  CHECK(ma5_route(0x170, 4, &b.event) && !b.event.engine);
+  uint8_t patch[78];
+  CHECK(!ma5_patch(&b, MA5_FM, 0x5fff, patch));
+  CHECK(ma5_patch(&b, MA5_FM, 0x4000, patch) && patch[0] == 21 &&
+        patch[5] == 5);
+  ma7_motion motion;
+  ma7_control c = {0}, e = {.flags = 11,
+                            .duration = 100,
+                            .position = {3000, 4000, 0},
+                            .velocity = {10000, 0, 0}};
+  int32_t result[12] = {0};
+  ma7_motion_init(&motion);
+  ma7_motion_set(&motion, &c, &e);
+  CHECK(!ma7_motion_tick(&motion, &c, result));
+  motion.active = 1;
+  for (int i = 0; i < 7; i++)
+    CHECK(ma7_motion_tick(&motion, &c, result) == 7);
+  CHECK(result[2] == 1007 && result[9] == 90 && result[10] == 53 &&
+        result[11] == 5000);
+  CHECK(!ma7_motion_tick(&motion, &c, result));
+  for (int sign = -1; sign <= 1; sign += 2) {
+    e = (ma7_control){.flags = 2, .position = {sign * 568194, 1, 1}};
+    ma7_motion_set(&motion, &c, &e);
+    CHECK(ma7_motion_tick(&motion, &c, result) == 7);
+    CHECK(result[11] == (sign > 0 ? 568194 : 568192));
+  }
+  static const uint8_t score[] = {
+      [0] = 3, [2] = 2, [3] = 2, [36] = 'M', 't', 's',  'q', 0, 0, 0,   13, 0,
+      0x1f,    60,      90,      8,          2,   0x0f, 61,  1, 0, 255, 47, 0};
+  ma_score_info info;
+  CHECK(!ma_score(score, sizeof score, &info, NULL, NULL));
+  CHECK(info.channels == 0x80000000u && info.notes == 2 && info.ms == 8 &&
+        info.end);
+  CHECK(ma_score(score, sizeof score - 1, &info, NULL, NULL) < 0);
+  static const int16_t sine[1024] = {128, 256, -123, -124};
+  ma7_fm v = {.volume = 32768, .send = {32768, 16384, 8192}};
+  v.op[1] = (ma7_operator){.wave = sine,
+                           .level = 0x80000000u,
+                           .sustain = 1u << 30,
+                           .step = 1u << 22,
+                           .gain = 32768,
+                           .stage = MA7_SUSTAIN};
+  int32_t l[4] = {0}, right[4] = {0}, fx[4],
+          amp[4] = {32768, 32768, 32768, 32768};
+  CHECK(ma7_fm_run(&v, 0, 0, amp, l, right, fx, 4));
+  CHECK(l[0] == 128 && right[1] == 128 && fx[2] == -31);
+  v.op[1].phase = 0;
+  CHECK(ma5_fm_run(&v, 0, NULL, l, right, 4, 0));
+  CHECK(l[2] == -246 && right[3] == -124);
   static ma2 m;
   static int16_t buf[65536];
   uint32_t hash = 2166136261u;
