@@ -12,6 +12,10 @@ import wave
 
 
 FULL_SCORES = {
+    "c0866040baaaaca2c0918191d6bf4c8f1408fe1556928101918fc01c31b354e8",
+    "210c3dff3ad76b38238e75f1f82543abec676c4d15c43a4f2093a38880d32ff9",
+    "90a70e29ea8e95981d8066cc56460c671dd848b3781a8eb15222f1bad96fabed",
+    "7a80146387a1430e43382f2d43c24029a53a290b1a020fbd67cc7b3a951a79b3",
     "02786f5b7fb69d6833b707816b7e47f4ca49b0dd9441b1ebb562608f7582deb6",
     "fa1c538338b459482f33dbf506059f02360c2f80379b1729c3824f3f3ace1fea",
     "52bda8b99b01de00a7a3a9600f1ac2a0881045d2fd1ef492bd230a56ce922694",
@@ -44,9 +48,9 @@ CAPTURES = {
         "e4b6df3c788ccd69041e71fadf49121855c36ce2226bae6f4ddcda15885b337c",
     ),
     "90a70e29ea8e95981d8066cc56460c671dd848b3781a8eb15222f1bad96fabed": (
-        96000,
-        "351a8054b23144894668c6a51d5dbba82f56523ef43cc45b6f4d7060a969c31a",
-        "e937183c1c07af0a6fc8c01ffef4b24d8ab6da3b6d7922dd7f801675ce895ce6",
+        200448,
+        "8976293fd1f877f8af6a3de3d155e91a8eb7b453194e0dab7aab475f25eace16",
+        "53683a4a5f57afec7b6dcd8541ba6ab6dc0b55a8b120d8c5510cd129ac6bf124",
     ),
     "603808804736163f46c0c88f7b2469edddbee0b05cfdc25d1b777d7becc19782": (
         96000,
@@ -54,9 +58,9 @@ CAPTURES = {
         "1459e1583b16b9919c145e4fb61d79ba19c95007bdf2774d3159aeacc1bdb77f",
     ),
     "210c3dff3ad76b38238e75f1f82543abec676c4d15c43a4f2093a38880d32ff9": (
-        96000,
-        "351a8054b23144894668c6a51d5dbba82f56523ef43cc45b6f4d7060a969c31a",
-        "457d447f2e5db07b1d56c5e16311bb71a35c2389692bbf9ea8ece1573ec94b1a",
+        606288,
+        "20ad30e8184714bb7e697d580e08ff2dbc3ec123d3310fa2d74412d2750d669e",
+        "d4e4ccc35dd62a31c2a651ab41ee29b9581ea7a3978ef83bf7a411c0c9f4836f",
     ),
     "1692159bec2e28f18cab42c6d02624b2ec9644b964d3d0a53f3752b25c24cc03": (
         96000,
@@ -184,9 +188,9 @@ CAPTURES = {
         "0d5e6b6c144532436d998994404a9a3925f7b39785af08277ef41955a2e05941",
     ),
     "7a80146387a1430e43382f2d43c24029a53a290b1a020fbd67cc7b3a951a79b3": (
-        96000,
-        "351a8054b23144894668c6a51d5dbba82f56523ef43cc45b6f4d7060a969c31a",
-        "fcbb080a2b6d9f8dd73a30fe0ab14251870d4e37595a45dd60f9bc0a3352875f",
+        115776,
+        "f1969d0a9a5d38a3e30d700a9efc8ca09621bb6c11f356de8928be29b11096ac",
+        "35479411e0f848ccce9807a5078e12c085084a7c6fcce9c7e35ef8d5d814cc6d",
     ),
     "640314e15c0928ab8ebbe78de7548296894ac433fca1b9da6ae81e084d51c750": (
         96000,
@@ -319,9 +323,9 @@ CAPTURES = {
         "d1c01095c094a42e267a3e572393479cfc14df694c4fd756ce715a9fe22a4495",
     ),
     "c0866040baaaaca2c0918191d6bf4c8f1408fe1556928101918fc01c31b354e8": (
-        96000,
-        "aa3bda3464e1a09be1de320df4031579e451a95a6a6550838bf5b6294bcbf7b8",
-        "61c94ce4e78587e206fd1b8349aacd69e00399c189b73f399c06b537b2edc022",
+        791904,
+        "44942ec925d77efc7e8d4663ee8c016b42633f27eadf57eaad57923d6a355ae9",
+        "c6d6468d16a7923a9b386e2e66695984132f7b144ae6fa6b691078538ad1ae38",
     ),
 }
 
@@ -392,15 +396,33 @@ def verify(renderer, score, normalize_cnti=False):
                 expected = (max(-32767, min(32767, x)) * 32767) >> 15
                 if sample != expected:
                     raise ValueError(f"{key[:8]} PCM mismatch at frame {i // 2}, side {i % 2}")
-        print(f"{key[:8]} FM, dry and PCM match over {frames} frames", flush=True)
+        scope = "complete" if full else "prefix"
+        print(f"{key[:8]} FM, dry and PCM match over {frames} frames ({scope})", flush=True)
+        return key, full, frames
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("renderer", type=Path, help="ma57render built with -DMA5_TRACE_BUSES")
-    parser.add_argument("score", type=Path, nargs="+")
+    parser.add_argument("score", type=Path, nargs="*")
+    parser.add_argument("--suite", type=Path, metavar="DIR",
+                        help="Check every registered SHA.mmf in this directory")
     parser.add_argument("--normalize-cnti", action="store_true",
                         help="Run separate diagnostic copies of two rejected inputs")
     args = parser.parse_args()
-    for score in args.score:
-        verify(args.renderer, score, args.normalize_cnti)
+    if bool(args.score) == bool(args.suite):
+        parser.error("Supply individual scores or --suite DIR")
+    scores = args.score
+    if args.suite:
+        registry = CNTI_PROBES if args.normalize_cnti else CAPTURES
+        scores = [args.suite / (key + ".mmf") for key in registry]
+    checked = {}
+    for score in scores:
+        key, full, frames = verify(args.renderer, score, args.normalize_cnti)
+        checked[key] = (full, frames)
+    if args.suite and checked.keys() != registry.keys():
+        raise SystemExit("Suite inputs do not match the registered hashes")
+    print("CNTI diagnostics" if args.normalize_cnti else "Original scores")
+    for scope, label in ((True, "complete"), (False, "prefix")):
+        lengths = [n for full, n in checked.values() if full == scope]
+        print(label, len(lengths), "inputs,", sum(lengths), "frames")
