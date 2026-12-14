@@ -24,7 +24,7 @@ def stats(x, y):
     )
 
 
-def check(folder, trace):
+def check(folder, trace, wav=None):
     pcm = load(folder / "ma5u_test.wav")
     fm = read(folder / "fm.s32", 2)
     dry = read(folder / "dry.s32", 2)
@@ -37,7 +37,7 @@ def check(folder, trace):
     zero_blocks = np.flatnonzero(
         np.all(pcm[: n // 960 * 960].reshape(-1, 960, 2) == 0, axis=(1, 2))
     )
-    return dict(
+    report = dict(
         frames=n,
         model_tail=len(model) - n,
         fm=stats(fm, m[:, :2]),
@@ -47,10 +47,26 @@ def check(folder, trace):
         silent_capture_blocks=zero_blocks.tolist(),
     )
 
+    if wav is not None:
+        rendered = load(wav)
+        if len(rendered) != len(model):
+            raise ValueError("WAV and model trace lengths differ")
+        report["wav_vs_scaled_dry"] = stats(rendered[:n], output)
+    return report
+
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("capture", type=Path)
     p.add_argument("model", type=Path)
+    p.add_argument("--wav", type=Path, help="Also check PCM against the pre-host reference")
+    p.add_argument("--strict", action="store_true", help="Fail on any bus or model PCM mismatch")
     args = p.parse_args()
-    print(json.dumps(check(args.capture, args.model), allow_nan=False))
+    report = check(args.capture, args.model, args.wav)
+    print(json.dumps(report, allow_nan=False))
+    if args.strict:
+        keys = ["fm", "non_fm", "dry"]
+        if args.wav:
+            keys.append("wav_vs_scaled_dry")
+        if any(report[k]["different_samples"] for k in keys):
+            raise SystemExit(1)

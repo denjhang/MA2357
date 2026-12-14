@@ -16,6 +16,11 @@ def call(addr,*args):
 def target(table,k):
     i=unpack('<I',cpu.mem_read(0x10000000+table+4*k,4))[0]>>16
     return unpack('<H',cpu.mem_read(0x10033580+i*2,2))[0]
+for i in range(1025):
+    assert lib.ma5_gain_scale(i) == unpack('<H',cpu.mem_read(0x10033580+2*i,2))[0]
+for i in range(32):
+    assert lib.ma5_gain_index(i*4) == unpack('<I',cpu.mem_read(0x10033400+4*i,4))[0] >> 16
+print('1025 ramp gains and 32 target indices match x86')
 rng=Random(2357)
 cpu.mem_write(f.S+0x1804,bytes([1]))
 out=(C.c_uint32*2)()

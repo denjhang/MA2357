@@ -135,18 +135,29 @@ void ma57_mix_fm(ma57_tone *t, const ma57_waves *waves, int model, int32_t *l,
 /* Steady targets of the MA5 channel ramps and per-slot attenuator. */
 void ma5_gain(uint32_t out[2], unsigned level, unsigned velocity, unsigned pan,
               unsigned fixed, unsigned index, unsigned bypass) {
-  static const unsigned short channel[32] = {
-      0,     131,   245,   458,   733,   1076,  1487,  1958,
-      2497,  3099,  3763,  4497,  5287,  6150,  7076,  8098,
-      9119,  10269, 11439, 12743, 14043, 15393, 16872, 18393,
-      19944, 21626, 23323, 25153, 26982, 28787, 30879, 32768};
+  ma5_gain_at(out, ma5_gain_index(level), velocity, pan, fixed, index, bypass);
+}
+unsigned ma5_gain_index(unsigned level) {
+  static const unsigned short target[32] = {
+      0,   1,   117, 233, 320, 391, 451, 502,  547,  587, 623,
+      656, 686, 714, 740, 765, 787, 809, 829,  849,  867, 884,
+      901, 917, 932, 947, 961, 975, 988, 1000, 1013, 1024};
+  return target[(level & 127) >> 2];
+}
+unsigned ma5_gain_scale(unsigned pos) {
+  if (pos > 1024)
+    pos = 1024;
+  return pos ? (unsigned)(32768 * pow(10., ((int)pos - 1024) * 2.4 / 1024)) : 0;
+}
+void ma5_gain_at(uint32_t out[2], unsigned pos, unsigned velocity, unsigned pan,
+                 unsigned fixed, unsigned index, unsigned bypass) {
   static const unsigned short left[32] = {
       32768, 32768, 32591, 32416, 32068, 31723, 31214, 30713,
       30057, 29257, 28478, 27570, 26548, 25564, 24352, 23197,
       23197, 21979, 20712, 19309, 17903, 16422, 14902, 13377,
       11752, 10159, 8501,  6814,  5146,  3433,  1720,  0};
   unsigned v = t_gain[t_att[(velocity & 124) | 3]];
-  unsigned a = (v * channel[(level & 127) >> 2]) >> 15;
+  unsigned a = (v * ma5_gain_scale(pos)) >> 15;
   unsigned k = (pan & 127) >> 2;
   for (unsigned i = 0; i < 2; i++) {
     unsigned b = bypass  ? 32768

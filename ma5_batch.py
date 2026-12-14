@@ -25,15 +25,28 @@ for var in ("MA5_VM5", "MA5_VM5_USER"):
     if os.getenv(var):
         digest.update(var.encode())
         digest.update(hashlib.sha256(Path(os.environ[var]).read_bytes()).digest())
+stage = sys.argv[1]
+reference = stage in ("devices-x86", "full-x86")
+if reference:
+    digest.update(b"--ma5-mix=x86")
 key = digest.hexdigest()[:12]
 cache = root / ("ma5_batch_" + key + ".csv")
 known = data(root / ("ma5_full_" + key + ".csv"))
 known.update(data(cache))
 fields = list(next(iter(route.values())))
-stage = sys.argv[1]
+if stage == "devices-x86":
+    rows = list(read(root / "ma5_devices.csv"))
+    devices = {r["sha"] for r in rows}
+    if not devices or devices - baseline.keys():
+        raise ValueError("Missing device samples or unknown hashes")
+    print(len({r["device"] for r in rows}), "devices", len(devices), "unique")
 
 
 def included(k, r):
+    if stage == "devices-x86":
+        return k in devices
+    if stage == "full-x86":
+        return True
     if stage.startswith("sha-"):
         return k.startswith(stage[4:])
     if stage in ("controls", "peaks", "kits"):
@@ -79,7 +92,7 @@ print(stage, key, len(cases), "new", len(todo), flush=True)
 def run(batch):
     inputs = "".join(str(root / "57" / (k + ".mmf")) + "\n" for k in batch)
     p = subprocess.run(
-        [exe, "--check-list"],
+        [exe, "--check-list"] + (["--ma5-mix=x86"] if reference else []),
         text=True,
         input=inputs,
         capture_output=True,
@@ -93,7 +106,7 @@ def run(batch):
         code = int(parts[j + 1].splitlines()[0])
         ok = (
             code == 0
-            and r.get("frames") == baseline[k]["frames"]
+            and (int(r.get("frames", 0)) > 0 if reference else r.get("frames") == baseline[k]["frames"])
             and int(r["peak"]) > 0
         )
         yield dict(sha=k, stage=stage, status=code, ok=int(ok), **r)

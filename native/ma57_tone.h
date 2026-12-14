@@ -14,6 +14,10 @@ typedef struct {
 int ma57_load_fm(ma57_tone *t, const uint8_t *v, size_t n, int format);
 void ma57_mix_fm(ma57_tone *t, const ma57_waves *waves, int model, int32_t *l,
                  int32_t *r, unsigned n);
+unsigned ma5_gain_index(unsigned level);
+unsigned ma5_gain_scale(unsigned pos);
+void ma5_gain_at(uint32_t out[2], unsigned pos, unsigned velocity, unsigned pan,
+                 unsigned fixed, unsigned index, unsigned bypass);
 void ma5_gain(uint32_t out[2], unsigned level, unsigned velocity, unsigned pan,
               unsigned fixed, unsigned index, unsigned bypass);
 unsigned ma5_level(unsigned a, unsigned b);

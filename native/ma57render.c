@@ -21,7 +21,7 @@ enum { RATE = 48000, FM = 64, WT = 32, VOICES = FM + WT, MAX_PATCH = 1024 };
 typedef struct {
   uint8_t msb, lsb, bank, sub, program, vol, exp, pan, mod, pedal, bend_range,
       rpn1, rpn2;
-  unsigned bend, mono;
+  unsigned bend, mono, gain_pos, gain_target, gain_set;
 } channel;
 typedef struct {
   uint8_t bank, sub, program, note, type, format, base;
@@ -198,32 +198,50 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
   }
 }
 
-static void controls(player *p, int j) {
+static void gain5(player *p, int j) {
   slot *s = p->slots + j;
   channel *c = p->ch + s->channel;
   /* M5_EmuSmw5 c4de0. Unity device volume still rounds via attenuation. */
-  unsigned velocity = p->model == 5 ? ma5_level(s->velocity, 127) : s->velocity;
+  unsigned velocity = ma5_level(s->velocity, 127);
+  uint32_t pair[2];
+  if (j < FM) {
+    uint8_t *v = p->fm[j].control.v;
+    ma5_gain_at(pair, c->gain_pos, velocity, c->pan, v[6], v[5], p->bypass[j]);
+    for (int side = 0; side < 2; side++)
+      pair[side] = (pair[side] * p->bus_gain) >> 15;
+    memcpy(v + 408, pair, 8);
+  } else {
+    uint8_t *v = p->wt[(j - FM) / 8].wt[j % 8].v;
+    ma5_gain_at(pair, c->gain_pos, velocity, c->pan, v[66], v[64],
+                p->bypass[j]);
+    memcpy(v + 56, pair, 8);
+  }
+}
+
+static void controls(player *p, int j) {
+  slot *s = p->slots + j;
+  channel *c = p->ch + s->channel;
   unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
                ma2_attenuation(p->master) + ma2_attenuation(s->velocity);
   a = clamp(a, 192);
   unsigned ratio = (unsigned)llround(
       65536.0 * exp2(((int)c->bend - 8192) * c->bend_range / 98304.0));
-  /* M5_EmuHw 4354 discards the low bit of the 14-bit ratio. */
-  if (p->model == 5)
-    ratio &= ~127u;
+  if (p->model == 5) {
+    /* SMW5 rounds to 1/1024 before M5_EmuHw 4354 drops bit zero. */
+    ratio = (ratio + 32u) & ~127u;
+    c->gain_target =
+        ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
+    if (!c->gain_set || !p->reference_mode)
+      c->gain_pos = c->gain_target;
+    c->gain_set = 1;
+  }
   if (j < FM) {
     ma2_fm *v = &p->fm[j].control;
     unsigned key = p->model == 5 ? ma5_fm_note(s->key) : ma2_note(s->key);
     ma2_volume(v, a);
     ma2_pan(v, c->pan);
-    if (p->model == 5) {
-      uint32_t pair[2];
-      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp), velocity,
-               c->pan, v->v[6], v->v[5], p->bypass[j]);
-      for (int side = 0; side < 2; side++)
-        pair[side] = (pair[side] * p->bus_gain) >> 15;
-      memcpy(v->v + 408, pair, 8);
-    }
+    if (p->model == 5)
+      gain5(p, j);
     ma2_pitch(v, key >> 16, key & 65535, ratio);
     ma2_vibrato(v, c->mod);
     ma2_sustain(v, c->pedal);
@@ -231,12 +249,8 @@ static void controls(player *p, int j) {
     ma2_wt *v = &p->wt[(j - FM) / 8].wt[j % 8];
     ma2_wt_volume(v, a);
     ma2_wt_pan(v, c->pan);
-    if (p->model == 5) {
-      uint32_t pair[2];
-      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp), velocity,
-               c->pan, v->v[66], v->v[64], p->bypass[j]);
-      memcpy(v->v + 56, pair, 8);
-    }
+    if (p->model == 5)
+      gain5(p, j);
     ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
                  ratio);
     if (p->model == 5 && p->wt_hz[j - FM]) {
@@ -268,6 +282,9 @@ static int run(player *p, uint64_t until) {
   while (p->frame < until) {
     unsigned n = (unsigned)(until - p->frame);
     unsigned block = p->model == 5 ? 32 : 64;
+    /* The host requests one millisecond, split into 32 + 16 frames. */
+    if (p->reference_mode && p->frame % 48 == 32)
+      block = 16;
     if (n > block)
       n = block;
     for (int j = 0; j < VOICES; j++) {
@@ -302,8 +319,11 @@ static int run(player *p, uint64_t until) {
         memcpy(buses[0][1], r, n * sizeof(*r));
       }
 #endif
-      if (!s->active)
+      if (!s->active) {
+        if (p->reference_mode && j < FM && p->issued[j])
+          ma3_tick(&p->fm[j].control, n);
         continue;
+      }
       if (j < FM) {
         ma57_tone *t = p->fm + j;
         ma57_mix_fm(t, &p->waves, p->model, l, r, n);
@@ -398,6 +418,19 @@ static int run(player *p, uint64_t until) {
     if (p->out && end > begin &&
         fwrite(pcm + 2 * begin, 4, end - begin, p->out) != end - begin)
       return 1;
+    /* M5_EmuHw 1284: one gain index per frame, sampled at block start. */
+    if (p->reference_mode) {
+      for (unsigned ch = 0; ch < 32; ch++) {
+        channel *c = p->ch + ch;
+        if (c->gain_pos == c->gain_target)
+          continue;
+        int diff = (int)c->gain_target - (int)c->gain_pos;
+        c->gain_pos += diff > (int)n ? (int)n : diff < -(int)n ? -(int)n : diff;
+        for (int j = 0; j < VOICES; j++)
+          if (p->slots[j].active && p->slots[j].channel == ch)
+            gain5(p, j);
+      }
+    }
     p->frame += n;
   }
   return 0;
@@ -427,6 +460,11 @@ static int allocate(player *p, int wave, int filter) {
       if (!s->released && p->ch[s->channel].pedal)
         at = UINT64_MAX;
       if (!b->released && p->ch[b->channel].pedal)
+        bt = UINT64_MAX;
+      /* When all slots are held, steal in issue order. */
+      if (at > p->frame)
+        at = UINT64_MAX;
+      if (bt > p->frame)
         bt = UINT64_MAX;
       if (at < bt || (at == bt && p->issued[j] < p->issued[best]))
         best = j;
@@ -705,9 +743,13 @@ static int note(player *p, const ma_event *e) {
     if (!s->n)
       return 0;
     ma2 *m = &p->wt[(j - FM) / 8];
+    uint32_t phase;
+    memcpy(&phase, m->wt[j % 8].v + 52, 4);
     memset(m->wt + j % 8, 0, sizeof(ma2_wt));
     if (ma2_wt_voice(m, j % 8, v, 40, s->p, s->n + 1))
       return 0;
+    if (p->reference_mode)
+      memcpy(m->wt[j % 8].v + 52, &phase, 4);
     p->wt_hz[j - FM] = sample_hz;
     p->tail[j - FM] = (ma5_wt_tail){0};
     p->noise_mode[j - FM] = noise;
@@ -719,6 +761,9 @@ static int note(player *p, const ma_event *e) {
     if (!ma57_load_fm(&voice, t ? t->payload + 1 : fallback,
                       t ? t->size - 1 : 81, t ? t->format : 0))
       return 0;
+    /* The modulation clock belongs to the slot and survives SetVoice. */
+    if (p->reference_mode)
+      memcpy(voice.control.v + 404, p->fm[j].control.v + 404, 4);
     p->fm[j] = voice;
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
@@ -935,7 +980,7 @@ static int render(int argc, char **argv, int check) {
       return 2;
   }
   if (argc != 3 && argc != 4) {
-    fprintf(stderr, "usage: ma57render [--ma5-mix=flat|wt|both] INPUT.mmf "
+    fprintf(stderr, "usage: ma57render [--ma5-mix=flat|wt|both|x86] INPUT.mmf "
                     "NEW.wav [ROM7.bin] (experimental)\n");
     return 2;
   }
@@ -1051,12 +1096,14 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Invalid VOM5 bank: %s\n", paths[i]);
       return 2;
     }
-  if (argc == 2 && !strcmp(argv[1], "--check-list")) {
+  if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--check-list")) {
+    if (argc == 3 && strcmp(argv[2], "--ma5-mix=x86"))
+      return 2;
     char path[4096];
-    char *args[] = {argv[0], path, NULL};
+    char *args[] = {argv[0], argv[2], path, NULL};
     while (fgets(path, sizeof path, stdin)) {
       path[strcspn(path, "\r\n")] = 0;
-      int status = render(3, args, 1);
+      int status = render(argc + 1, args + (argc == 2), 1);
       printf("status=%d\n", status);
       fflush(stdout);
     }
