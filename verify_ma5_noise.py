@@ -122,3 +122,45 @@ for value in range(128):
                 expected = ((packet[2] & 63) * 128 + (packet[3] & 127)) << 17
                 assert unpack_from("<I", c, 76)[0] == expected
 print("1024 MA5 filter controller port writes match")
+
+
+
+# The complete AL upload delivers a one-shot clear bit to both engines.
+# A later partial register write can replace that record before key-on.
+def check_filter_latch():
+    f.load("dll/f2702720d017/M5_EmuHw.dll")
+    u = f.cpu
+    fm, wt = f.W, 0x300000
+    u.mem_map(wt, 0x102000)
+    u.mem_write(f.S + 0x120, pack("<II", fm, wt))
+
+    def write(address, value):
+        u.mem_write(f.SP, pack("<III", f.STOP, address, value))
+        u.reg_write(f.UC_X86_REG_ECX, f.S)
+        u.reg_write(f.UC_X86_REG_ESP, f.SP)
+        u.emu_start(0x10004834, f.STOP, count=3000)
+        assert u.reg_read(f.UC_X86_REG_EIP) == f.STOP
+
+    for restart in (0, 1):
+        for clear in (0, 1):
+            for extra in (None, 538, 545, 562):
+                for i in range(27):
+                    value = {0: 16 | clear << 6, 25: restart << 6, 26: 128}.get(i, 0)
+                    write(537 + i, value)
+                if extra:
+                    if extra != 538:
+                        write(extra, 0)
+                    write(extra + (extra != 538), 128)
+                expected = clear if extra is None else 0
+                for record in (fm + 0x5208, wt + 0x101984):
+                    assert u.mem_read(record + 2, 1)[0] == expected
+                    state = f.S + 0x9000
+                    u.mem_write(state, bytes(128))
+                    u.mem_write(state, pack("<ii", 123, -456))
+                    u.mem_write(state + 20, pack("<II", 0x10087CA0, 0x100C8AAC))
+                    f.run(0x177DC, 0, state, 0, record)
+                    assert u.mem_read(state, 8) == (bytes(8) if expected else pack("<ii", 123, -456))
+    print("32 MA5 FM/WT filter latch and delay checks passed")
+
+
+check_filter_latch()

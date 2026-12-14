@@ -63,6 +63,7 @@ typedef struct {
   const uint8_t *filter_data[VOICES];
   ma5_wt_tail tail[WT];
   unsigned wt_hz[WT];
+  uint8_t clear_filter[VOICES];
   uint8_t filtered[VOICES], noise_mode[WT];
   ma57_tone fm[FM];
   ma2 wt[WT / 8];
@@ -428,6 +429,11 @@ static int run(player *p, uint64_t until) {
         if (p->reference_mode && j < FM && p->issued[j])
           ma3_tick(&p->fm[j].control, n);
         continue;
+      }
+      if (p->clear_filter[j]) {
+        for (int k = 0; k < (j < FM ? 4 : 1); k++)
+          p->filters5[j][k].first = p->filters5[j][k].second = 0;
+        p->clear_filter[j] = 0;
       }
       if (j < FM) {
         ma57_tone *t = p->fm + j;
@@ -879,8 +885,10 @@ static int note(player *p, const ma_event *e) {
        cuts the old tail. Overlapping keys on one patch retune the held
        slot without resetting its phase, sample cursor or envelopes. */
     int i = kind ? FM : 0, other = kind ? 0 : FM;
-    if (p->filtered[other] && p->slots[other].channel == ch)
+    if (p->filtered[other] && p->slots[other].channel == ch) {
       p->slots[other].active = 0;
+      p->filtered[other] = 0;
+    }
     slot *old = p->slots + i;
     uint8_t *patch = p->filter_patch[i];
     if (old->active && !old->released && old->channel == ch &&
@@ -1054,6 +1062,7 @@ static int note(player *p, const ma_event *e) {
   }
   p->filter_data[j] = filter;
   p->filtered[j] = filter != NULL;
+  p->clear_filter[j] = reload;
   if (filter) {
     for (int k = 0; k < (kind ? 1 : 4); k++) {
       ma7_lpf *f = &p->filters5[j][k];
@@ -1070,7 +1079,7 @@ static int note(player *p, const ma_event *e) {
           f->random_target = random_target;
         }
       }
-      if ((!kind || p->reference_mode) && !reload) {
+      if (!kind || p->reference_mode) {
         f->first = first;
         f->second = second;
       }
@@ -1184,8 +1193,12 @@ static int event(void *ctx, const ma_event *e) {
         else
           p->cutoff = e->b;
         for (int j = 0; j < VOICES; j++)
-          if (p->slots[j].active && p->filtered[j])
+          if (p->slots[j].active && p->filtered[j]) {
+            /* A later partial AL write replaces the one-shot clear bit
+               before the oscillator consumes the new register record. */
+            p->clear_filter[j] = 0;
             adjust_filter(p, j);
+          }
       }
       return 0;
     case 64:
