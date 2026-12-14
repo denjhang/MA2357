@@ -21,7 +21,7 @@ if not baseline or not route:
     raise SystemExit("Set MA5_BASELINE and MA5_ROUTE to completed CSV files")
 exe = Path(os.environ.get("MA5_RENDERER", "native/ma57render.exe"))
 digest = hashlib.sha256(exe.read_bytes())
-for var in ("MA5_VM5", "MA5_VM5_USER"):
+for var in ("MA5_VM5", "MA5_VM5_USER", "MA5_X86_WS15"):
     if os.getenv(var):
         digest.update(var.encode())
         digest.update(hashlib.sha256(Path(os.environ[var]).read_bytes()).digest())

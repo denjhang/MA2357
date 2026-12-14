@@ -4,6 +4,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import wave
 
@@ -16,6 +17,29 @@ def replace_once(text, anchor, replacement):
 
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def export_wave15(snapshot, dest):
+    """Extract only the verified uninitialized WS15 window of this x86 build."""
+    if digest(snapshot) != "be38049856d073d96537c8410c066d2c0f3e060a81a684e539a9554c31822ba6":
+        raise ValueError("Unrecognized MA5 snapshot")
+    address = 0x02E13FD8
+    with snapshot.open("rb") as fp:
+        while True:
+            va, size = struct.unpack("<II", fp.read(8))
+            if not va and not size:
+                raise ValueError("WS15 region missing")
+            if va <= address and address + 2048 <= va + size:
+                fp.seek(address - va, 1)
+                raw = fp.read(2048)
+                break
+            fp.seek(size, 1)
+    if hashlib.sha256(raw).hexdigest() != (
+        "46787077acbd404e6079358fa016a60d92dbcfbe1922979e2809287d15c85cad"
+    ):
+        raise ValueError("WS15 state mismatch")
+    with dest.open("xb") as fp:
+        fp.write(raw)
 
 
 def build(src, dest, library, buses=False, bus_frames=0):

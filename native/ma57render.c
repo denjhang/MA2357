@@ -77,6 +77,25 @@ typedef struct {
 #endif
 } player;
 
+/* The x86 emulator can read an uninitialized RAM waveform. A private
+   initial state may be supplied without loading the emulator or its heap. */
+static int16_t initial_ws15[1024];
+static int load_ws15(const char *path) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp)
+    return 0;
+  uint8_t data[2049];
+  size_t n = fread(data, 1, sizeof data, fp);
+  int valid = n == 2048 && !ferror(fp);
+  fclose(fp);
+  if (!valid)
+    return 0;
+  for (unsigned i = 0; i < 1024; i++) {
+    int v = data[2 * i] + 256 * data[2 * i + 1];
+    initial_ws15[i] = (int16_t)(v >= 32768 ? v - 65536 : v);
+  }
+  return 1;
+}
 static unsigned clamp(unsigned x, unsigned max) { return x > max ? max : x; }
 static unsigned be32(const uint8_t *p) {
   return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | p[2] << 8 | p[3];
@@ -899,10 +918,17 @@ static int note(player *p, const ma_event *e) {
       ma7_lpf *f = &p->filters5[j][k];
       int32_t first = f->first, second = f->second;
       uint32_t phase = f->phase;
+      int32_t random_value = f->random_value, random_target = f->random_target;
       ma5_filter_voice(f, &p->table5, filter, &p->filter_noise[j][k]);
-      /* The WT key-on step applies the patch's LFO restart flag. */
-      if (kind && p->reference_mode)
+      /* The key-on step applies the restart flag. Random FM modulation
+         keeps interpolating toward the previous target across patches. */
+      if (p->reference_mode) {
         f->phase = phase;
+        if (!kind) {
+          f->random_value = random_value;
+          f->random_target = random_target;
+        }
+      }
       if (!kind || p->reference_mode) {
         f->first = first;
         f->second = second;
@@ -1202,6 +1228,8 @@ static int render(int argc, char **argv, int check) {
   }
   p.input = data;
   p.reference_mode = p.model == 5 && measured;
+  if (p.reference_mode)
+    memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
   streams(&p, data, size);
   uint64_t first = 0, limit = info.ms;
   if (p.model == 5 && measured)
@@ -1252,6 +1280,11 @@ static int render(int argc, char **argv, int check) {
 }
 
 int main(int argc, char **argv) {
+  const char *ws15 = getenv("MA5_X86_WS15");
+  if (ws15 && *ws15 && !load_ws15(ws15)) {
+    fprintf(stderr, "Expected 2048 bytes of little-endian MA5 WS15 state\n");
+    return 2;
+  }
   const char *paths[2] = {getenv("MA5_VM5"), getenv("MA5_VM5_USER")};
   for (unsigned i = 0; i < 2; i++)
     if (paths[i] && *paths[i] && !load_bank(paths[i], i)) {
