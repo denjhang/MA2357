@@ -13,4 +13,9 @@ typedef struct {
 /* Zero-based packets, cumulative additional delay. Returns zero on
    malformed input. The output fields are undefined on failure. */
 int ma5_fifo_plan(ma5_fifo_command *commands, size_t count);
+typedef struct {
+  uint32_t on, off;
+} ma5_event_delay;
+ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
+                                  uint32_t events, uint64_t end);
 #endif

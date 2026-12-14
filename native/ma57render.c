@@ -3,6 +3,7 @@
 #include "ma57_tone.h"
 #include "ma_adpcm.h"
 #include "ma_score.h"
+#include "ma5_fifo.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,6 +80,8 @@ typedef struct {
       unknown, filters, peak, clipped;
   uint64_t frame, first, limit;
   int reference_mode, extended_fm;
+  ma5_event_delay *delays;
+  unsigned event_index, gate_delay;
 #ifdef MA5_TRACE_BUSES
   FILE *bus_out;
 #endif
@@ -1081,7 +1084,7 @@ static int note(player *p, const ma_event *e) {
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
   unsigned tuning = p->reference_mode && !drum ? ma5_tuning(c->program) : 0;
   p->slots[j] = (slot){1, 0, ch, note, e->b, key, tuning, p->frame,
-                       event_frame(p, e->ms + e->gate)};
+                       event_frame(p, e->ms + e->gate) + 48ull * p->gate_delay};
   schedule_gate(p, j, (gate){ch, note, ++p->serial, p->slots[j].off});
   adjust_filter(p, j);
   controls(p, j);
@@ -1089,7 +1092,15 @@ static int note(player *p, const ma_event *e) {
 }
 static int event(void *ctx, const ma_event *e) {
   player *p = ctx;
-  if (run(p, event_frame(p, e->ms)))
+  uint64_t target = event_frame(p, e->ms);
+  if (p->delays) {
+    ma5_event_delay d = p->delays[p->event_index++];
+    p->gate_delay = d.off;
+    target += 48ull * d.on;
+    if (target > p->limit)
+      target = p->limit;
+  }
+  if (run(p, target))
     return 1;
   unsigned ch = e->channel;
   channel *c = &p->ch[ch];
@@ -1364,6 +1375,8 @@ static int render(int argc, char **argv, int check) {
     ma5_score_window(data, size, info.ms, &first, &limit);
   p.first = first * 48;
   p.limit = event_frame(&p, limit);
+  if (p.reference_mode && !first && limit == info.ms && !info.stream)
+    p.delays = ma5_score_delays(data, size, info.events, limit);
   if (p.out)
     header(p.out, (unsigned)(p.limit - p.first));
 #ifdef MA5_TRACE_BUSES
@@ -1379,6 +1392,7 @@ static int render(int argc, char **argv, int check) {
   if (p.bus_out && fclose(p.bus_out))
     rc = 1;
 #endif
+  free(p.delays);
   if (p.out && ferror(p.out))
     rc = 1;
   if (p.out && fclose(p.out))

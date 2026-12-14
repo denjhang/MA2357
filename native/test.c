@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #define CHECK(x)                                                               \
   do {                                                                         \
     if (!(x)) {                                                                \
@@ -137,6 +138,26 @@ int main(void) {
       memcpy(step + i, voice.v + 28 + 84 * i + 80, 4);
     CHECK(step[0] == 27820032 && step[1] == step[0]);
     CHECK(step[2] == 75628544 && step[3] == 29040640);
+  }
+  {
+    /* Nineteen 13-byte triggers fit in each preloaded packet. */
+    uint8_t mmf[250] = {'M', 'M', 'M', 'D', 0, 0, 0, 242,
+                        'M', 'T', 'R', 0, 0, 0, 0, 232, 2, 0, 2, 2,
+                        [36] = 'M', 't', 's', 'q', 0, 0, 0, 204,
+                        [244] = 4, 255, 47, 0};
+    for (int i = 0; i < 40; i++) {
+      uint8_t *e = mmf + 44 + i * 5;
+      e[1] = 0x90;
+      e[2] = (uint8_t)(40 + i);
+      e[3] = 100;
+      e[4] = 2;
+    }
+    ma5_event_delay *d = ma5_score_delays(mmf, sizeof mmf, 41, 16);
+    CHECK(d && !d[37].on && d[38].on == 1 && d[39].on == 1);
+    CHECK(d[0].off == 1 && d[39].off == 1);
+    free(d);
+    mmf[44 + 38 * 5] = 1;
+    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20));
   }
   static const uint8_t score[] = {
       [0] = 3, [2] = 2, [3] = 2, [36] = 'M', 't', 's',  'q', 0, 0, 0,   13, 0,
