@@ -67,7 +67,7 @@ typedef struct {
   ma2 wt[WT / 8];
   channel ch[32];
   slot slots[VOICES];
-  unsigned issued[VOICES], serial;
+  unsigned issued[VOICES], note_order[VOICES], serial;
   sample samples[157];
   clip clips[256];
   uint8_t declared[256], stream_pan[256];
@@ -570,7 +570,8 @@ static int allocate(player *p, int wave, int filter) {
         at = UINT64_MAX;
       if (bt > p->frame)
         bt = UINT64_MAX;
-      if (at < bt || (at == bt && p->issued[j] < p->issued[best]))
+      const unsigned *order = at == UINT64_MAX ? p->note_order : p->issued;
+      if (at < bt || (at == bt && order[j] < order[best]))
         best = j;
       continue;
     }
@@ -744,6 +745,7 @@ static void schedule_gate(player *p, int j, gate next) {
     p->issued[j] = next.order;
     return;
   }
+  p->note_order[j] = next.order;
   size_t used = 0;
   for (size_t i = 0; i < p->gate_count; i++) {
     gate g = p->pending[i];
@@ -919,17 +921,6 @@ static int note(player *p, const ma_event *e) {
       if (!s->active || s->off <= p->frame || s->channel != ch)
         continue;
       if (s->note == note) {
-        if (p->gate_count == p->gate_capacity) {
-          size_t cap = p->gate_capacity ? 2 * p->gate_capacity : 8;
-          if (cap < p->gate_capacity || cap > SIZE_MAX / sizeof(gate))
-            return 0;
-          gate *more = realloc(p->pending, cap * sizeof(gate));
-          if (!more)
-            return 0;
-          p->pending = more;
-          p->gate_capacity = cap;
-        }
-        p->pending[p->gate_count++] = (gate){ch, note, p->issued[i], s->off};
         j = i;
         break;
       }
@@ -944,6 +935,27 @@ static int note(player *p, const ma_event *e) {
   }
   if (j < 0)
     j = allocate(p, kind, filter != NULL || p->filter_ch == ch);
+  if (p->reference_mode) {
+    slot *s = p->slots + j;
+    /* FM stealing replaces the oscillator, but the sequencer still
+       delivers its old channel/key gate. WT hats only inherit gates
+       for a repeated key, never from another hat. */
+    if (s->active && !s->released && s->off > p->frame &&
+        (j < FM || (s->channel == ch && s->note == note))) {
+      if (p->gate_count == p->gate_capacity) {
+        size_t cap = p->gate_capacity ? 2 * p->gate_capacity : 8;
+        if (cap < p->gate_capacity || cap > SIZE_MAX / sizeof(gate))
+          return 0;
+        gate *more = realloc(p->pending, cap * sizeof(gate));
+        if (!more)
+          return 0;
+        p->pending = more;
+        p->gate_capacity = cap;
+      }
+      p->pending[p->gate_count++] =
+          (gate){s->channel, s->note, p->issued[j], s->off};
+    }
+  }
   int noise = kind && filter && (filter[0] & 2);
   if (kind) {
     uint8_t wt[40];
