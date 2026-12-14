@@ -285,7 +285,7 @@ static int run(player *p, uint64_t until) {
         p->clipped++;
       pcm[j] = x > 32767 ? 32767 : x < -32768 ? -32768 : x;
     }
-    if (fwrite(pcm, 4, n, p->out) != n)
+    if (p->out && fwrite(pcm, 4, n, p->out) != n)
       return 1;
     p->frame += n;
   }
@@ -584,7 +584,7 @@ static void header(FILE *fp, unsigned frames) {
   fwrite("data", 1, 4, fp);
   le(fp, frames * 4, 4);
 }
-int main(int argc, char **argv) {
+static int render(int argc, char **argv, int check) {
   unsigned wt = 4, stream = 1;
   if (argc >= 4 && !strncmp(argv[1], "--ma5-mix=", 10)) {
     const char *mode = argv[1] + 10;
@@ -643,6 +643,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   static player p;
+  memset(&p, 0, sizeof p);
   p.model = info.format == 3 ? 7 : 5;
   p.wt_scale = wt;
   p.stream_scale = p.model == 5 ? stream : 1;
@@ -656,18 +657,20 @@ int main(int argc, char **argv) {
                         .rpn1 = 127,
                         .rpn2 = 127};
   ma57_init_waves(&p.waves, p.model);
-  p.out = fopen(argv[2], "wbx");
-  if (!p.out) {
+  if (!check)
+    p.out = fopen(argv[2], "wbx");
+  if (!check && !p.out) {
     perror("output");
     free(data);
     return 2;
   }
   streams(&p, data, size);
-  header(p.out, (unsigned)info.ms * 48);
+  if (p.out)
+    header(p.out, (unsigned)info.ms * 48);
   rc = ma_score_file(data, size, &info, event, &p, NULL);
-  if (ferror(p.out))
+  if (p.out && ferror(p.out))
     rc = 1;
-  if (fclose(p.out))
+  if (p.out && fclose(p.out))
     rc = 1;
   for (unsigned i = 0; i < 157; i++)
     free(p.samples[i].p);
@@ -681,8 +684,24 @@ int main(int argc, char **argv) {
          p.fallback, p.skipped, p.steals, p.unknown, p.filters, info.stream,
          p.peak, p.clipped, p.triggers);
   if (rc || !p.peak || p.frame != info.ms * 48) {
-    remove(argv[2]);
+    if (!check)
+      remove(argv[2]);
     return 1;
   }
   return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--check-list")) {
+    char path[4096];
+    char *args[] = {argv[0], path, NULL};
+    while (fgets(path, sizeof path, stdin)) {
+      path[strcspn(path, "\r\n")] = 0;
+      int status = render(3, args, 1);
+      printf("status=%d\n", status);
+      fflush(stdout);
+    }
+    return ferror(stdin) ? 2 : 0;
+  }
+  return render(argc, argv, 0);
 }
