@@ -28,3 +28,9 @@
 
 !/accept_ma3.py
 !/native/ma3_acceptance.csv
+!/ARCHIVE.md
+!/inventory_smaf.py
+!/filter_variants.py
+!/archive_replay.py
+!/archive_parse.py
+!/native/archive_checks.csv

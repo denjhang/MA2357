@@ -28,7 +28,7 @@ typedef struct {
 } slot;
 typedef struct {
   ma2 engine;
-  int mobile, fm_count, wt_count;
+  int program9, legacy, mobile, fm_count, wt_count;
   u8 sensitivity[16], rpn_hi[16], rpn_lo[16];
   struct {
     int16_t *data;
@@ -36,7 +36,7 @@ typedef struct {
   } samples[128];
   u8 lsb[16], pending_msb[16], pending_lsb[16], master;
   u32 bend[16], seek, stop_at;
-  u32 stamp[40], serial;
+  u32 stamp[40], gate_order[40], serial;
   u32 *gates;
   size_t gate_count;
   u8 vel[40], hold[16], mono[16];
@@ -159,13 +159,52 @@ static int merge_tracks(player *p) {
   p->events = out;
   return 1;
 }
+/* Yamaha 43 02 legacy two-operator setup. Each operator spans four
+   bytes, with envelope rates split across adjacent bytes. */
+static void unpack_legacy(u8 *v, const u8 *data) {
+  static const u8 decay[16] = {0, 1, 1, 2,  3,  4,  5,  6,
+                               7, 8, 9, 10, 11, 12, 13, 14};
+  static const u8 attack[16] = {0, 1, 1, 1, 1, 1, 2,  3,
+                                4, 5, 6, 7, 8, 9, 10, 15};
+  v[0] = 16;
+  v[2] = data[0] & 3;
+  v[3] = 2;
+  for (int k = 0; k < 2; k++) {
+    const u8 *o = data + 1 + k * 4;
+    u8 *x = v + 5 + k * 19;
+    int mode = (o[0] >> 2) & 3;
+    int rate = decay[((o[0] & 3) << 2) | (o[1] >> 6)];
+    x[0] = mode < 2 ? rate : 0;
+    x[5] = mode == 0 ? 8 : mode == 3 ? 5 : rate;
+    x[6] = decay[(o[1] >> 2) & 15];
+    x[7] = attack[((o[1] & 3) << 2) | (o[2] >> 6)];
+    x[8] = (o[2] >> 2) & 15;
+    x[9] = ((o[2] & 3) << 4) | (o[3] >> 4);
+    x[13] = 2;
+    x[14] = (o[0] >> 4) & 1;
+    x[15] = o[0] >> 5;
+    x[17] = (o[3] >> 3) & 1;
+    x[18] = k ? 0 : o[3] & 7;
+  }
+}
 static int exclusive(player *p, span *s, int setup) {
   int len = byte(s);
   const u8 *v;
   if (len <= 0 || !take(s, (size_t)len, &v))
     return 0;
-  if (setup && (len == 18 || len == 28) && v[0] == 67 && v[1] == 3 &&
-      v[len - 1] == 247) {
+  if (setup && len == 19 && v[0] == 67 && v[1] == 2 && v[18] == 247) {
+    if (p->voices >= 256)
+      return 0;
+    patch *tone = &p->bank[p->voices++];
+    tone->bank = v[3];
+    tone->pc = v[4] & 127;
+    unpack_legacy(tone->voice, v + 5);
+    p->legacy = 1;
+  } else if (setup && len == 5 && v[0] == 67 && v[1] == 2 && v[2] == 128 &&
+             v[4] == 247) {
+    return 1;
+  } else if (setup && (len == 18 || len == 28) && v[0] == 67 && v[1] == 3 &&
+             v[len - 1] == 247) {
     if (p->voices >= 256)
       return 0;
     patch *tone = &p->bank[p->voices];
@@ -202,8 +241,11 @@ static int sequence(player *p, span s, int tick, int gate, int audio,
         const u8 *v;
         if (len < 1 || !take(&s, (size_t)len, &v))
           return 0;
-        if (!audio && len == 6 && v[0] == 67 && (v[1] == 2 || v[1] == 3) &&
+        if (!audio && len == 6 && v[0] == 67 && v[1] == 1 && v[2] == 128 &&
             v[5] == 247) {
+          e.cmd = NOP;
+        } else if (!audio && len == 6 && v[0] == 67 &&
+                   (v[1] == 2 || v[1] == 3) && v[5] == 247) {
           unsigned hi = v[3] & 240;
           if (v[2] == 144 && (hi == 176 || hi == 192)) {
             e.ch = v[3] & 15;
@@ -813,6 +855,9 @@ static int attenuation(channel *s) {
   return limit(ma2_attenuation(s->volume) + ma2_attenuation(s->expression), 0,
                192);
 }
+static int hps_level(player *p, channel *s) {
+  return limit(attenuation(s) + (p->legacy ? 18 : 0), 0, 192);
+}
 static void set_pitch(player *p, int j, u32 f) {
   ma2_pitch(&p->engine.fm[j], (u8)(f >> 16), (uint16_t)f, 65536);
   if (p->log)
@@ -821,13 +866,13 @@ static void set_pitch(player *p, int j, u32 f) {
 static void trig(player *p, int j, u32 freq, int extended) {
   channel *s = &p->ch[j];
   if (!extended)
-    parameter(p, j, 2, attenuation(s));
+    parameter(p, j, 2, hps_level(p, s));
   if (!extended)
     parameter(p, j, 3, s->pan);
   parameter(p, j, 8, 0);
   parameter(p, j, 4, s->mod);
   if (extended) {
-    parameter(p, j, 2, attenuation(s));
+    parameter(p, j, 2, hps_level(p, s));
     parameter(p, j, 3, s->pan);
   }
   set_pitch(p, j, freq);
@@ -985,7 +1030,7 @@ static void mobile_event(player *p, const event *e) {
       return;
     }
     for (int j = 0; j < p->fm_count + p->wt_count; j++)
-      if (p->slots[j].ch == ch)
+      if (p->slots[j].ch == ch && (op != 8 || p->slots[j].used))
         mobile_ctrl(p, j, op);
     return;
   }
@@ -994,7 +1039,7 @@ static void mobile_event(player *p, const event *e) {
   /* Repeated notes may overlap. Keep the old voice until its gate expires. */
   if (!vel || !e->gate)
     return;
-  if (s->bank == 125 && note < 63 && p->clips[note + 1].pcm) {
+  if ((s->bank == 125 || ch == 9) && note < 63 && p->clips[note + 1].pcm) {
     unsigned i = note + 1;
     int j = p->stop[0] && p->stop[0] > p->stop[1];
     ma2_pcm *pcm = &p->engine.pcm[j];
@@ -1100,6 +1145,7 @@ static void mobile_event(player *p, const event *e) {
   p->slots[j] = (slot){1, ch, (int)note, until};
   p->vel[j] = vel;
   p->stamp[j] = ++p->serial;
+  p->gate_order[j] = p->serial;
   p->notes++;
   mobile_ctrl(p, j, 2);
   if (p->mono[ch] && !kind)
@@ -1179,14 +1225,24 @@ static void perform(player *p, const event *e) {
     u32 off =
         e->cmd == EXTEND ? (v->off ? v->off : p->end + 1) : p->clock + e->gate;
     if (v->off) {
-      parameter(p, j, 2, attenuation(s));
+      parameter(p, j, 2, hps_level(p, s));
       set_pitch(p, j, freq);
       v->off = off;
       v->note = note;
       p->legato++;
       return;
     }
-    const u8 *tone = voice(p, s);
+    const u8 *tone = NULL;
+    if (j == 9 && !p->program9 && e->cmd == NOTE) {
+      unsigned kind = 0, base = 0;
+      const u8 *drum = ma2_percussion(note, &kind, &base);
+      if (drum && !kind) {
+        tone = drum;
+        freq = ma2_note(base);
+      }
+    }
+    if (!tone)
+      tone = voice(p, s);
     if (!tone || ma2_voice(p->engine.fm + j, tone, 81)) {
       p->skipped++;
       return;
@@ -1222,6 +1278,8 @@ static void perform(player *p, const event *e) {
   } else
     switch (e->cmd) {
     case 48:
+      if (e->ch == 9)
+        p->program9 = 1;
       s->pc = (u8)val;
       return;
     case 49:
@@ -1261,7 +1319,7 @@ static void perform(player *p, const event *e) {
     else if (e->cmd == 51 || (e->cmd >= 32 && e->cmd < 48))
       parameter(p, j, 4, s->mod);
     else
-      parameter(p, j, 2, v->used ? attenuation(s) : 192);
+      parameter(p, j, 2, v->used ? hps_level(p, s) : 192);
   }
 }
 
@@ -1283,7 +1341,7 @@ static int render(player *p, FILE *f) {
       ma2_pan(&p->engine.fm[j], 64);
   }
   for (int i = 0; i < 20; i++)
-    p->ch[i] = (channel){0, 0, 100, 127, 64, 0, 0};
+    p->ch[i] = (channel){0, 0, i >= 16 ? 99 : 100, 127, 64, 0, 0};
   size_t k = 0;
   size_t cut = 0;
   u32 last = frames(p, p->end);
@@ -1313,7 +1371,7 @@ static int render(player *p, FILE *f) {
         int oldest = -1;
         for (int j = 0; j < p->fm_count + p->wt_count; j++)
           if (p->slots[j].off && p->slots[j].off <= p->clock &&
-              (oldest < 0 || p->stamp[j] < p->stamp[oldest]))
+              (oldest < 0 || p->gate_order[j] < p->gate_order[oldest]))
             oldest = j;
         if (oldest < 0)
           break;
@@ -1328,6 +1386,7 @@ static int render(player *p, FILE *f) {
             target = j;
         }
         due->off = p->slots[target].off;
+        p->gate_order[oldest] = p->gate_order[target];
         release_mobile(p, target);
       }
     } else
@@ -1461,3 +1520,23 @@ int main(int argc, char **argv) {
   dispose(p);
   return !ok;
 }
+#ifdef SMAF_ARCHIVE_CHECK
+/* Parse without running the mixer. The caller owns the three result words. */
+int smaf_parse_check(const u8 *data, size_t size, u32 info[3]) {
+  if (!data || !info || size < 10 || size > 16777216)
+    return 0;
+  player *p = calloc(1, sizeof *p);
+  if (!p)
+    return 0;
+  p->start = UINT32_MAX;
+  p->rate = MA3_RATE;
+  int ok = parse(p, data, size);
+  if (ok) {
+    info[0] = (u32)p->count;
+    info[1] = p->end;
+    info[2] = p->skipped;
+  }
+  dispose(p);
+  return ok;
+}
+#endif
