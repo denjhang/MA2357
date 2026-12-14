@@ -26,7 +26,7 @@ for var in ("MA5_VM5", "MA5_VM5_USER"):
         digest.update(var.encode())
         digest.update(hashlib.sha256(Path(os.environ[var]).read_bytes()).digest())
 stage = sys.argv[1]
-reference = stage in ("devices-x86", "full-x86")
+reference = stage in ("devices-x86", "full-x86", "recheck-x86")
 if reference:
     digest.update(b"--ma5-mix=x86")
 key = digest.hexdigest()[:12]
@@ -34,6 +34,17 @@ cache = root / ("ma5_batch_" + key + ".csv")
 known = data(root / ("ma5_full_" + key + ".csv"))
 known.update(data(cache))
 fields = list(next(iter(route.values())))
+if stage == "recheck-x86":
+    prior = data(Path(os.environ["MA5_SELECTION"]))
+    if not prior or prior.keys() - baseline.keys():
+        raise ValueError("Missing or incompatible selection")
+    route.update(prior)
+    selected = {
+        k for k, row in prior.items()
+        if row["status"] != "0" or any(
+            int(row[field] or 0) for field in ("skipped", "unhandled", "fallback")
+        )
+    }
 if stage == "devices-x86":
     rows = list(read(root / "ma5_devices.csv"))
     devices = {r["sha"] for r in rows}
@@ -45,6 +56,8 @@ if stage == "devices-x86":
 def included(k, r):
     if stage == "devices-x86":
         return k in devices
+    if stage == "recheck-x86":
+        return k in selected
     if stage == "full-x86":
         return True
     if stage.startswith("sha-"):
@@ -132,7 +145,7 @@ for label, rs in [
             for field in "ok skipped clipped fallback unhandled".split()
         },
         "skipped notes",
-        sum(int(r["skipped"]) for r in rs),
+        sum(int(r.get("skipped") or 0) for r in rs),
     )
 for metric in ("skipped", "clipped", "fallback", "unhandled"):
     before = {k for k in cases if int(route.get(k, baseline[k])[metric] or 0)}

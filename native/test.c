@@ -1,5 +1,6 @@
 #include "ma2.h"
 #include "ma5_voice.h"
+#include "ma57_tone.h"
 #include "ma7_fm.h"
 #include "ma_adpcm.h"
 #include "ma_ports.h"
@@ -15,6 +16,16 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  CHECK(ma5_gain_scale(0) == 0 && ma5_gain_scale(1024) == 32768);
+  CHECK(ma5_gain_index(84) == 884 && ma5_gain_index(93) == 917);
+  CHECK(ma5_gain_scale(884) == 15393 && ma5_gain_scale(917) == 18393);
+  CHECK(ma5_filter_tracking(74, 0) == 0);
+  CHECK(ma5_filter_tracking(74, 1) == 1596);
+  CHECK(ma5_filter_tracking(117, 1) == 3402);
+  CHECK(ma5_filter_tracking(118, 1) == 8191);
+  CHECK(ma5_bus_gain(0xc8) == 21553);
+  CHECK(ma5_wt_pitch_code(8000, 60) == 2389);
+  CHECK(ma5_wt_pitch_code(24000, 60) == 4096);
   uint8_t cue[66] = {'M', 'M', 'M', 'D', 0,   0,   0,   58,  'O', 'P', 'D', 'A',
                      0,   0,   0,   20,  'P', 'r', 'o', 5,   0,   0,   0,   12,
                      0,   0,   0,   0,   0,   0,   1,   244, 0,   0,   2,   88,

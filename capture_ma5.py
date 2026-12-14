@@ -95,6 +95,16 @@ def build(src, dest, library, buses=False):
     (dest / "capture.c").write_text(s, encoding="utf8")
     stubs = (src / "win32_stubs.c").read_text(encoding="utf-8-sig")
     stubs = replace_once(stubs, "uint8_t code[14] = {", "uint8_t code[] = {")
+    # SMW5 b7813 polls QPC inside the audio callback. The next host tick
+    # cannot arrive until it returns. Advance only the private QPC clock.
+    stubs = replace_once(
+        stubs,
+        "uint64_t z = (uint64_t)st->tick_ms * 10000ull;",
+        """static uint64_t last;
+        uint64_t z = (uint64_t)st->tick_ms * 10000ull;
+        if (z <= last) z = last + 1000;
+        last = z;""",
+    )
     (dest / "stubs.c").write_text(stubs, encoding="utf8")
     runner = (src / "test_render_u.c").read_text(encoding="utf-8-sig")
     runner = replace_once(runner, "(int)(secs * 48.0)", "(int)(secs * 50.0 + 0.5)")

@@ -10,7 +10,7 @@
 
 typedef struct {
   int16_t *pcm;
-  unsigned frames, rate, channels;
+  unsigned frames, rate, channels, step;
 } clip;
 typedef struct {
   clip *source;
@@ -86,6 +86,8 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n) {
   s->rate = p[1] * 256 + p[2];
   if (!s->rate)
     return 0;
+  unsigned code = ma5_wt_pitch_code(s->rate, 60);
+  s->step = ((code & 1023) + 1024) << (1 + (code >> 10));
   n -= 3;
   p += 3;
   unsigned count;
@@ -165,17 +167,18 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
   for (int j = 0; j < 4; j++) {
     playback *v = p->stream + j;
     clip *s = v->source;
-    if (!s || p->frame >= v->end)
+    if (!s || p->frame >= v->end || p->frame + n <= v->begin)
       continue;
     channel *c = &p->ch[v->ch];
     unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
                  ma2_attenuation(p->master) + ma2_attenuation(v->velocity);
     ma2_pcm gain = {0};
     if (p->model == 5) {
-      /* The stream block has one level register and two pan inputs.
-         Combining score controls into that register is still provisional. */
-      unsigned level = ma5_level(ma5_level(c->vol, p->master), c->exp);
-      level = ma5_level(level, v->velocity);
+      unsigned level =
+          p->reference_mode
+              ? ma5_level(p->master, v->velocity)
+              : ma5_level(ma5_level(ma5_level(c->vol, p->master), c->exp),
+                          v->velocity);
       uint32_t pair[2];
       unsigned pan = p->stream_pan[s - p->clips];
       ma5_gain(pair, 127, level, c->pan, pan < 128, pan >> 2, pan == 128);
@@ -185,15 +188,30 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
       ma2_pcm_gain(&gain, clamp(a, 192), c->pan);
     }
     for (unsigned k = 0; k < n && p->frame + k < v->end; k++) {
-      uint64_t idx = (p->frame + k - v->begin) * s->rate / RATE;
+      if (p->frame + k < v->begin)
+        continue;
+      uint64_t frame = p->frame + k - v->begin;
+      uint64_t idx =
+          p->reference_mode ? (frame * s->step) >> 16 : frame * s->rate / RATE;
       if (idx >= s->frames) {
         v->source = NULL;
         break;
       }
       const int16_t *src = s->pcm + idx * s->channels;
-      l[k] += p->stream_scale * (((int64_t)src[0] * gain.left) >> 15);
-      r[k] += p->stream_scale *
-              (((int64_t)src[s->channels - 1] * gain.right) >> 15);
+      for (int side = 0; side < 2; side++) {
+        unsigned lane = side ? s->channels - 1 : 0;
+        int x = src[lane];
+        if (p->reference_mode) {
+          /* M5_EmuHw 18e59: interpolate before the Q15 stream gain. */
+          if (idx + 1 < s->frames) {
+            unsigned frac = (frame * s->step) & 65535;
+            x += (int)(((int64_t)(src[lane + s->channels] - x) * frac) >> 16);
+          }
+          x = (x * 32767) >> 15;
+        }
+        int g = side ? gain.right : gain.left;
+        (side ? r : l)[k] += p->stream_scale * ((x * g) >> 15);
+      }
     }
   }
 }
@@ -426,6 +444,8 @@ static int run(player *p, uint64_t until) {
           continue;
         int diff = (int)c->gain_target - (int)c->gain_pos;
         c->gain_pos += diff > (int)n ? (int)n : diff < -(int)n ? -(int)n : diff;
+        if (abs((int)c->gain_target - (int)c->gain_pos) <= 1)
+          c->gain_pos = c->gain_target;
         for (int j = 0; j < VOICES; j++)
           if (p->slots[j].active && p->slots[j].channel == ch)
             gain5(p, j);
@@ -445,7 +465,7 @@ static int allocate(player *p, int wave, int filter) {
         p->steals++;
       return first;
     }
-    if (p->filters)
+    if (p->filter_ch < 16 || p->filters)
       first++;
   }
   int best = first;
@@ -654,12 +674,19 @@ static int note(player *p, const ma_event *e) {
         j = i;
     p->stream[j] = (playback){&p->clips[clip_id], p->frame,
                               event_frame(p, e->ms + e->gate), ch, e->b};
+    /* Stream key-on and key-off latch one millisecond after the FIFO. */
+    if (p->reference_mode) {
+      p->stream[j].begin += 48;
+      p->stream[j].end += 48;
+    }
     p->triggers++;
     return 1;
   }
   if (!t && p->model == 5 &&
       (c->bank == 0 || c->bank == 124 || c->bank == 125)) {
-    unsigned group = drum ? c->program : c->sub;
+    /* The implicit channel-10 kit stays on the standard bank. Explicit
+       bank 125 still uses the requested drum program. */
+    unsigned group = drum ? (c->bank == 0 ? 0 : c->program) : c->sub;
     if (group <= 10) {
       const patch *v = &factory[drum][group][drum ? note : c->program];
       if (v->payload)
@@ -699,7 +726,7 @@ static int note(player *p, const ma_event *e) {
   const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
                               ? t->payload - 27
                               : NULL;
-  int j = allocate(p, kind, filter != NULL);
+  int j = allocate(p, kind, filter != NULL || p->filter_ch == ch);
   int noise = kind && filter && (filter[0] & 2);
   if (kind) {
     uint8_t wt[40];
@@ -720,9 +747,12 @@ static int note(player *p, const ma_event *e) {
         return 0;
       v = wt;
     }
-    if (noise) {
-      /* The noise oscillator does not read PCM. Supply a nonempty range
-         only for the shared WT control initializer. */
+    /* An all-zero WT descriptor after the sample rate still receives
+       a slot and key-off in SMW5. It has no playable sample interval. */
+    int empty = p->model == 5 && t && t->type == 1 && t->size == 16 &&
+                !memcmp(t->payload + 2, (const uint8_t[14]){0}, 14);
+    if (noise || empty) {
+      /* Supply a silent range for the shared WT control initializer. */
       wt[28] = 1;
       wt[29] = wt[30] = wt[31] = 0;
     }
@@ -731,7 +761,7 @@ static int note(player *p, const ma_event *e) {
       return 0;
     static int16_t dummy[2];
     sample placeholder = {.p = dummy, .n = 1};
-    sample *s = noise ? &placeholder : p->samples + id;
+    sample *s = noise || empty ? &placeholder : p->samples + id;
     if (id >= 128 && !s->p) {
       s->p = calloc(65536, sizeof *s->p);
       if (!s->p)
@@ -809,6 +839,17 @@ static int event(void *ctx, const ma_event *e) {
   channel *c = &p->ch[ch];
   switch (e->status >> 4) {
   case 15:
+    /* A zero-time NOP can separate the initial controller levels from
+       the first ramped writes even before the first note. */
+    if (p->reference_mode && !p->started && e->status == 255 && e->a == 0 &&
+        p->frame == p->first) {
+      for (int i = 0; i < 16; i++) {
+        channel *q = p->ch + i;
+        q->gain_set = 1;
+        q->gain_pos = q->gain_target =
+            ma5_gain_index(ma5_level(ma5_level(q->vol, p->master), q->exp));
+      }
+    }
     return e->status == 240 ? exclusive(p, e) : 0;
   case 8:
   case 9:
@@ -820,6 +861,11 @@ static int event(void *ctx, const ma_event *e) {
     c->bank = c->msb;
     c->sub = c->lsb;
     c->program = e->a;
+    return 0;
+  case 13:
+    /* SMW5 d8ee0 consumes channel pressure as the empty command 30. */
+    if (p->model != 5)
+      p->unknown++;
     return 0;
   case 14:
     /* M5_EmuSmw5 100d7de0 and 100d8ee0 consume but discard the LSB. */
@@ -930,6 +976,9 @@ static int event(void *ctx, const ma_event *e) {
     p->unknown++;
     return 0;
   }
+  if (p->reference_mode && c->gain_set)
+    c->gain_target =
+        ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
   for (int j = 0; j < VOICES; j++)
     if (p->slots[j].active && p->slots[j].channel == ch)
       controls(p, j);

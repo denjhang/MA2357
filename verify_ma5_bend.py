@@ -14,12 +14,15 @@ def decode(status, a, b):
 
 print(decode(0xb1, 15, 12), decode(0xe1, 123, 63))
 for ch in range(16):
+    for value in range(128):
+        assert decode(0xd0 + ch, value, 0) == (30, 0, 0, 0)
+        assert unpack('<I', f.cpu.mem_read(0x1038c878, 4))[0] == 2
     for value in range(25):
         assert decode(0xb0 + ch, 15, value) == (18, ch, value, 0)
     for high in range(128):
         for low in (0, 123, 127):
             assert decode(0xe0 + ch, low, high) == (17, ch, high * 128, 0)
-print('6544 x86 control and pitch events passed')
+print('8592 x86 control and pitch events passed')
 
 # Optional end-to-end test against the local KG920 recording. Mutations
 # deliberately leave a stale CRC. The renderer reports this without aborting.
