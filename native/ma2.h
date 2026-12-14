@@ -74,6 +74,7 @@ uint8_t ma2_attenuation(unsigned level);
 void ma2_pcm_gain(ma2_pcm *p, uint8_t attenuation, uint8_t pan);
 int16_t ma2_output(int32_t sample, uint16_t gain);
 void ma3_tick(ma2_fm *c, unsigned n);
+void ma5_wt_tick(ma2_wt *c, unsigned n);
 void ma3_wt_tick(ma2_wt *c, unsigned n);
 void ma3_mix(ma2 *m, int32_t *l, int32_t *r, size_t n);
 void ma3_render(ma2 *m, int16_t *out, size_t n);

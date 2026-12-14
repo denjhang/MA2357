@@ -286,8 +286,8 @@ static int run(player *p, uint64_t until) {
       } else {
         ma2 *m = &p->wt[(j - FM) / 8];
         ma2_wt *v = m->wt + j % 8;
-        ma3_wt_tick(v, n);
         if (p->model == 5) {
+          ma5_wt_tick(v, n);
           uint32_t gain[2];
           memcpy(gain, v->v + 56, 8);
           for (unsigned i = 0; i < n; i++) {
@@ -299,8 +299,10 @@ static int run(player *p, uint64_t until) {
             l[i] += (int)p->wt_scale * (int32_t)(((int64_t)x * gain[0]) >> 15);
             r[i] += (int)p->wt_scale * (int32_t)(((int64_t)x * gain[1]) >> 15);
           }
-        } else
+        } else {
+          ma3_wt_tick(v, n);
           ma2_wt_add(v, m->samples[j % 8], l, r, n);
+        }
         if (!v->v[104])
           s->active = 0;
       }
