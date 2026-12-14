@@ -148,8 +148,9 @@ for label, rs in [
         sum(int(r.get("skipped") or 0) for r in rs),
     )
 for metric in ("skipped", "clipped", "fallback", "unhandled"):
-    before = {k for k in cases if int(route.get(k, baseline[k])[metric] or 0)}
-    after = {k for k in cases if int(known[k][metric] or 0)}
+    # Rejected inputs can have only a status and no synthesis counters.
+    before = {k for k in cases if int(route.get(k, baseline[k]).get(metric) or 0)}
+    after = {k for k in cases if int(known[k].get(metric) or 0)}
     print(
         metric,
         "resolved",

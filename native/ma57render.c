@@ -31,7 +31,7 @@ typedef struct {
 } patch;
 typedef struct {
   int active, released;
-  unsigned channel, note, velocity, key;
+  unsigned channel, note, velocity, key, tuning;
   uint64_t start, off;
 } slot;
 typedef struct {
@@ -64,6 +64,7 @@ typedef struct {
   clip clips[256];
   uint8_t declared[256], stream_pan[256];
   playback stream[4];
+  uint32_t stream_pair[4][2];
   unsigned triggers, inactive_streams;
   patch bank[MAX_PATCH];
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
@@ -186,7 +187,15 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
                           v->velocity);
       uint32_t pair[2];
       unsigned pan = p->stream_pan[s - p->clips];
-      ma5_gain(pair, 127, level, c->pan, pan < 128, pan >> 2, pan == 128);
+      /* Stream gains latch once per ms, not at the FM block split. */
+      if (p->reference_mode && c->gain_set) {
+        if (p->frame % 48 == 0)
+          ma5_gain_ramp(p->stream_pair[j], 1024, level, c->pan_pos,
+                        pan < 128, pan >> 2, pan == 128);
+        memcpy(pair, p->stream_pair[j], sizeof pair);
+      } else {
+        ma5_gain(pair, 127, level, c->pan, pan < 128, pan >> 2, pan == 128);
+      }
       gain.left = (pair[0] * p->bus_gain) >> 15;
       gain.right = (pair[1] * p->bus_gain) >> 15;
     } else {
@@ -264,7 +273,7 @@ static void controls(player *p, int j) {
   }
   if (j < FM) {
     ma2_fm *v = &p->fm[j].control;
-    unsigned key = p->model == 5 ? ma5_fm_note(s->key) : ma2_note(s->key);
+    unsigned key = p->model == 5 ? ma5_fm_tuned(s->key, s->tuning) : ma2_note(s->key);
     ma2_volume(v, a);
     ma2_pan(v, c->pan);
     if (p->model == 5)
@@ -281,7 +290,7 @@ static void controls(player *p, int j) {
     ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
                  ratio);
     if (p->model == 5 && p->wt_hz[j - FM]) {
-      unsigned code = ma5_wt_pitch_code(p->wt_hz[j - FM], s->key);
+      unsigned code = ma5_wt_tuned(p->wt_hz[j - FM], s->key, s->tuning);
       v->v[44] = code >> 10;
       v->v[46] = (uint8_t)code;
       v->v[47] = (code >> 8) & 3;
@@ -394,7 +403,8 @@ static int run(player *p, uint64_t until) {
           ma3_wt_tick(v, n);
           ma2_wt_add(v, m->samples[j % 8], l, r, n);
         }
-        if (!v->v[104])
+        /* A filtered WT slot continues clocking on zero input. */
+        if (!v->v[104] && !(p->reference_mode && p->filtered[j]))
           s->active = 0;
       }
 #ifdef MA5_TRACE_PEAKS
@@ -713,6 +723,16 @@ static int note(player *p, const ma_event *e) {
         t = v;
     }
   }
+  /* A closed or pedal hi-hat cuts a still-held open WT hi-hat. */
+  if (p->reference_mode && drum && (note == 42 || note == 44)) {
+    for (int i = FM; i < FM + 16; i++) {
+      slot *s = p->slots + i;
+      if (s->active && s->channel == ch && s->note == 46 && s->off > p->frame) {
+        s->active = 0;
+        s->off = p->frame;
+      }
+    }
+  }
   unsigned kind = 0, key = note;
   const uint8_t *fallback = NULL;
   if (!t) {
@@ -747,7 +767,20 @@ static int note(player *p, const ma_event *e) {
   const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
                               ? t->payload - 27
                               : NULL;
-  int j = allocate(p, kind, filter != NULL || p->filter_ch == ch);
+  int j = -1;
+  /* A repeated key retriggers its held slot, even across FIFO ticks. */
+  if (p->reference_mode) {
+    for (int i = kind ? FM : 0; i < (kind ? FM + 16 : 32); i++) {
+      slot *s = p->slots + i;
+      if (s->active && s->off > p->frame && s->channel == ch &&
+          s->note == note) {
+        j = i;
+        break;
+      }
+    }
+  }
+  if (j < 0)
+    j = allocate(p, kind, filter != NULL || p->filter_ch == ch);
   int noise = kind && filter && (filter[0] & 2);
   if (kind) {
     uint8_t wt[40];
@@ -819,7 +852,7 @@ static int note(player *p, const ma_event *e) {
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
   }
-  if (filter && !kind) {
+  if (filter && (!kind || p->reference_mode)) {
     unsigned offset = ma5_filter_tracking(note, filter[26]);
     uint8_t *patch = p->filter_patch[j];
     memcpy(patch, filter, 27);
@@ -833,9 +866,12 @@ static int note(player *p, const ma_event *e) {
     for (int k = 0; k < (kind ? 1 : 4); k++) {
       ma7_lpf *f = &p->filters5[j][k];
       int32_t first = f->first, second = f->second;
+      uint32_t phase = f->phase;
       ma5_filter_voice(f, &p->table5, filter, &p->filter_noise[j][k]);
-      /* FM key-on resets the envelope but retains the slot integrators. */
-      if (!kind) {
+      /* The WT key-on step applies the patch's LFO restart flag. */
+      if (kind && p->reference_mode)
+        f->phase = phase;
+      if (!kind || p->reference_mode) {
         f->first = first;
         f->second = second;
       }
@@ -846,8 +882,9 @@ static int note(player *p, const ma_event *e) {
   p->bypass[j] = t && t->format == 7 &&
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
   p->issued[j] = ++p->serial;
-  p->slots[j] = (slot){1,    0,   ch,       note,
-                       e->b, key, p->frame, event_frame(p, e->ms + e->gate)};
+  unsigned tuning = p->reference_mode && !drum ? ma5_tuning(c->program) : 0;
+  p->slots[j] = (slot){1, 0, ch, note, e->b, key, tuning, p->frame,
+                       event_frame(p, e->ms + e->gate)};
   adjust_filter(p, j);
   controls(p, j);
   return 1;
@@ -918,6 +955,9 @@ static int event(void *ctx, const ma_event *e) {
       }
       c->pan = e->b;
       ma5_pan_indices(c->pan_target, c->pan);
+      if (p->reference_mode)
+        for (int side = 0; side < 2; side++)
+          advance_gain(&c->pan_pos[side], c->pan_target[side], 0);
       if (!c->gain_set)
         ma5_pan_indices(c->pan_pos, c->pan);
       break;

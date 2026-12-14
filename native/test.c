@@ -31,6 +31,10 @@ int main(void) {
   CHECK(ma5_bus_gain(0xc8) == 21553);
   CHECK(ma5_wt_pitch_code(8000, 60) == 2389);
   CHECK(ma5_wt_pitch_code(24000, 60) == 4096);
+  CHECK(ma5_tuning(127) == 5 && ma5_tuning(255) == 0);
+  CHECK(ma5_wt_tuned(8000, 11, 5) == 2199);
+  CHECK(ma5_wt_tuned(11000, 11, 5) == 2639);
+  CHECK(ma5_fm_tuned(0, 1) == (1u << 16 | 551));
   uint8_t cue[66] = {'M', 'M', 'M', 'D', 0,   0,   0,   58,  'O', 'P', 'D', 'A',
                      0,   0,   0,   20,  'P', 'r', 'o', 5,   0,   0,   0,   12,
                      0,   0,   0,   0,   0,   0,   1,   244, 0,   0,   2,   88,

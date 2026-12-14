@@ -439,9 +439,46 @@ int16_t ma5_mix_output(int32_t main_bus, int32_t aux_bus, uint8_t reg,
 
 /* M5_EmuSmw5 0xc4a70, standard tuning row. The fitted Q15 reference
    reproduces all 128 rounded ratios. Preserve the 32-bit product. */
+/* SMW5 uses compressed keyboard ranges for selected effects programs. */
+unsigned ma5_tuning(unsigned program) {
+  static const uint8_t map[] = {1, 2, 3, 4, 4, 0, 0, 5, 6, 7, 7, 6, 5};
+  return program >= 115 && program <= 127 ? map[program - 115] : 0;
+}
+static double key_ratio(unsigned note, unsigned tuning) {
+  static const unsigned octave[] = {12, 24, 24, 24, 24, 60, 240, 120};
+  return exp2((double)(note & 127) / octave[tuning & 7]);
+}
+uint32_t ma5_fm_tuned(unsigned note, unsigned tuning) {
+  static const double base[] = {0, 1101.76, 327.556, 825.39, 1310.22,
+                                4331.38, 7875.23, 6452.34};
+  tuning &= 7;
+  if (!tuning)
+    return ma5_fm_note(note);
+  unsigned num = (unsigned)llround(base[tuning] * key_ratio(note, tuning));
+  unsigned block = 0;
+  while (num >= 1024) {
+    num >>= 1;
+    block++;
+  }
+  return (block << 16) | num;
+}
 unsigned ma5_wt_pitch_code(unsigned hz, unsigned note) {
-  uint32_t ratio =
-      (uint32_t)llround(32771.201 * exp2(((int)(note & 127) - 60) / 12.0));
+  return ma5_wt_tuned(hz, note, 0);
+}
+unsigned ma5_wt_tuned(unsigned hz, unsigned note, unsigned tuning) {
+  static const double base[] = {
+      1024.10003125, 6317.513046194, 1878.207728683, 4732.786725417,
+      7512.831463657, 24835.931367146, 45156.349361039, 36997.527052417};
+  tuning &= 7;
+  note &= 127;
+  uint32_t ratio = (uint32_t)llround(base[tuning] * key_ratio(note, tuning));
+  /* Boundary rounding in the original integer pitch tables. */
+  if ((tuning == 1 && (note == 0 || note == 70)) ||
+      (tuning == 5 && note == 1) || (tuning == 6 && note == 50))
+    ratio--;
+  if ((tuning == 1 && note == 87) || (tuning == 3 && note == 52) ||
+      (tuning == 4 && (note == 36 || note == 81)))
+    ratio++;
   uint32_t product = (((uint32_t)hz << 16) / 24000 + 1) / 2 * ratio;
   if (product >= 0x80000000u)
     return 5u << 10;

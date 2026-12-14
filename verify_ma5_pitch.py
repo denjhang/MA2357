@@ -1,6 +1,7 @@
 """Check standard tuning, including quantization and 32-bit overflow."""
 
 import ctypes as C
+from struct import pack, unpack
 from pathlib import Path
 from random import Random
 from unicorn.x86_const import UC_X86_REG_ESI
@@ -20,8 +21,20 @@ for note in range(128):
         assert actual == expected, (note, hz, actual, expected)
         n += 1
 print(n, "standard MA5 WT pitch codes match x86")
-from struct import pack, unpack
 
+mapping = f.cpu.mem_read(0x101B1910, 256)
+for program, tuning in enumerate(mapping):
+    assert lib.ma5_tuning(program) == tuning, program
+for tuning in range(8):
+    program = mapping.index(tuning)
+    codes = unpack("<128H", f.cpu.mem_read(0x101AF910 + 256 * tuning, 256))
+    for note, code in enumerate(codes):
+        assert lib.ma5_fm_tuned(note, tuning) == ((code >> 10) << 16 | (code & 1023)), (tuning, note)
+        for hz in (8000, 11000, 22050, 44100, rng.randrange(4000, 48001)):
+            f.cpu.reg_write(UC_X86_REG_ESI, program)
+            expected = f.run(0xC4A70, note, 0, hz)
+            assert lib.ma5_wt_tuned(hz, note, tuning) == expected, (tuning, note, hz)
+print("256 program selectors, 1024 FM and 5120 WT tuning cases match x86")
 for i, code in enumerate(unpack("<128H", f.cpu.mem_read(0x101AF910, 256))):
     assert lib.ma5_fm_note(i) == ((code >> 10) << 16 | (code & 1023)), i
 f.cpu.mem_write(0x103820F8, pack("<I", f.S))
