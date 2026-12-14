@@ -116,8 +116,11 @@ int ma_score(const uint8_t *body, size_t bytes, ma_score_info *info,
           if (v < 0 || v > 127)
             return -12;
           e.b = v;
-          if (e.status < 192)
+          if (e.status < 192) {
             info->controllers[a]++;
+            if (body[0] == 2 && a == 121 && !v)
+              vel[e.channel] = 100;
+          }
           break;
         }
         case 13:

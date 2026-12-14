@@ -155,9 +155,8 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
     if (p->model == 5) {
       /* The stream block has one level register and two pan inputs.
          Combining score controls into that register is still provisional. */
-      unsigned level = (c->vol * c->exp + 63) / 127;
-      level = (level * p->master + 63) / 127;
-      level = (level * v->velocity + 63) / 127;
+      unsigned level = ma5_level(ma5_level(c->vol, p->master), c->exp);
+      level = ma5_level(level, v->velocity);
       uint32_t pair[2];
       ma5_gain(pair, 127, level, c->pan, 0, 0, 0);
       gain.left = pair[0];
@@ -194,9 +193,8 @@ static void controls(player *p, int j) {
     ma2_pan(v, c->pan);
     if (p->model == 5) {
       uint32_t pair[2];
-      ma5_gain(pair, (c->vol * c->exp + 63) / 127,
-               (s->velocity * p->master + 63) / 127, c->pan, v->v[6], v->v[5],
-               p->bypass[j]);
+      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp),
+               s->velocity, c->pan, v->v[6], v->v[5], p->bypass[j]);
       memcpy(v->v + 408, pair, 8);
     }
     ma2_pitch(v, key >> 16, key & 65535, ratio);
@@ -208,9 +206,8 @@ static void controls(player *p, int j) {
     ma2_wt_pan(v, c->pan);
     if (p->model == 5) {
       uint32_t pair[2];
-      ma5_gain(pair, (c->vol * c->exp + 63) / 127,
-               (s->velocity * p->master + 63) / 127, c->pan, v->v[66], v->v[64],
-               p->bypass[j]);
+      ma5_gain(pair, ma5_level(ma5_level(c->vol, p->master), c->exp),
+               s->velocity, c->pan, v->v[66], v->v[64], p->bypass[j]);
       memcpy(v->v + 56, pair, 8);
     }
     ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
@@ -499,7 +496,7 @@ static int event(void *ctx, const ma_event *e) {
       c->lsb = e->b;
       return 0;
     case 1:
-      c->mod = e->b >> 5;
+      c->mod = (e->b >> 5) + (p->model == 5 && e->b != 0);
       break;
     case 7:
       c->vol = e->b;
@@ -530,8 +527,23 @@ static int event(void *ctx, const ma_event *e) {
       if (!c->rpn1 && !c->rpn2)
         c->bend_range = clamp(e->b, 24);
       break;
+    case 121:
+      if (p->model != 5 || e->b) {
+        p->unknown++;
+        return 0;
+      }
+      c->exp = 127;
+      c->mod = 0;
+      c->pedal = 0;
+      c->bend = 8192;
+      c->rpn1 = c->rpn2 = 127;
+      break;
     case 120:
     case 123:
+      if (p->model == 5 && e->a == 120)
+        for (int i = 0; i < 4; i++)
+          if (p->stream[i].ch == ch)
+            p->stream[i].source = NULL;
       for (int i = 0; i < VOICES; i++)
         if (p->slots[i].channel == ch) {
           if (e->a == 120)

@@ -42,3 +42,11 @@ for j in range(4096):
     lib.ma5_gain(out,127,vel*4,pan*4,fixed,index,bypass)
     assert tuple(out)==expected,(j,expected,tuple(out))
 print('4096 MA5 stream stereo gain pairs match x86')
+
+f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
+cpu=f.cpu
+for a in range(128):
+    for b in range(128):
+        call(0xc9330,a,b)
+        assert lib.ma5_level(a,b)==cpu.reg_read(f.UC_X86_REG_EAX),(a,b)
+print('16384 MA5 volume combinations match x86')

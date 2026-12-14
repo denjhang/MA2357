@@ -49,3 +49,5 @@
 !/bench57.py
 !/verify_ma5_gain.py
 !/verify_ma5_bend.py
+!/sample_ma5.py
+!/verify_ma5_tick.py
