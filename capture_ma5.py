@@ -42,7 +42,7 @@ def export_wave15(snapshot, dest):
         fp.write(raw)
 
 
-def build(src, dest, library, buses=False, bus_frames=0, load_only=False):
+def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispatch=False):
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
         ("M5_EmuHw.dll", "f2702720d017"),
@@ -84,6 +84,19 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False):
             s,
             entry,
             r"""
+    static uint32_t captured[2];
+#ifdef MA5_DISPATCH
+    if (a==0x2b01ff7u) {
+        static FILE *events;
+        uint32_t sp, pair[2];
+        if (!events) events=fopen("dispatch.csv","w");
+        if (!events || uc_reg_read(uc,UC_X86_REG_ESP,&sp) ||
+            uc_mem_read(uc,sp,pair,sizeof pair) ||
+            fprintf(events,"%u,%u,%u,%u\n",captured[1],g_dbg_mmfcb,pair[0],pair[1])<0)
+            abort();
+        return;
+    }
+#endif
     if (a==0x2b1c4e8u || a==0x2b01cd1u) {
         static FILE *logs[2];
         unsigned j=a==0x2b01cd1u;
@@ -98,7 +111,7 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False):
         if (n>1024) abort();
         if (!logs[j]) logs[j]=fopen(j?"dry.s32":"fm.s32","wb");
         if(!logs[j] || uc_mem_read(uc,ptr[0],block[0],4*n) || uc_mem_read(uc,ptr[1],block[1],4*n)) abort();
-        static uint32_t captured[2];
+
         const uint32_t target=MA5_BUS_FRAMES;
         if(target && n>target-captured[j]) n=target-captured[j];
         for(unsigned i=0;i<n;i++){
@@ -119,13 +132,18 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False):
             s,
             anchor,
             """
-    { uc_hook taps[2];
+    { uc_hook taps[3];
+#ifdef MA5_DISPATCH
+      if(uc_hook_add(c->uc,&taps[2],UC_HOOK_CODE,hook_code,c,0x2b01ff7,0x2b01ff7)) abort();
+#endif
       if(uc_hook_add(c->uc,&taps[0],UC_HOOK_CODE,hook_code,c,0x2b1c4e8,0x2b1c4e8) ||
          uc_hook_add(c->uc,&taps[1],UC_HOOK_CODE,hook_code,c,0x2b01cd1,0x2b01cd1)) abort(); }
     """ + anchor,
         )
     if buses:
         s = f"#define MA5_BUS_FRAMES {bus_frames}u\n" + s
+    if dispatch:
+        s = "#define MA5_DISPATCH 1\n" + s
     (dest / "capture.c").write_text(s, encoding="utf8")
     stubs = (src / "win32_stubs.c").read_text(encoding="utf-8-sig")
     stubs = replace_once(stubs, "uint8_t code[14] = {", "uint8_t code[] = {")
@@ -183,6 +201,8 @@ def main():
         type=Path,
         help="Capture enough 20 ms blocks to cover this reference-mode WAV",
     )
+    p.add_argument("--dispatch", action="store_true",
+                   help="Also log register dispatch with dry frame and MMF callback indices")
     p.add_argument("--buses", action="store_true")
     lengths.add_argument("--bus-frames", type=int,
                          help="Stop at exactly N internal bus frames, without a host WAV")
@@ -205,7 +225,8 @@ def main():
         p.error("Duration must be 0.02 to 3600 seconds")
     dest = args.output.resolve()
     build(args.source.resolve(), dest, args.unicorn.resolve(),
-          args.buses or bool(args.bus_frames), args.bus_frames or 0)
+          args.buses or args.dispatch or bool(args.bus_frames), args.bus_frames or 0,
+          dispatch=args.dispatch)
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(

@@ -2,7 +2,7 @@
 
 import unittest
 
-from ma5_fifo import boundaries
+from ma5_fifo import boundaries, execution
 
 
 class BoundaryTests(unittest.TestCase):
@@ -20,6 +20,16 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(list(boundaries(rows)), [
             (12, 8, [(0, 0, 0, 16384, False), (1, 0, 7, 16384, True)]),
             (16, 4, [(1, 0, 0, 1, False)])])
+
+    def test_dispatch_split(self):
+        rows = [(0, 1, x) for x in [129, 39, 129, 9, 130, 128, 5, 128, 128]]
+        events = [(192, 1, 167, 9), (192, 1, 168, 130), (240, 2, 5, 128)]
+        self.assertEqual(execution(rows, events), (3, [(4, 192, 240, 2, 5)]))
+        self.assertEqual(execution(rows, events[:1]), (1, []))
+        for bad in [[], events + events, [(192, 1, 167, 8)], [(192, 1, 166, 9)],
+                    events[:2] + [(144, 2, 5, 128)]]:
+            with self.assertRaises(ValueError):
+                execution(rows, bad)
 
     def test_truncated(self):
         for data in ([128], [128, 0, 0, 128, 130, 0], [128, 129, 1]):

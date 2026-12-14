@@ -688,6 +688,7 @@ static size_t rom_sample(unsigned id, int16_t *out) {
 /* Factory VOM5 banks are local user data. Keep the backing buffers alive for
    as long as their indexed patch payloads may be referenced. */
 static patch factory[2][11][128];
+static uint8_t drum_pad[11][128];
 static uint8_t banks[2][262144];
 static int load_bank(const char *path, unsigned slot) {
   FILE *fp = fopen(path, "rb");
@@ -717,6 +718,9 @@ static int load_bank(const char *path, unsigned slot) {
              key = drum ? v[3] : v[2];
     if (group > 10)
       return 0;
+    if (drum)
+      drum_pad[group][key] = (key < 24 || key > 84) &&
+                             !memcmp(b + i - 19 + 2, "Default", 8);
     factory[drum][group][key] =
         (patch){v[0], v[1], v[2], v[3], v[4], 7, v[5], v + 5, len - 5};
     i += len;
@@ -832,6 +836,11 @@ static int note(player *p, const ma_event *e) {
     unsigned group = drum ? (c->bank == 0 ? 0 : c->program) : c->sub;
     if (group <= 10) {
       const patch *v = &factory[drum][group][drum ? note : c->program];
+      /* VM5 pads the kit outside the named keys with Default entries.
+         A pad consumes no oscillator. Song-defined patches above take
+         precedence, including custom keys in the same range. */
+      if (p->reference_mode && drum && drum_pad[group][note])
+        return 1;
       if (v->payload)
         t = v;
     }
