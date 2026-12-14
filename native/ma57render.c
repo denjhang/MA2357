@@ -935,12 +935,11 @@ static int note(player *p, const ma_event *e) {
     ma2_key(&p->fm[j].control, 1);
     p->fm_notes++;
   }
-  /* A WT filter upload at FIFO 0x219 replaces its delay state. A
-     one-byte retrigger of the same parameters retains the integrators.
-     Exclude the per-key tracking offset from the patch comparison. */
-  int reload_wt = kind && filter && p->reference_mode &&
-                  (!p->filtered[j] ||
-                   memcmp(p->filter_patch[j] + 1, filter + 1, 24) != 0);
+  /* A new AL patch replaces the filter delay state on both engines.
+     Retriggering the same patch retains it. Ignore per-key tracking. */
+  int reload = filter && p->reference_mode &&
+               (!p->filtered[j] ||
+                memcmp(p->filter_patch[j] + 1, filter + 1, 24) != 0);
   if (filter && (!kind || p->reference_mode)) {
     unsigned offset = ma5_filter_tracking(note, filter[26]);
     uint8_t *patch = p->filter_patch[j];
@@ -967,7 +966,7 @@ static int note(player *p, const ma_event *e) {
           f->random_target = random_target;
         }
       }
-      if (!kind || (p->reference_mode && !reload_wt)) {
+      if ((!kind || p->reference_mode) && !reload) {
         f->first = first;
         f->second = second;
       }

@@ -1,6 +1,7 @@
 """Compare MA5 FM tone initialization, bend, vibrato, release and stereo PCM with x86."""
 
 import csv, ctypes as C
+from random import Random
 from pathlib import Path
 from struct import pack, unpack_from
 from collections import Counter
@@ -26,12 +27,12 @@ cpu.hook_add(
     f.u.UC_HOOK_MEM_INVALID,
     lambda u, t, a, s, v, d: print(hex(u.reg_read(UC_X86_REG_EIP)), hex(a)),
 )
-slot = f.S + 0x1808 + 0x1D0
 waves = C.create_string_buffer(65536)
 lib.ma57_init_waves(waves, 5)
 
 
-def check(p, note, ratio):
+def check(p, note, ratio, pitch=None, index=1):
+    slot = f.S + 0x1808 + index * 0x1D0
     c = C.create_string_buffer(1024)
     assert lib.ma57_load_fm(c, p, len(p), 7)
     key = lib.ma2_note(note)
@@ -41,7 +42,10 @@ def check(p, note, ratio):
     c[408:416] = gains
     left, right = 0x120000, 0x121000
     out = [(C.c_int32 * 32)() for _ in range(2)]
-    lib.ma57_mix_fm(c, waves, 5, *out, 32)
+    if pitch is None:
+        lib.ma57_mix_fm(c, waves, 5, *out, 32)
+    else:
+        lib.ma5_fm_tick(c, 32, pitch if index == 0 else None)
     x = C.create_string_buffer(81)
     assert lib.ma2_unpack_fm(x, p, len(p)) == 0
     h = x.raw
@@ -53,14 +57,25 @@ def check(p, note, ratio):
     cpu.mem_write(f.W + 0x14, pack("<I", ratio))
     cpu.mem_write(f.W + 0x12, bytes(1))
     cpu.mem_write(f.W + 0x5000, raw)
-    call(0x15AE0, 1, f.W + 0x5000)
+    call(0x15AE0, index, f.W + 0x5000)
     cpu.mem_write(slot, pack("<I", 11))
     cpu.mem_write(slot + 11, pack("<BBxH", 1, key >> 16, key & 65535))
     for k in range(4):
         cpu.mem_write(slot + 100 + 8 + 92 * k, pack("<I", 0x170000 + k * 256))
-    call(0x163D8, 1, 32)
+    if pitch is not None:
+        for i in range(4):
+            hi, lo = pitch[2*i:2*i+2]
+            # The first enable byte precedes its aligned BLOCK/FNUM record.
+            addr = f.S + 0x5228 + i * 8
+            cpu.mem_write(addr - (i == 0), bytes([hi >> 6]))
+            cpu.mem_write(addr + (i != 0), bytes([(hi >> 3) & 7]))
+            cpu.mem_write(addr + 4, pack("<I", ((hi & 7) << 7) | lo))
+    call(0x163D8, index, 32)
     ref = cpu.mem_read(slot, 464)
-    for block in range(16):
+    if pitch is not None:
+        assert ref[463] == (index == 0)
+        counts["pitch_cases"] += 1
+    for block in range(16 if pitch is None else 0):
         if block == 3:
             cpu.mem_write(f.W + 0x12, bytes([6]))
             lib.ma2_vibrato(c, 4)
@@ -72,7 +87,7 @@ def check(p, note, ratio):
             cpu.mem_write(slot + 11, bytes(1))
             lib.ma2_key(c, 0)
         if block:
-            call(0x163D8, 1, 32)
+            call(0x163D8, index, 32)
             out = [(C.c_int32 * 32)() for _ in range(2)]
             lib.ma57_mix_fm(c, waves, 5, *out, 32)
         ref = cpu.mem_read(slot, 464)
@@ -136,6 +151,20 @@ def patches(x):
 
 errors = Counter()
 counts = Counter()
+# On slot zero each operator can use its own BLOCK/FNUM. Slot one must
+# ignore the same registers. Exercise both with identical register values.
+rng = Random(48)
+for mask in range(16):
+    for k in range(32):
+        pitch = bytearray()
+        for op in range(4):
+            enable = (mask >> op) & 1
+            pitch.extend((rng.randrange(64) | (enable << 6), rng.randrange(128)))
+        patch = bytes([k % 4, 5]) + bytes(rng.randrange(256) for _ in range(28))
+        for index in (0, 1):
+            check(patch, 44 + k, (65536, 64830)[k % 2], bytes(pitch), index)
+assert counts["pitch_cases"] == 1024 and not errors, errors
+print(counts, "AL pitch and control-slot checks passed", flush=True)
 for row in csv.DictReader(open("archive_test/ma5_sample.csv", encoding="utf8")):
     x = Path("archive_test/57/" + row["sha"] + ".mmf").read_bytes()
     for p in patches(x):

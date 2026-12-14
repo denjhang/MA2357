@@ -8,9 +8,9 @@ typedef struct {
 void ma57_init_waves(ma57_waves *waves, int model);
 typedef struct {
   ma2_fm control;
-  uint8_t al_pitch[8];
   ma7_fm fm;
   uint8_t patch7[140], extended;
+  uint8_t al_pitch[8];
 } ma57_tone;
 int ma57_load_fm(ma57_tone *t, const uint8_t *v, size_t n, int format);
 void ma57_mix_fm(ma57_tone *t, const ma57_waves *waves, int model, int32_t *l,
