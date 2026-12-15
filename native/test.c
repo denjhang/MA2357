@@ -1,4 +1,5 @@
 #include "ma2.h"
+#include "ma5_hv.h"
 #include "ma5_voice.h"
 #include "ma5_fifo.h"
 #include "ma57_tone.h"
@@ -19,6 +20,25 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  {
+    ma5_hv v = {0};
+    const int16_t cycle[1024] = {-1001};
+    const uint32_t release[] = {0, 16384};
+    v.osc[0] = (ma5_hv_osc){cycle, 1, 42, 32768};
+    v.stage = 2;
+    v.duration = 1;
+    v.decay = 1u << 29;
+    CHECK(ma5_hv_envelope(&v, release, 2) && !v.osc[0].phase);
+    ma5_hv_gain(&v, 32768, 32768, 32768, 16384, 0, 0, 0);
+    int32_t l = 1, r = 1;
+    ma5_hv_mix(&v, &l, &r);
+    CHECK(l == -1000 && r == -500 && v.osc[0].phase == 1);
+    ma5_hv_excitation(&v, -17);
+    CHECK(v.excitation == -2 && v.history[3] == -3);
+    CHECK(!ma5_hv_envelope(&v, release, 2) && v.stage == 1);
+    CHECK(!ma5_hv_envelope(&v, release, 2) && v.level == 8192);
+    CHECK(!ma5_hv_envelope(&v, release, 2) && !v.level && !v.stage);
+  }
   {
     ma5_fifo_command q[] = {
         {4, 192, 256, 0, 0, 0}, {4, 208, 244, 0, 0, 0},

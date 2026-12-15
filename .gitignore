@@ -75,3 +75,4 @@
 !/test_ma5_buses.py
 !/ma5_fifo.py
 !/test_ma5_fifo.py
+!/verify_ma5_hv.py
