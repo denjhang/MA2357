@@ -796,6 +796,7 @@ def script_frames(lib, path):
         if not size:
             raise ValueError('unsupported script probe')
         stream = out.raw[:size]
+        phase = 0
         pos = 0
         while pos < size:
             if stream[pos] >= 128:
@@ -806,14 +807,40 @@ def script_frames(lib, path):
                 continue
             if command != 0x90:
                 raise ValueError('unexpected phoneme event')
+            pitch, velocity = stream[pos+2:pos+4]
             duration = stream[pos+4]
             if duration >= 128:
                 pos += 1
                 duration = (duration & 127)*128 + stream[pos+4]
             token = stream[pos+8:pos+8+stream[pos+7]]
             for tick in range(duration):
-                yield token, tick, duration
+                curves = stream[pos+8+len(token):pos+6+stream[pos+5]]
+                yield token, tick, duration, pitch, velocity, phase, curves
+                phase += 1
             pos += 6 + stream[pos+5]
+
+
+def check_voice_controls(lib, cpu):
+    # HVD modulation selectors are independent of the speech banks.
+    level = unpack('<384b', cpu.mem_read(0x10123308, 384))
+    tuning = unpack('<384h', cpu.mem_read(0x10123488, 768))
+    body = bytearray(46)
+    voice = Formants()
+    for selector in range(256):
+        body[38:46] = bytes([selector])*8
+        group = (selector >> 6)*4
+        for phase in range(24):
+            if not lib.ma5_hv_profile(C.byref(voice), bytes(body), phase):
+                raise AssertionError('valid modulation selector rejected')
+            pm = tuning[(group + (selector & 3))*24 + phase] if selector & 4 else 0
+            am = level[(group + ((selector >> 3) & 3))*24 + phase] if selector & 32 else 0
+            if list(voice.pitch_mod) != [pm]*8 or list(voice.level_mod) != [am]*8:
+                raise AssertionError(('modulation', selector, phase, pm, am))
+    for wave in (15, 23, 31, 32):
+        body[27] = wave
+        if lib.ma5_hv_profile(C.byref(voice), bytes(body), 0):
+            raise AssertionError('reserved waveform accepted')
+    print('6144 modulation selector and phase combinations match')
 
 
 def check_bank_frames(lib, cpu):
@@ -823,6 +850,11 @@ def check_bank_frames(lib, cpu):
     path = Path(path)
     probe = os.environ.get('MA5_HV_PROBES')
     compiled = script_frames(lib, probe) if probe else None
+    if compiled:
+        data = Path(probe).read_bytes()
+        pos = data.index(b'HVD' + bytes([0])) + 8
+        body = data[pos+2:pos+48]
+        variation = (C.c_int16 * 128).from_buffer_copy(cpu.mem_read(0x10122fe0, 256))
     banks = {addr: speech_bank(cpu, addr) for addr in (0x10110470, 0x10119590)}
     rows = iter(path.with_name('rows.txt').read_text().splitlines())
     names = iter(path.with_name('phones.txt').read_text().splitlines())
@@ -841,9 +873,14 @@ def check_bank_frames(lib, cpu):
             fields = next(rows).split()
             if stamp != time or time != fields[0]:
                 raise AssertionError('unaligned speech trace')
+            if compiled is not None:
+                if len(body) != 46 or body[0] not in (0, 1):
+                    raise ValueError('expected Japanese HVD voice')
+                if int(address, 16) != (0x10110470, 0x10119590)[body[0]]:
+                    raise AssertionError('unexpected bank selection')
             bank = banks[int(address, 16)]
             if compiled is not None:
-                phones, tick, duration = next(compiled)
+                phones, tick, duration, pitch, velocity, phase, curves = next(compiled)
                 if (phones, tick, duration) != (bytes.fromhex(token), int(fields[2]), int(fields[5])):
                     raise AssertionError(('compiled timing or token', time, phones, tick, duration))
             else:
@@ -852,28 +889,37 @@ def check_bank_frames(lib, cpu):
             current, following = selected
             if not found or current != int(fields[7]) or (found == 2 and following != int(fields[8])):
                 raise AssertionError(('phoneme offset', time, phones))
-            if not tick:
+            if compiled is None and not tick:
                 cursor = (C.c_uint32 * 4)()
                 if not lib.ma5_hv_begin(cursor, bank[current:current+10],
                                         duration, int(fields[4]), link == (address, current)):
                     raise AssertionError(('start', time))
             link = (address, following)
             # Ignore both captured source rows and the recorded blend weight.
-            controls = Formants.from_buffer_copy(bytes.fromhex(data[0]) + bytes(4))
-            controls.row[:] = controls.adjacent[:] = bytes(26)
-            controls.blend = 0
-        elif pc == '100b0695':
+            if compiled is not None:
+                if phase == 0:
+                    speech = (C.c_uint32 * 7)()
+                controls = True
+                if not lib.ma5_hv_speak(speech, bank, len(bank), body, variation,
+                                        phones, len(phones), curves, len(curves),
+                                        tick, duration, pitch, velocity, frame):
+                    raise AssertionError(('speech frame rejected', stamp))
+            else:
+                controls = Formants.from_buffer_copy(bytes.fromhex(data[0]) + bytes(4))
+                controls.row[:] = controls.adjacent[:] = bytes(26)
+                controls.blend = 0
+        elif pc == '100b0695' and compiled is None:
             controls.fundamental = int(data[0])
         elif pc == '100c946e' and len(data[0]) > 2:
             raw = bytes.fromhex(data[0])
-            if controls is None or cursor is None or len(raw) not in (28, 36, 37):
+            if controls is None or (compiled is None and cursor is None) or len(raw) not in (28, 36, 37):
                 raise AssertionError(('missing speech input', stamp))
             other = bank[following:] if following else None
-            if not lib.ma5_hv_next_frame(cursor, C.byref(controls), bank[current:],
+            if compiled is None and not lib.ma5_hv_next_frame(cursor, C.byref(controls), bank[current:],
                                          len(bank)-current, other, len(other or b''), frame):
                 raise AssertionError(('frame rejected', stamp))
             if bytes(frame[8 if len(raw) == 28 else 0:]) != raw[:36]:
-                raise AssertionError(('bank frame mismatch', stamp, phones))
+                raise AssertionError(('bank frame mismatch', stamp, phones, bytes(frame).hex(),raw.hex()))
             count += 1
             controls = None
     if not count or controls is not None or next(rows, None) or next(names, None):
@@ -886,6 +932,7 @@ def check_commands(lib):
     f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
     cpu = f.cpu
     check_lookup(lib, cpu)
+    check_voice_controls(lib, cpu)
     check_bank_frames(lib, cpu)
     check_schedule(lib, cpu)
     check_formants(lib, cpu)

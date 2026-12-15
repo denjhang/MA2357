@@ -23,6 +23,18 @@ typedef struct {
   int32_t fundamental;
 } ma5_hv_formants;
 
+typedef struct {
+  uint32_t duration, tick, phase;
+  uint16_t root;
+  int16_t range;
+  uint8_t pitch, velocity, tail, noise, vibrato;
+} ma5_hv_note;
+
+int ma5_hv_profile(ma5_hv_formants *f, const uint8_t body[46], unsigned phase);
+int ma5_hv_controls(ma5_hv_formants *f, const uint8_t body[46],
+                    ma5_hv_note *note, const uint8_t *curves, size_t bytes,
+                    const int16_t variation[128]);
+
 /* Convert a selected speech row into a full register image. blend is
    0 for a single row, 4 for a 3:1 mix or 8 for a 7:1 mix. */
 int ma5_hv_frame(uint8_t frame[36], const ma5_hv_formants *f);
@@ -50,6 +62,23 @@ int ma5_hv_schedule(ma5_hv_cursor *c, const uint8_t header[10],
 int ma5_hv_next_frame(ma5_hv_cursor *cursor, ma5_hv_formants *controls,
                        const uint8_t *record, size_t bytes,
                        const uint8_t *next, size_t next_bytes, uint8_t frame[36]);
+
+typedef struct {
+  ma5_hv_cursor cursor;
+  uint32_t link, phase;
+  uint8_t vibrato;
+} ma5_hv_speech;
+
+/* One active tick of an already compiled phoneme event. The caller
+   supplies the selected bank, HVD voice body and local pitch variation
+   table. Reset state to zero at script start and pass tick=0 on each
+   new note. Failed reads leave the playback state unchanged. */
+int ma5_hv_speak(ma5_hv_speech *state, const uint8_t *bank, size_t size,
+                 const uint8_t body[46], const int16_t variation[128],
+                 const uint8_t *phones, size_t length,
+                 const uint8_t *curves, size_t bytes, unsigned tick,
+                 unsigned duration, uint8_t pitch, uint8_t velocity,
+                 uint8_t frame[36]);
 
 /* Each active oscillator references a caller-owned 1024-sample cycle. */
 typedef struct {

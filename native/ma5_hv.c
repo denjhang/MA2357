@@ -444,6 +444,128 @@ void ma5_hv_frequencies(uint8_t frame[36], const int32_t cents[9]) {
   }
 }
 
+/* The HVD selector precedes a 46-byte voice body. Pitch pairs in this
+   body are least-significant first, unlike the HVTD directory. */
+static int hv_little_pair(const uint8_t *p) {
+  return (p[0] & 127) | (p[1] & 127) << 7;
+}
+
+int ma5_hv_profile(ma5_hv_formants *f, const uint8_t body[46], unsigned phase) {
+  static const int cycles[] = {1, 2, 3, 6};
+  static const int depth[] = {40, 80, 160, 240};
+  f->bypass = body[37] == 0;
+  for (unsigned i = 0; i < 8; ++i) {
+    unsigned wave = body[27+i], mod = body[38+i];
+    if (wave > 31 || wave == 15 || wave == 23 || wave == 31 ||
+        (body[3+2*i] | body[4+2*i]) >= 128)
+      return 0;
+    f->waves[i] = (uint8_t)wave;
+    f->tune[i] = (int16_t)(hv_little_pair(body+3+2*i) - 8192);
+    int gain = body[19+i];
+    f->gain[i] = gain ? (int16_t)((gain-64) * 43688 / 32768) : INT16_MIN;
+    int t = (int)(phase % 24) * cycles[mod >> 6] % 24;
+    int tri = t < 6 ? t : t < 18 ? 12-t : t-24;
+    f->pitch_mod[i] = (int16_t)((mod & 4) ? tri * depth[mod & 3] : 0);
+    f->level_mod[i] = (int8_t)((mod & 32) ? tri * (1 + ((mod >> 3) & 3)) : 0);
+  }
+  return 1;
+}
+
+static unsigned hv_time(unsigned duration, unsigned pos) {
+  return (duration * pos * 258u) >> 15;
+}
+
+static int hv_event_curve(const uint8_t **data, size_t *bytes, unsigned width,
+                          unsigned duration, unsigned tick, int *value) {
+  if (!*bytes)
+    return 0;
+  const uint8_t *p = *data;
+  unsigned count = *p++;
+  if (!count || count > (*bytes - 1) / width)
+    return 0;
+  *bytes -= 1 + count * width;
+  *data = p + count * width;
+  unsigned start = 0;
+  int prev = 0;
+  for (unsigned i = 0; i < count; ++i, p += width) {
+    unsigned at = hv_time(duration, p[0]);
+    if (p[0] > 127 || p[1] > 127 || (width == 3 && p[2] > 127) ||
+        at < start || (!i && at))
+      return 0;
+    int v = width == 3 ? hv_little_pair(p+1) : ((int)p[1]-96)*4;
+    if (width == 2) {
+      v = (v + (v < 0 ? -1 : 1)) / 3;
+      if (p[1] == 1)
+        v = -126;
+      if (v < -127)
+        v = -127;
+    }
+    if (at > tick) {
+      *value = prev + (int)((int64_t)(v-prev) * (tick-start) / (at-start));
+      return 1;
+    }
+    start = at;
+    prev = v;
+  }
+  *value = prev;
+  return 1;
+}
+
+/* Curves start immediately after the phoneme name. tail is true when
+   the scheduler has run past the last row, before clamping the index. */
+int ma5_hv_controls(ma5_hv_formants *f, const uint8_t body[46],
+                    ma5_hv_note *note, const uint8_t *curves, size_t bytes,
+                    const int16_t variation[128]) {
+  static const int16_t vibrato[17] = {
+    0,36,67,89,99,96,79,52,18,-18,-52,-79,-96,-99,-89,-67,-36
+  };
+  if (!note->duration || note->duration > 16383 || note->tick >= note->duration ||
+      !ma5_hv_profile(f, body, note->phase))
+    return 0;
+  if (note->velocity > 127)
+    return 0;
+  f->attenuation = note->velocity ?
+      (uint8_t)(0.5 + (20.0 / 0.375) * log10(127.0 / note->velocity)) : 127;
+  int bend, gain;
+  if (!hv_event_curve(&curves, &bytes, 3, note->duration, note->tick, &bend) ||
+      !hv_event_curve(&curves, &bytes, 2, note->duration, note->tick, &gain) ||
+      !bytes || curves[0] != bytes-1)
+    return 0;
+  f->level0 = f->level1 = (int16_t)gain;
+  f->span = f->elapsed = 0;
+  int pitch = hv_little_pair(body+35);
+  if (pitch == 16383) {
+    if (note->pitch == 128)
+      pitch = note->root;
+    else if (note->pitch > 128) {
+      int octave = ((note->root >> 4) * 436) >> 15;
+      pitch = (octave > 7 ? 7 : octave)*1200 + ((int)note->pitch-188)*100;
+    } else
+      pitch = ((int)note->pitch-12)*100;
+    pitch += hv_little_pair(body+1) - 8192 + ma5_hv_bend(bend, note->range);
+    if (note->tail)
+      pitch += variation[note->tick & 127];
+    unsigned changes = 0;
+    while (changes < curves[0]) {
+      unsigned at = hv_time(note->duration, curves[1+changes]);
+      if (at > note->tick)
+        break;
+      ++changes;
+    }
+    /* Noise skips the fundamental stage, including its phase counter. */
+    if (!note->noise) {
+      if (changes & 1) {
+        pitch += vibrato[note->vibrato % 17];
+        note->vibrato = (uint8_t)((note->vibrato + 1) % 17);
+      } else {
+        note->vibrato = 0;
+      }
+    }
+  }
+  f->fundamental = pitch;
+  return 1;
+}
+
 static unsigned hv_pair(const uint8_t *p) {
   return ((unsigned)(p[0] & 127) << 7) | (p[1] & 127);
 }
@@ -618,6 +740,52 @@ int ma5_hv_next_frame(ma5_hv_cursor *cursor, ma5_hv_formants *controls,
   if (!ma5_hv_frame(frame, controls))
     return 0;
   *cursor = c;
+  return 1;
+}
+
+/* One active tick of an already compiled phoneme event. The caller
+   supplies the selected bank, HVD voice body and local pitch variation
+   table. Reset state to zero at script start and pass tick=0 on each
+   new note. Failed reads leave the playback state unchanged. */
+int ma5_hv_speak(ma5_hv_speech *state, const uint8_t *bank, size_t size,
+                 const uint8_t body[46], const int16_t variation[128],
+                 const uint8_t *phones, size_t length,
+                 const uint8_t *curves, size_t bytes, unsigned tick,
+                 unsigned duration, uint8_t pitch, uint8_t velocity,
+                 uint8_t frame[36]) {
+  ma5_hv_speech next = *state;
+  uint32_t offsets[2];
+  if (!duration || duration > 16383 || tick >= duration ||
+      !ma5_hv_lookup(bank, size, phones, length, offsets))
+    return 0;
+  const uint8_t *record = bank + offsets[0];
+  const uint8_t *other = offsets[1] ? bank + offsets[1] : NULL;
+  if (!tick) {
+    unsigned period = hv_pair(bank + 12);
+    if (!period || !ma5_hv_begin(&next.cursor, record, duration,
+                                 period < 20 ? 20 / period : 1,
+                                 next.link == offsets[0]))
+      return 0;
+    next.vibrato = 0;
+  }
+  if (next.cursor.tick != tick || next.cursor.duration != duration)
+    return 0;
+  ma5_hv_cursor probe = next.cursor;
+  ma5_hv_selection selected;
+  if (!ma5_hv_schedule(&probe, record, other, &selected))
+    return 0;
+  ma5_hv_note note = {duration, tick, next.phase, (uint16_t)hv_pair(bank+16),
+                      1200, pitch, velocity, next.cursor.row >= hv_pair(record+2),
+                      hv_pair(record + 10 + 26*selected.row) == 16383, next.vibrato};
+  ma5_hv_formants controls = {0};
+  if (!ma5_hv_controls(&controls, body, &note, curves, bytes, variation) ||
+      !ma5_hv_next_frame(&next.cursor, &controls, record, size-offsets[0],
+                         other, other ? size-offsets[1] : 0, frame))
+    return 0;
+  next.link = offsets[1];
+  next.vibrato = note.vibrato;
+  next.phase = (next.phase + 1) % 24;
+  *state = next;
   return 1;
 }
 
