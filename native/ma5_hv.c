@@ -495,6 +495,60 @@ int ma5_hv_frame(uint8_t frame[36], const ma5_hv_formants *f) {
   return 1;
 }
 
+static unsigned hv_offset(const uint8_t *p) {
+  return (hv_pair(p) << 14) | hv_pair(p + 2);
+}
+
+/* SMW5 af220 and af910. Directory offsets are relative to HVTD, not
+   the end of the directory. The longer match wins (e.g. Si before S). */
+unsigned ma5_hv_lookup(const uint8_t *bank, size_t bytes, const uint8_t *phones,
+                       size_t length, uint32_t offsets[2]) {
+  offsets[0] = offsets[1] = 0;
+  if (!bank || !phones || bytes < 24 || memcmp(bank, "HVTD", 4) ||
+      hv_offset(bank + 4) != bytes - 8 || hv_pair(bank + 8) != 1 ||
+      hv_pair(bank + 10) != 0)
+    return 0;
+  unsigned groups = hv_pair(bank + 18), names = hv_pair(bank + 20);
+  unsigned first = 24 + 5 * groups, end = first + 14 * names;
+  if (!groups || !names || !hv_pair(bank + 22) || end > bytes)
+    return 0;
+  unsigned found = 0;
+  while (length && found < 2) {
+    unsigned start = 0;
+    for (unsigned i = 24; i < first; i += 5) {
+      if (bank[i] == *phones) {
+        start = hv_offset(bank + i + 1);
+        break;
+      }
+    }
+    if (!start)
+      break;
+    if (start < first || start >= end || (start - first) % 14)
+      return 0;
+    unsigned longest = 0, record = 0;
+    for (unsigned i = start; i < end && bank[i] == *phones; i += 14) {
+      unsigned n = 0;
+      while (n < 10 && bank[i+n])
+        ++n;
+      if (n > longest && n <= length && !memcmp(bank + i, phones, n)) {
+        longest = n;
+        record = hv_offset(bank + i + 10);
+      }
+    }
+    if (!longest)
+      break;
+    if (record < end || record > bytes - 10 ||
+        hv_pair(bank + record + 2) > (bytes - record - 10) / 26) {
+      offsets[0] = 0;
+      return 0;
+    }
+    offsets[found++] = record;
+    phones += longest;
+    length -= longest;
+  }
+  return found;
+}
+
 /* The source record begins with five 14-bit pairs, followed by 26-byte
    rows. Keep the unbounded cursor separate from the clamped read index. */
 int ma5_hv_begin(ma5_hv_cursor *c, const uint8_t header[10],

@@ -734,9 +734,159 @@ def check_schedule(lib, cpu):
     print(checked, 'consecutive row positions and blend weights match')
 
 
+def speech_bank(cpu, address):
+    data = bytes(cpu.mem_read(address, 24))
+    size = 8 + sum((v & 127) << shift for v, shift in zip(data[4:8], (21, 14, 7, 0)))
+    if data[:4] != b'HVTD' or size not in (37148, 37798):
+        raise ValueError('unexpected Japanese speech bank')
+    return bytes(cpu.mem_read(address, size))
+
+
+def check_lookup(lib, cpu):
+    lib.ma5_hv_lookup.argtypes = [C.c_char_p, C.c_size_t, C.c_char_p, C.c_size_t,
+                                  C.POINTER(C.c_uint32)]
+    w = cpu.mem_write
+    offsets = (C.c_uint32 * 2)()
+    tests = 0
+    for address in (0x10110470, 0x10119590):
+        bank = speech_bank(cpu, address)
+        w(0x101c8804, pack('<I', f.S))
+        w(f.S, pack('<I8xI2xH4xI', address, len(bank), 22, 2220))
+        names = [bank[i:i+10].split(b'\0')[0] for i in range(134, 2220, 14)]
+        for name in names:
+            for token in (name, name + b'a', name + b'N\\'):
+                w(0x101c871c, bytes([len(token)]) + token)
+                w(0x101c8714, bytes(8))
+                w(f.SP, pack('<I', f.STOP))
+                cpu.reg_write(reg.UC_X86_REG_ESP, f.SP)
+                cpu.emu_start(0x100af910, 0x100af9df, count=5000)
+                if cpu.reg_read(reg.UC_X86_REG_EIP) != 0x100af9df:
+                    raise AssertionError('lookup did not finish')
+                expected = unpack('<II', cpu.mem_read(0x101c8714, 8))
+                count = lib.ma5_hv_lookup(bank, len(bank), token, len(token), offsets)
+                if not count or tuple(offsets) != expected:
+                    raise AssertionError((hex(address), token, expected, list(offsets)))
+                tests += 1
+        for size in (0, 23, 24, 2219, len(bank)-1):
+            if lib.ma5_hv_lookup(bank, size, b'a', 1, offsets):
+                raise AssertionError('truncated bank accepted')
+        for pos in (25, 144):
+            invalid = bytearray(bank)
+            invalid[pos:pos+4] = bytes([127])*4
+            if lib.ma5_hv_lookup(bytes(invalid), len(bank), names[0], len(names[0]), offsets):
+                raise AssertionError('out-of-bounds bank reference accepted')
+    print(tests, 'SMW5 phoneme lookups match across both Japanese banks')
+
+
+def script_frames(lib, path):
+    # Private isolated probes trigger one numbered Msc script at a time.
+    import re
+    data = Path(path).read_bytes()
+    chunks = []
+    for match in re.finditer(rb'Msc[\x00-\x7f]', data):
+        pos = match.end()
+        raw = data[pos+4:pos+4+int.from_bytes(data[pos:pos+4], 'big')]
+        if raw.startswith(b'HV#J'):
+            chunks.append(raw)
+    if not chunks:
+        raise ValueError('no Japanese script probes')
+    for raw in chunks:
+        out = C.create_string_buffer(4096)
+        size = lib.ma5_hv_script(raw, len(raw), out, len(out), None)
+        if not size:
+            raise ValueError('unsupported script probe')
+        stream = out.raw[:size]
+        pos = 0
+        while pos < size:
+            if stream[pos] >= 128:
+                pos += 1
+            command = stream[pos+1]
+            if command in (0xb0, 0xff):
+                pos += 4 if command == 0xb0 else 3
+                continue
+            if command != 0x90:
+                raise ValueError('unexpected phoneme event')
+            duration = stream[pos+4]
+            if duration >= 128:
+                pos += 1
+                duration = (duration & 127)*128 + stream[pos+4]
+            token = stream[pos+8:pos+8+stream[pos+7]]
+            for tick in range(duration):
+                yield token, tick, duration
+            pos += 6 + stream[pos+5]
+
+
+def check_bank_frames(lib, cpu):
+    path = os.environ.get('MA5_HV_PITCH_TRACE')
+    if not path or not Path(path).with_name('phones.txt').exists():
+        return
+    path = Path(path)
+    probe = os.environ.get('MA5_HV_PROBES')
+    compiled = script_frames(lib, probe) if probe else None
+    banks = {addr: speech_bank(cpu, addr) for addr in (0x10110470, 0x10119590)}
+    rows = iter(path.with_name('rows.txt').read_text().splitlines())
+    names = iter(path.with_name('phones.txt').read_text().splitlines())
+    selected = (C.c_uint32 * 2)()
+    frame = (C.c_uint8 * 36)()
+    cursor = None
+    controls = None
+    link = None
+    count = 0
+    for line in path.read_text().splitlines():
+        stamp, pc, *data = line.split()
+        if pc == '100b0192':
+            if controls is not None:
+                raise AssertionError('overlapping speech rows')
+            time, address, token = next(names).split()
+            fields = next(rows).split()
+            if stamp != time or time != fields[0]:
+                raise AssertionError('unaligned speech trace')
+            bank = banks[int(address, 16)]
+            if compiled is not None:
+                phones, tick, duration = next(compiled)
+                if (phones, tick, duration) != (bytes.fromhex(token), int(fields[2]), int(fields[5])):
+                    raise AssertionError(('compiled timing or token', time, phones, tick, duration))
+            else:
+                phones, tick, duration = bytes.fromhex(token), int(fields[2]), int(fields[5])
+            found = lib.ma5_hv_lookup(bank, len(bank), phones, len(phones), selected)
+            current, following = selected
+            if not found or current != int(fields[7]) or (found == 2 and following != int(fields[8])):
+                raise AssertionError(('phoneme offset', time, phones))
+            if not tick:
+                cursor = (C.c_uint32 * 4)()
+                if not lib.ma5_hv_begin(cursor, bank[current:current+10],
+                                        duration, int(fields[4]), link == (address, current)):
+                    raise AssertionError(('start', time))
+            link = (address, following)
+            # Ignore both captured source rows and the recorded blend weight.
+            controls = Formants.from_buffer_copy(bytes.fromhex(data[0]) + bytes(4))
+            controls.row[:] = controls.adjacent[:] = bytes(26)
+            controls.blend = 0
+        elif pc == '100b0695':
+            controls.fundamental = int(data[0])
+        elif pc == '100c946e' and len(data[0]) > 2:
+            raw = bytes.fromhex(data[0])
+            if controls is None or cursor is None or len(raw) not in (28, 36, 37):
+                raise AssertionError(('missing speech input', stamp))
+            other = bank[following:] if following else None
+            if not lib.ma5_hv_next_frame(cursor, C.byref(controls), bank[current:],
+                                         len(bank)-current, other, len(other or b''), frame):
+                raise AssertionError(('frame rejected', stamp))
+            if bytes(frame[8 if len(raw) == 28 else 0:]) != raw[:36]:
+                raise AssertionError(('bank frame mismatch', stamp, phones))
+            count += 1
+            controls = None
+    if not count or controls is not None or next(rows, None) or next(names, None):
+        raise AssertionError('bank frame trace incomplete')
+    print(count, 'register updates match from local banks and',
+          'compiled script probes' if compiled is not None else 'captured phoneme names')
+
+
 def check_commands(lib):
     f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
     cpu = f.cpu
+    check_lookup(lib, cpu)
+    check_bank_frames(lib, cpu)
     check_schedule(lib, cpu)
     check_formants(lib, cpu)
     check_frequencies(lib, cpu)

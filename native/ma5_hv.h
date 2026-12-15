@@ -35,6 +35,12 @@ typedef struct {
   uint32_t row, adjacent, blend;
 } ma5_hv_selection;
 
+/* Resolve up to two consecutive phonemes in a caller-owned Japanese HVTD
+   bank. Each nonzero offset points to a 10-byte header and its 26-byte rows.
+   A missing first token returns zero. An unmatched suffix ends the match. */
+unsigned ma5_hv_lookup(const uint8_t *bank, size_t bytes, const uint8_t *phones,
+                       size_t length, uint32_t offsets[2]);
+
 /* Set row to the initial source position, stride to the source increment
    and duration to the number of active control ticks. next may be NULL. */
 int ma5_hv_begin(ma5_hv_cursor *c, const uint8_t header[10],

@@ -112,6 +112,13 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
         if(base && uc_mem_read(uc,base-10,header,10)) abort();
         if(entries==2 && offset[1] && uc_mem_read(uc,bank+offset[1],next,10)) abort();
         if(a==0x100affb2){
+            static FILE *phones;
+            uint8_t text[256];
+            if(!phones) phones=fopen("phones.txt","w");
+            if(!phones || uc_mem_read(uc,0x101c871c,text,sizeof text)) abort();
+            fprintf(phones,"%u %x ",captured[1],bank);
+            for(unsigned i=1;i<=text[0];i++) fprintf(phones,"%02x",text[i]);
+            fputc('\n',phones);
             fprintf(r,"%u %u %u %u %u %u %u %u %u ",captured[1],state[0],state[1],
                     state[2],state[3],length,entries,offset[0],offset[1]);
             for(unsigned i=0;i<10;i++) fprintf(r,"%02x",header[i]);
