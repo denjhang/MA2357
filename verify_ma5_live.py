@@ -10,6 +10,8 @@ import wave
 
 # Input SHA-256 -> frame count and host PCM SHA-256, excluding capture padding.
 BASELINES = {
+    '880fb2743fd4dc3f88b80eb6b11183037e2e7a83ddd53719e38e2e3d617576ed':
+        (4031520, 'ab507d12cf66edea4245197dc80aa8eb7698b046ef0b7d42c92883fb685d304d'),
     'fca5236cd8f13cf53595fed733d4baf48d302c25f6088792b19cce287e0a3747':
         (3845136, 'a3ac3cc72e1b834eef071adb6c67d90089119f04a08cac88d0db894b5520b493'),
     'd7d96988fd35fe93ca894c63b88c4d9b0be2a772739677609b4eae4858d439bc':
@@ -29,7 +31,7 @@ BASELINES = {
     'cfae0521b87ecba9b496d751f6877d762747d16a4b6028ab7095348ca5b6756b':
         (3797328, 'dbbb7f57f303f8b1d2172834a2b7c7b05ac7c9ccfa55df4c5118f06460b68658'),
     'dcc5e733e5b73d604012311ec45f8737eaff26a3182980b86be579d92f3a38f2':
-        (433104, '7e44da561ef74f0d6f474b22892f7aa15e10c2a63822b4d13b73ccbdc9c2c3bc'),
+        (440784, '7547ebc51b7ff0c67aaeef28c96adc2895303cb90077b87dade9116279f0534b'),
     '36a766f2d2e075d647237a5992c1a8d055f1cb503faf0510f85a39bffe866ba9':
         (433104, '3dff3e86fe2d731ef2301c4d5d8065ad824d1ba474840a322bd3772b22a5fba3'),
     '82c5aba4908901b971db103608606e8c1e917c6fe652a284a54f69989fceec2c':
@@ -110,6 +112,8 @@ def verify(renderer, banks, directory, prefix):
         if (size // 4, sha256(host[:size]).hexdigest()) != baseline:
             raise AssertionError('model length or captured host PCM changed')
     for label, expected in [('mixer', post), ('host', host)]:
+        if not prefix and any(expected[size:]):
+            raise AssertionError(f'{directory}: {label} has audio beyond model end at {size//4}')
         if model[:size] != expected[:size]:
             first = next(i for i in range(size) if model[i] != expected[i])
             raise AssertionError(f'{directory}: {label} differs at frame {first//4}')

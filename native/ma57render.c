@@ -1871,6 +1871,23 @@ static int render(int argc, char **argv, int check) {
   else
 #endif
     rc = ma_score_file(data, size, &info, event, &p, NULL);
+  /* A final speech script can outlive the score (K-profile probe).
+     Preserve explicit stop markers. Service the last mute block too. */
+  uint64_t score_end = event_frame(&p, info.ms);
+  if (!rc && p.hv_enabled && p.hv_due && p.frame == score_end &&
+      p.limit == score_end) {
+    while (p.hv_due && !rc) {
+      p.limit = p.frame + 48;
+      rc = run(&p, p.limit);
+    }
+    if (p.out && !rc) {
+      if (fseek(p.out, 0, SEEK_SET))
+        rc = 1;
+      else
+        header(p.out, (unsigned)(p.limit - p.first));
+    }
+    score_end = p.limit;
+  }
 #ifdef MA5_TRACE_BUSES
   if (p.bus_out && fclose(p.bus_out))
     rc = 1;
@@ -1905,7 +1922,7 @@ static int render(int argc, char **argv, int check) {
   int silent_score = p.reference_mode && p.model == 5 && p.limit > p.first &&
                      (p.fm_notes || p.wt_notes || p.triggers) &&
                      !p.skipped && !p.unknown;
-  if (rc || (!p.peak && !silent_score) || p.frame != event_frame(&p, info.ms)) {
+  if (rc || (!p.peak && !silent_score) || p.frame != score_end) {
     if (!check)
       remove(argv[2]);
     return 1;

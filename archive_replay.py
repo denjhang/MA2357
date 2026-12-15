@@ -27,8 +27,11 @@ def check(row, source, renderer, live):
             raise ValueError("WAV mismatch")
         if live:
             command = [sys.executable, "score_oracle.py", *opts, src, str(work / "ref")]
-            subprocess.run(command + ([wav, state] if full else []), cwd=ROOT, check=True,
-                           stdout=subprocess.DEVNULL, timeout=600)
+            result = subprocess.run(command + ([wav, state] if full else []), cwd=ROOT,
+                                    stdout=subprocess.PIPE, timeout=600)
+            if result.returncode:
+                sys.stderr.buffer.write(result.stdout[-4096:])
+                result.check_returncode()
             subprocess.run([sys.executable, "compare_score.py", work / "refscore_commands.txt",
                             log, *opts], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
