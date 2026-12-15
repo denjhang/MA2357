@@ -178,7 +178,8 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
      emits the new origin at the same timestamp. */
   if (shape->reset) {
     bend = 8192;
-    level = 96;
+    if (shape->reset == 1)
+      level = 96;
     if (shape->initial_bend != bend)
       hv_point(pitch, 3, 0, bend);
     if (shape->initial_gain != level)
@@ -223,6 +224,20 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
   return a + b + c;
 }
 
+static int hv_range_event(uint8_t *out, size_t cap, size_t *used,
+                          unsigned delay, unsigned semitones) {
+  if (delay > 127 || cap - *used < 4)
+    return 0;
+  if (out) {
+    out[*used] = (uint8_t)delay;
+    out[*used+1] = 0xb0;
+    out[*used+2] = 0x14;
+    out[*used+3] = (uint8_t)semitones;
+  }
+  *used += 4;
+  return 1;
+}
+
 static int hv_record(uint8_t *out, size_t cap, size_t *used, unsigned delay,
                      unsigned pitch, unsigned level, unsigned duration,
                      const char *phones, const char *link, const hv_contour *shape) {
@@ -265,15 +280,8 @@ static int hv_record(uint8_t *out, size_t cap, size_t *used, unsigned delay,
     if (!shape->parts[i].control)
       continue;
     unsigned at = shape->parts[i-1].end;
-    if (at - last > 127 || cap - *used < 4)
+    if (!hv_range_event(out, cap, used, at - last, shape->parts[i].control))
       return 0;
-    if (out) {
-      out[*used] = (uint8_t)(at - last);
-      out[*used+1] = 0xb0;
-      out[*used+2] = 0x14;
-      out[*used+3] = (uint8_t)shape->parts[i].control;
-    }
-    *used += 4;
     last = at;
   }
   return 1;
@@ -303,10 +311,11 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   int pitch_dir = 0, gain_dir = 0;
   for (size_t i = first; i < n;) {
     unsigned c = s[i];
-    if (c == '&') {
-      reset = 1;
+    if (c == '&' || c == '/') {
+      reset = c == '&' ? 1 : 2;
       bend = 8192;
-      gain = 96;
+      if (c == '&')
+        gain = 96;
       pitch_dir = gain_dir = 0;
       ++i;
       continue;
@@ -320,7 +329,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     if (c == 'S' && n-i >= 3 && s[i+1] >= '0' && s[i+1] <= '9' &&
         s[i+2] >= '0' && s[i+2] <= '9') {
       speed = 10 * (s[i+1]-'0') + s[i+2]-'0';
-      if (speed < 25 || speed > 70)
+      if (speed < 25)
         return 0;
       i += 3;
     } else if (c == '^' || c == '_' || c == '$' || c == '\'') {
@@ -362,10 +371,12 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       control = levels[s[i+1]-'1'];
       control_gap = gap;
       i += 2;
-    } else if (c >= 'A' && c <= 'G' && n-i >= 2 &&
-               (s[i+1] >= '1' && s[i+1] <= '3')) {
-      pitch = 176 + note[c-'A'] + 12 * (s[i+1]-'1');
-      i += 2;
+    } else if (c >= 'A' && c <= 'G' && n-i >= 2) {
+      unsigned sharp = s[i+1] == '#';
+      i += 1 + sharp;
+      if (i == n || s[i] < '1' || s[i] > '3')
+        return 0;
+      pitch = 176 + note[c-'A'] + sharp + 12 * (s[i++]-'1');
     } else if (c == 'V' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
       level = volume[s[i+1]-'1'];
       i += 2;
@@ -394,13 +405,21 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       last_gain = gain;
       pitch_dir = gain_dir = 0;
       i += c == '-' ? 1 : 2;
-    } else if ((c == '.' || c == ',') && duration && !control && i+1 < n) {
-      unsigned pause = duration + gap + (c == '.' ? 2 : 1) * (speed < 60 ? 60-speed : 1);
-      if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "", &shape) ||
+    } else if ((c == '.' || c == ',') && i+1 < n && (!control || !duration)) {
+      unsigned pause = duration + gap + (speed < 60 ? (c == '.' ? 2 : 1) * (60-speed) : 1);
+      if (control) {
+        if (!hv_range_event(out, cap, &used, control_gap, control))
+          return 0;
+        shape.last_control = control_gap;
+        control = 0;
+      }
+      if ((duration && !hv_record(out, cap, &used, delay, prev_pitch, prev_level,
+                                  duration, prev, "", &shape)) ||
           !hv_record(out, cap, &used, pause - shape.last_control, 0, 0, 0, "", "", NULL))
         return 0;
       total += pause;
       duration = gap = 0;
+      reset = 0;
       to = bend = 8192;
       gain = last_gain = 96;
       pitch_dir = gain_dir = 0;
@@ -423,15 +442,8 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       delay -= shape.last_control;
       if (control) {
         unsigned after = gap - control_gap;
-        if (delay - after > 127 || cap - used < 4)
+        if (!hv_range_event(out, cap, &used, delay - after, control))
           return 0;
-        if (out) {
-          out[used] = (uint8_t)(delay - after);
-          out[used+1] = 0xb0;
-          out[used+2] = 0x14;
-          out[used+3] = (uint8_t)control;
-        }
-        used += 4;
         control = 0;
         delay = after;
       }
