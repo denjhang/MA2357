@@ -21,6 +21,18 @@
   } while (0)
 int main(void) {
   {
+    /* B3 at S57 occupies one tick for this vowel. */
+    const uint8_t script[] = "HV#Jx0\r\ns57b3^5\x82\xa0";
+    const uint8_t expected[] = {
+        0, 0x90, 211, 89, 1, 16, 0, 1, 'a', 2, 0, 0, 64, 127, 44, 91,
+        2, 0, 96, 127, 96, 0, 1, 255, 0};
+    uint8_t out[sizeof expected];
+    unsigned ticks = 0;
+    CHECK(ma5_hv_script(script, sizeof script - 1, out, sizeof out, &ticks) == sizeof out);
+    CHECK(ticks == 1 && !memcmp(out, expected, sizeof out));
+    CHECK(!ma5_hv_script(script, sizeof script - 1, out, sizeof out - 1, NULL));
+  }
+  {
     ma5_hv_port h;
     ma5_hv_port_init(&h);
     CHECK(!ma5_hv_write(&h, 499, 0) && !ma5_hv_write(&h, 537, 0));

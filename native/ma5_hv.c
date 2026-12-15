@@ -109,6 +109,7 @@ static const hv_syllable syllables[] = {
   {0xd3, 0xa1, 11, "p\\'i"},
   {0xd3, 0xa5, 11, "p\\e"},
   {0xd3, 0xa7, 11, "p\\o"},
+  {0xa4, 0xa1,  9, "wi"},
   {0xa4, 0xa5,  8, "we"},
   {0xc6, 0xa3,  8, "tM"},
   {0xb7, 0xa1, 12, "si"},
@@ -137,11 +138,12 @@ static const hv_syllable *hv_lookup(const uint8_t *s, size_t n) {
 typedef struct {
   unsigned end, gain, control, slur;
   int bend;
+  unsigned linear_down;
 } hv_segment;
 
 typedef struct {
   hv_segment parts[48];
-  unsigned count, initial_gain, last_control;
+  unsigned count, initial_gain, last_control, reset;
   int initial_bend;
 } hv_contour;
 
@@ -169,13 +171,21 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
   unsigned last_pitch = 0, last_gain = 0, slur = 0;
   hv_point(pitch, 3, 0, bend);
   hv_point(gain, 2, 0, level);
+  /* An ampersand preserves the previous endpoints on the wire, then
+     emits the new origin at the same timestamp. */
+  if (shape->reset) {
+    bend = 8192;
+    level = 96;
+    hv_point(pitch, 3, 0, bend);
+    hv_point(gain, 2, 0, level);
+  }
   for (unsigned i = 0; i < shape->count; ++i) {
     const hv_segment *part = shape->parts + i;
     unsigned span = part->end - start, pos = start * 127 / duration;
     if (bend != part->bend) {
       if (start != last_pitch && !hv_point(pitch, 3, pos, bend))
         return 0;
-      unsigned fraction = part->bend < bend ? 20 : 127;
+      unsigned fraction = part->bend < bend && !part->linear_down ? 20 : 127;
       if (!hv_point(pitch, 3, (start * 127 + fraction * span) / duration, part->bend))
         return 0;
       last_pitch = fraction == 127 ? part->end : 0;
@@ -275,22 +285,40 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   hv_contour shape = {0};
   size_t used = 0;
   const char *prev = "";
-  if (!s || n < 7 || memcmp(s, "HV#JX", 5) || (s[5] < '0' || s[5] > '9'))
+  if (!s || n < 7 || memcmp(s, "HV#J", 4) || (s[4] != 'X' && s[4] != 'x') ||
+      (s[5] < '0' || s[5] > '9'))
     return 0;
   if (!out)
     cap = SIZE_MAX;
   size_t first = 6;
   if (s[first] >= '0' && s[first] <= '9')
     ++first;
+  unsigned linear_down = 0, reset = 0;
+  int pitch_dir = 0, gain_dir = 0;
   for (size_t i = first; i < n;) {
     unsigned c = s[i];
+    if (c == '&') {
+      reset = 1;
+      bend = 8192;
+      gain = 96;
+      pitch_dir = gain_dir = 0;
+      ++i;
+      continue;
+    }
+    if (c == '\r' || c == '\n') {
+      ++i;
+      continue;
+    }
+    if (c >= 'a' && c <= 'z')
+      c -= 'a' - 'A';
     if (c == 'S' && n-i >= 3 && s[i+1] >= '0' && s[i+1] <= '9' &&
         s[i+2] >= '0' && s[i+2] <= '9') {
       speed = 10 * (s[i+1]-'0') + s[i+2]-'0';
-      if (speed < 25 || speed > 58)
+      if (speed < 25 || speed > 70)
         return 0;
       i += 3;
-    } else if (c == '^' || c == '_') {
+    } else if (c == '^' || c == '_' || c == '$') {
+      linear_down = c == '$';
       unsigned count = 1;
       ++i;
       if (i < n && s[i] >= '1' && s[i] <= '9')
@@ -299,12 +327,24 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         count = 10 * count + s[i++] - '0';
       if (bend < -1000000 || bend > 1000000)
         return 0;
+      if (pitch_dir && pitch_dir != (int)c && (linear_down || pitch_dir == '$'))
+        bend = to;
+      pitch_dir = (int)c;
       bend += (c == '^' ? 700 : -700) * (int)count;
     } else if (c == '<' || c == '>') {
-      gain = c == '<' ? gain + 1 : gain - 1;
+      ++i;
+      unsigned count = 1;
+      if (i < n && s[i] >= '1' && s[i] <= '9') {
+        count = s[i++] - '0';
+        if (i < n && s[i] >= '0' && s[i] <= '9')
+          count = count * 10 + s[i++] - '0';
+      }
+      if (gain_dir && gain_dir != (int)c)
+        gain = last_gain;
+      gain_dir = (int)c;
+      gain = c == '<' ? gain + count : gain - count;
       if (gain > 127)
         return 0;
-      ++i;
     } else if (c == 'L' && n-i >= 2 && (s[i+1] == '0' || s[i+1] == '1')) {
       i += 2;
     } else if (c == 'W' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
@@ -314,14 +354,14 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       control = levels[s[i+1]-'1'];
       i += 2;
     } else if (c >= 'A' && c <= 'G' && n-i >= 2 &&
-               (s[i+1] == '1' || s[i+1] == '2')) {
+               (s[i+1] >= '1' && s[i+1] <= '3')) {
       pitch = 176 + note[c-'A'] + 12 * (s[i+1]-'1');
       i += 2;
     } else if (c == 'V' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
       level = volume[s[i+1]-'1'];
       i += 2;
     } else if (c == ' ' || (n-i >= 2 && c == 0x82 && s[i+1] == 0xc1)) {
-      gap += c == ' ' ? 60 - speed : speed < 56 ? 56 - speed : 1;
+      gap += c == ' ' ? (speed < 60 ? 60 - speed : 1) : speed < 56 ? 56 - speed : 1;
       if (gap > 127)
         return 0;
       i += c == ' ' ? 1 : 2;
@@ -333,13 +373,14 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         shape.last_control = duration;
       duration += base > speed ? base - speed : 1;
       shape.parts[shape.count++] = (hv_segment){duration, gain, control,
-                                                c == 0x81 && s[i+1] == 0x60, bend};
+                                                c == 0x81 && s[i+1] == 0x60, bend, linear_down};
       control = 0;
       to = bend;
       last_gain = gain;
+      pitch_dir = gain_dir = 0;
       i += c == '-' ? 1 : 2;
     } else if ((c == '.' || c == ',') && duration && !control && i+1 < n) {
-      unsigned pause = duration + gap + (c == '.' ? 2 : 1) * (60-speed);
+      unsigned pause = duration + gap + (c == '.' ? 2 : 1) * (speed < 60 ? 60-speed : 1);
       if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "", &shape) ||
           !hv_record(out, cap, &used, pause - shape.last_control, 0, 0, 0, "", "", NULL))
         return 0;
@@ -347,6 +388,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       duration = gap = 0;
       to = bend = 8192;
       gain = last_gain = 96;
+      pitch_dir = gain_dir = 0;
       shape.last_control = 0;
       ++i;
     } else {
@@ -378,14 +420,17 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         control = delay = 0;
       }
       shape.count = 1;
+      shape.reset = reset;
+      reset = 0;
       shape.initial_bend = to;
       shape.initial_gain = last_gain;
       shape.last_control = 0;
       to = bend;
       last_gain = gain;
+      pitch_dir = gain_dir = 0;
       base = v->ticks + 50;
       duration = base > speed ? base - speed : 1;
-      shape.parts[0] = (hv_segment){duration, gain, 0, 0, bend};
+      shape.parts[0] = (hv_segment){duration, gain, 0, 0, bend, linear_down};
       prev = v->phones;
       prev_pitch = pitch;
       prev_level = level;
