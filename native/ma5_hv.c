@@ -444,6 +444,57 @@ void ma5_hv_frequencies(uint8_t frame[36], const int32_t cents[9]) {
   }
 }
 
+static unsigned hv_pair(const uint8_t *p) {
+  return ((unsigned)(p[0] & 127) << 7) | (p[1] & 127);
+}
+
+/* SMW5 b0192. Source levels are attenuation, so a positive gain
+   reduces the encoded value. The silence marker precedes modulation. */
+int ma5_hv_frame(uint8_t frame[36], const ma5_hv_formants *f) {
+  unsigned mix = f->blend;
+  if (mix && mix != 4 && mix != 8)
+    return 0;
+  int gain = f->level0;
+  if (f->span) {
+    if (f->elapsed > f->span)
+      return 0;
+    gain += (int)((int64_t)(f->level1 - gain) * f->elapsed / f->span);
+  }
+  gain = (gain > 42 ? 42 : gain < -128 ? -128 : gain) - f->attenuation;
+  if (f->bypass)
+    gain = 0;
+  if (f->attenuation == 127)
+    gain = -128;
+  int noise = hv_pair(f->row) == 16383;
+  int32_t cents[9];
+  for (unsigned i = 0; i < 8; ++i) {
+    unsigned pos = 2 + 3*i;
+    int level = f->row[pos];
+    unsigned freq = hv_pair(f->row + pos + 1);
+    if (mix) {
+      level = (int)(((mix - 1) * level + f->adjacent[pos]) / mix);
+      if (!noise)
+        freq = ((mix - 1) * freq + hv_pair(f->adjacent + pos + 1)) / mix;
+    }
+    if (gain <= -128 || f->gain[i] == INT16_MIN)
+      level = 127;
+    else if (level != 127)
+      level += 8 * noise - gain - f->gain[i] + f->level_mod[i];
+    frame[i] = f->waves[i] | ((i & 1) << 5);
+    frame[8 + 3*i] = (uint8_t)(level < 0 ? 0 : level > 127 ? 127 : level);
+    cents[i] = (int32_t)freq + f->tune[i] + f->pitch_mod[i];
+  }
+  cents[8] = noise ? 0 : f->fundamental;
+  ma5_hv_frequencies(frame, cents);
+  frame[32] = 0;
+  frame[35] = noise ? 4 : 0;
+  if (noise) {
+    frame[33] = 64;
+    frame[34] = 0;
+  }
+  return 1;
+}
+
 /* SMW5 c946e. A partial update retains the previous waveform selectors. */
 unsigned ma5_hv_command(uint8_t out[39], const uint8_t *frame, unsigned size,
                         uint8_t indicators, uint8_t channel) {

@@ -501,10 +501,15 @@ def check_frequencies(lib, cpu):
     if not trace:
         return
     pitches = []
-    count = 0
+    row = None
+    count = complete = noise = 0
     for line in Path(trace).read_text().splitlines():
         tick, pc, *data = line.split()
-        if pc == '100b0435' or pc == '100b0695':
+        if pc == '100b0192':
+            if row is not None or len(data[0]) != 264:
+                raise AssertionError(('invalid formant record', tick))
+            row = Formants.from_buffer_copy(bytes.fromhex(data[0]) + bytes(4))
+        elif pc == '100b0435' or pc == '100b0695':
             pitches.append(int(data[0]))
         elif pc == '100b05a1':
             base, bend, depth, shift, offset = map(int, data)
@@ -515,26 +520,106 @@ def check_frequencies(lib, cpu):
             raw = bytes.fromhex(data[0])
             if len(raw) == 1 and not pitches:
                 continue
-            if len(pitches) != 9 or len(raw) not in (28, 36, 37):
+            noisy = len(pitches) == 8 and len(raw) >= 28 and raw[27 if len(raw) == 28 else 35] == 4
+            if len(raw) not in (28, 36, 37) or (len(pitches) != 9 and not noisy):
                 raise AssertionError(('incomplete frame', tick, pitches))
             start = 8 if len(raw) == 28 else 0
-            frame[start:] = raw[:36-start]
-            for i in range(9):
-                frame[9+3*i:11+3*i] = [255, 255]
-            cents[:] = pitches
-            lib.ma5_hv_frequencies(frame, cents)
+            if row is not None:
+                row.fundamental = 0 if noisy else pitches[8]
+                if not lib.ma5_hv_frame(frame, C.byref(row)):
+                    raise AssertionError(('invalid contour', tick))
+                complete += 1
+                row = None
+            else:
+                # Legacy pitch-only traces omit source rows and level controls.
+                frame[start:] = raw[:36-start]
+                cents[:] = pitches + ([0] if noisy else [])
+                lib.ma5_hv_frequencies(frame, cents)
+                if noisy:
+                    frame[33:35] = [64, 0]
             if bytes(frame[start:]) != raw[:36-start]:
-                raise AssertionError(('pitch frame', tick, pitches, bytes(frame[start:]).hex(), raw.hex()))
+                raise AssertionError(('register frame', tick, bytes(frame[start:]).hex(), raw.hex()))
+            noise += noisy
             pitches.clear()
             count += 1
-    if not count or pitches:
+    if not count or pitches or row is not None or complete not in (0, count):
         raise AssertionError('empty or truncated pitch capture')
-    print(count, 'speech frames match all nine frequency pairs')
+    print(count, 'speech frames match,', complete, 'from source rows,', noise, 'noise')
+
+
+class Formants(C.Structure):
+    _fields_ = [('row', C.c_uint8 * 26), ('adjacent', C.c_uint8 * 26),
+                ('waves', C.c_uint8 * 8), ('tune', C.c_int16 * 8),
+                ('gain', C.c_int16 * 8), ('pitch_mod', C.c_int16 * 8),
+                ('level_mod', C.c_int8 * 8), ('blend', C.c_uint8),
+                ('attenuation', C.c_uint8), ('bypass', C.c_uint8),
+                ('level0', C.c_int16), ('level1', C.c_int16),
+                ('elapsed', C.c_uint32), ('span', C.c_uint32),
+                ('fundamental', C.c_int32)]
+
+
+def check_formants(lib, cpu):
+    rng = Random(584)
+    w = cpu.mem_write
+    if C.sizeof(Formants) != 136 or Formants.fundamental.offset != 132:
+        raise AssertionError('unexpected formant ABI')
+    output = (C.c_uint8 * 36)()
+    for case in range(1024):
+        v = Formants()
+        v.row[:] = [rng.randrange(128) for _ in range(26)]
+        v.adjacent[:] = [rng.randrange(128) for _ in range(26)]
+        if case & 1:
+            v.row[:2] = (127, 127)
+        v.waves[:] = [rng.randrange(32) for _ in range(8)]
+        v.gain[:] = [rng.randint(-60, 60) for _ in range(8)]
+        v.tune[:] = [rng.randint(-5000, 5000) for _ in range(8)]
+        v.pitch_mod[:] = [rng.randint(-400, 400) for _ in range(8)]
+        v.level_mod[:] = [rng.randint(-30, 30) for _ in range(8)]
+        v.gain[case % 8] = -32768
+        v.row[2 + 3*((case+1) % 8)] = 127
+        v.blend = (0, 4, 8)[case % 3]
+        v.attenuation = rng.randrange(128)
+        v.bypass = (case >> 2) & 1
+        v.level0, v.level1 = rng.randint(-150, 100), rng.randint(-150, 100)
+        v.span = rng.randrange(128)
+        v.elapsed = rng.randint(0, v.span)
+        v.fundamental = rng.randrange(16384)
+        if not lib.ma5_hv_frame(output, C.byref(v)):
+            raise AssertionError('formant frame rejected')
+        w(f.W, bytes(v.row) + bytes(v.adjacent))
+        w(0x101c8814, pack('<I', f.W))
+        w(0x101c881c, bytes(v.tune) + bytes(v.gain) + bytes(v.waves))
+        w(0x101c88cd, bytes([1])*16)
+        w(0x101c88e0, pack('<16I', *[f.W+100+i for i in range(8)],
+                            *[f.W+120+2*i for i in range(8)]))
+        w(f.W+100, bytes(v.level_mod))
+        w(f.W+120, bytes(v.pitch_mod))
+        w(0x101c7cd0, pack('<4I', 0, 0, 0, 0))
+        w(0x101c870c, pack('<I', 5 if v.blend == 8 else 8))
+        w(0x101c8849, bytes([v.bypass]))
+        w(0x101c87a1, bytes([0]))
+        w(0x101c7cea, pack('<BBIhxxIh', v.attenuation, 2, 0, v.level0,
+                           v.span, v.level1))
+        w(f.SP, bytes(80))
+        w(f.SP+0x1c, pack('<II', v.elapsed, f.W+26 if v.blend else 0))
+        w(f.S, bytes([255])*36)
+        for key, value in [('ESP', f.SP), ('EDI', 0), ('ESI', f.S), ('EBX', 2)]:
+            cpu.reg_write(getattr(reg, 'UC_X86_REG_'+key), value)
+        w(f.SP+0x3c, pack('<I', f.S))
+        # Noise bypasses the voiced fundamental calculation entirely.
+        stop = 0x100b06d1 if case & 1 else 0x100b04e8
+        size = 36 if case & 1 else 33
+        cpu.emu_start(0x100b011f, stop, count=5000)
+        expected = bytes(cpu.mem_read(f.S, size))
+        if cpu.reg_read(reg.UC_X86_REG_EIP) != stop or bytes(output[:size]) != expected:
+            raise AssertionError((case, expected.hex(), bytes(output[:size]).hex()))
+    print('1024 eight-formant register frames match SMW5')
 
 
 def check_commands(lib):
     f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
     cpu = f.cpu
+    check_formants(lib, cpu)
     check_frequencies(lib, cpu)
     cpu.mem_write(0x103820f8, pack('<I', f.S))
     rng = Random(579)

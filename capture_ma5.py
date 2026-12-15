@@ -97,7 +97,7 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             r"""
     static uint32_t captured[2];
 #ifdef MA5_HV_PITCH
-    if(a==0x100b0435 || a==0x100b0695 || a==0x100c946e ||
+    if(a==0x100b0192 || a==0x100b0435 || a==0x100b0695 || a==0x100c946e ||
        a==0x100b05a1 || a==0x100b060e){
         static FILE *f;
         uint32_t x;
@@ -105,7 +105,54 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
         if(!f || uc_reg_read(uc,a==0x100c946e?UC_X86_REG_EAX:UC_X86_REG_ECX,&x))
             abort();
         fprintf(f,"%u %x ",captured[1],(unsigned)a);
-        if(a==0x100c946e){
+        if(a==0x100b0192){
+            uint8_t row[132]={0}, index, points, flags[16];
+            uint32_t sp, frame, base, other, tick, length, step, pos, ptr[16];
+#define HV_READ(addr, dest, size) do { if(uc_mem_read(uc,(addr),(dest),(size))) abort(); } while(0)
+            if(uc_reg_read(uc,UC_X86_REG_ESP,&sp) ||
+               uc_reg_read(uc,UC_X86_REG_EDI,&frame)) abort();
+            HV_READ(sp+0x20,&other,4);
+            HV_READ(sp+0x1c,&tick,4);
+            HV_READ(0x101c8814,&base,4);
+            HV_READ(0x101c7cd0,&step,4);
+            HV_READ(0x101c870c,&length,4);
+            HV_READ(0x101c7cdc,&pos,4);
+            if(base) HV_READ(base+26*frame,row,26);
+            if(other){
+                HV_READ(other,row+26,26);
+                row[116]=(length==5 || step==length-2)?8:4;
+            }
+            HV_READ(0x101c883c,row+52,8);
+            HV_READ(0x101c881c,row+60,32);
+            HV_READ(0x101c88cd,flags,16);
+            HV_READ(0x101c88e0,ptr,64);
+            for(unsigned i=0;i<8;i++){
+                if(flags[i]==1) HV_READ(ptr[i]+pos,row+108+i,1);
+                if(flags[8+i]==1) HV_READ(ptr[8+i]+2*pos,row+92+2*i,2);
+            }
+            HV_READ(0x101c7cea,row+117,1);
+            HV_READ(0x101c8849,row+118,1);
+            HV_READ(0x101c7ceb,&points,1);
+            HV_READ(0x101c87a1,&index,1);
+            if(!base) row[117]=127;
+            if(!points) row[118]=1;
+            if(points && !row[118]){
+                uint32_t start,end,addr=0x101c7cec+8*index;
+                HV_READ(addr,&start,4);
+                HV_READ(addr+4,row+120,2);
+                if(index+1<points){
+                    HV_READ(addr+8,&end,4);
+                    HV_READ(addr+12,row+122,2);
+                    if(end>start){
+                        uint32_t elapsed=tick-start,span=end-start;
+                        memcpy(row+124,&elapsed,4);
+                        memcpy(row+128,&span,4);
+                    }
+                }
+            }
+            for(unsigned i=0;i<sizeof row;i++) fprintf(f,"%02x",row[i]);
+#undef HV_READ
+        } else if(a==0x100c946e){
             unsigned char b[40];
             if(x>sizeof b || uc_mem_read(uc,0x10382306,b,x)) abort();
             for(unsigned i=0;i<x;i++) fprintf(f,"%02x",b[i]);
@@ -256,11 +303,11 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             s,
             anchor,
             """
-    { uc_hook taps[13];
+    { uc_hook taps[14];
 #ifdef MA5_HV_PITCH
-      static const uint32_t pitch_pc[]={0x100b0435,0x100b0695,0x100c946e,
+      static const uint32_t pitch_pc[]={0x100b0192,0x100b0435,0x100b0695,0x100c946e,
                                         0x100b05a1,0x100b060e};
-      for(unsigned i=0;i<5;i++)
+      for(unsigned i=0;i<6;i++)
           if(uc_hook_add(c->uc,&taps[8+i],UC_HOOK_CODE,hook_code,c,
                          pitch_pc[i],pitch_pc[i])) abort();
 #endif

@@ -13,6 +13,20 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
 void ma5_hv_frequencies(uint8_t frame[36], const int32_t cents[9]);
 int32_t ma5_hv_bend(int32_t position, int16_t range);
 
+typedef struct {
+  uint8_t row[26], adjacent[26], waves[8];
+  int16_t tune[8], gain[8], pitch_mod[8];
+  int8_t level_mod[8];
+  uint8_t blend, attenuation, bypass;
+  int16_t level0, level1;
+  uint32_t elapsed, span;
+  int32_t fundamental;
+} ma5_hv_formants;
+
+/* Convert a selected speech row into a full register image. blend is
+   0 for a single row, 4 for a 3:1 mix or 8 for a 7:1 mix. */
+int ma5_hv_frame(uint8_t frame[36], const ma5_hv_formants *f);
+
 /* Each active oscillator references a caller-owned 1024-sample cycle. */
 typedef struct {
   const int16_t *wave;
