@@ -437,7 +437,7 @@ MA7 的可选 ROM 文件须恰好为 65,536 字节。缺少 ROM 时部分采样�
 | MA5 第 43 批跨品牌抽样 | 17 个品牌各选一份新文件，原版加载了 15 份。13 份整曲、2 份前两秒与原版总线一致 | 另两份 CNTI 首字节为 2，原版返回 −17，单列为加载限制 |
 | MA7 跨平台 | 两份 x86 DLL、ARM64 和 C 各跑 73,728 个单声部采样帧，比较三路输出和块末状态 | 使用等效初值与系数，未覆盖整曲音色分配和最终效果链 |
 
-[第 60 批](MA57.md#ma5-batch-60)中，MA5 固定对照集的 76 份原始输入均已整曲通过，共 88,354,656 帧。逐帧比较覆盖 FM、混音干声和最终 PCM。另有两份修改 CNTI 的诊断副本，分别验证全曲和前 96,000 帧，均未计入 76 份原始输入。全库渲染统计单列。
+截至[第 62 批](MA57.md#ma5-batch-62)，MA5 固定对照集的 77 份原始输入均已整曲通过，共 91,475,856 帧。逐帧比较覆盖 FM、混音干声和由干声换算的模型 PCM。另有两份修改 CNTI 的诊断副本，分别验证全曲和前 96,000 帧，均未计入 77 份原始输入。全库渲染统计单列。
 
 ### 重点验收曲
 
@@ -449,8 +449,11 @@ MA7 的可选 ROM 文件须恰好为 65,536 字节。缺少 ROM 时部分采样�
 | MA5 | LG LF1200 | Every Breath You Take | 2,383,008 |
 | MA5 | LG LP4500 | Every Breath You Take | 2,383,008 |
 | MA5 | Samsung SGH-Z130 | Let's Drive | 1,419,120 |
+| MA5 | Samsung SPH-W4700 | Speedy Highway | 3,121,200 |
 
-MA3 可用 [accept_ma3.py](accept_ma3.py) 复测。三星 SGH-Z130 的输入哈希前八位为 `bf810fd7`。此前误标为 SPH-W4700《Speedy Highway》，后者的哈希前八位为 `04931718`，需单独验收。MA5 四首共 8,378,880 帧，含直接从 x86 内部总线补抓的 960 个曲尾帧。按 Pro05 播放区间核对，FM、非 FM、干声总线和按原版干声换算的模型 WAV 均逐采样一致。宿主缓冲区的静音和最终交付行为另计。复测见 [verify_ma5_handoff.py](verify_ma5_handoff.py) 和 [compare_ma5_buses.py](compare_ma5_buses.py)。
+MA3 可用 [accept_ma3.py](accept_ma3.py) 复测。MA5 五首共 11,500,080 帧。此前把 SGH-Z130 的 `bf810fd7` 误标成了 SPH-W4700 的《Speedy Highway》。现已分别从原始曲库核对两份文件。W4700 的 `04931718` 含嵌入流，整曲 65.025 秒，已独立采集并逐帧验证。
+
+使用 [verify_ma5_handoff.py](verify_ma5_handoff.py) 的 `--priority` 参数指向曲库的 `retro_tones` 目录。脚本先核对五个原始相对路径和 SHA-256，再核对整曲长度、FM 与混音干声总线、按原版干声换算的模型 WAV。宿主缓冲区的静音和最终交付行为另计。分离非 FM 信号的方法见 [compare_ma5_buses.py](compare_ma5_buses.py)。
 
 ### 仍需验证的范围
 

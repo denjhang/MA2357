@@ -11,7 +11,35 @@ import tempfile
 import wave
 
 
+# Keep the original archive paths alongside the expected content identities.
+# A model label or a title alone can select a different arrangement.
+PRIORITY = {
+    "LG/KG920/Shape of My Heart.mmf":
+        "e65832141baa78ce650195cd4100cd5fe3c62d1eedfc067e0cb35e542667fc37",
+    "LG/LF1200/You & Me/Every Breath You Take.mmf":
+        "6113af688bb10db2765573f2fb5089be30c78cb1a70b472eca3cd336ab0867bc",
+    "LG/LP4500/You & Me/Every Breath You Take.mmf":
+        "6f5523e0cc3f788d165c76a2954d68f4bb975c003958d6b4661544d6a4dd54a8",
+    "Samsung/SGH-Z130/Let's Drive.mmf":
+        "bf810fd76a2783d9879db5d040c9925d2c871dc86644c3b02be3f40bab11e37f",
+    "Samsung/SPH-W4700/Ringtones/04 - Club Dance/37 - Speedy Highway.mmf":
+        "049317182ccfac280a583daf6d51522faf94613e482490a926848d15e11ba94b",
+}
+
+
+def priority_scores(root):
+    scores = []
+    for name, expected in PRIORITY.items():
+        path = root / name
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != expected:
+            raise ValueError(f"Wrong input for {name}: {actual}, expected {expected}")
+        scores.append(path)
+    return scores
+
+
 FULL_SCORES = {
+    "049317182ccfac280a583daf6d51522faf94613e482490a926848d15e11ba94b",
     "ceb1ef02e31b32c4d943497cb7868ffff3e76f0974c5edb3eb4e0ab2a96c77b1",
     "5d30c566246de83acf1967b1f1354ff683f2d1c30f5323af35c241cd62deba42",
     "603808804736163f46c0c88f7b2469edddbee0b05cfdc25d1b777d7becc19782",
@@ -91,6 +119,11 @@ FULL_SCORES = {
 }
 
 CAPTURES = {
+    "049317182ccfac280a583daf6d51522faf94613e482490a926848d15e11ba94b": (
+        3121200,
+        "f63f21ff45c4a6c36a6612fede0ab22818b0715e86eae7fbfb84064cd607937b",
+        "4d9496a2fbebdd734335d74851622be89092996a369e7590c32f0cb88c1c58db",
+    ),
     "3a21d74ba0c6c44ba66b81f86b45bfc0c9d8f9f272784da45167b5d118c8773b": (
         1152672,
         "52598912858af48178772e43f179f0f4630531d0e61baa0c2df1c8f28f47a71c",
@@ -551,18 +584,29 @@ if __name__ == "__main__":
     parser.add_argument("score", type=Path, nargs="*")
     parser.add_argument("--suite", type=Path, metavar="DIR",
                         help="Check every registered SHA.mmf in this directory")
+    parser.add_argument("--priority", type=Path, metavar="RETRO_TONES",
+                        help="Check named LG and Samsung originals by path and SHA-256")
     parser.add_argument("--normalize-cnti", action="store_true",
                         help="Run separate diagnostic copies of two rejected inputs")
     args = parser.parse_args()
-    if bool(args.score) == bool(args.suite):
-        parser.error("Supply individual scores or --suite DIR")
+    if sum(map(bool, (args.score, args.suite, args.priority))) != 1:
+        parser.error("Supply individual scores, --suite DIR or --priority RETRO_TONES")
+    if args.priority and args.normalize_cnti:
+        parser.error("Priority checks require unmodified originals")
     scores = args.score
+    if args.priority:
+        scores = priority_scores(args.priority)
     if args.suite:
         registry = CNTI_PROBES if args.normalize_cnti else CAPTURES
         scores = [args.suite / (key + ".mmf") for key in registry]
     checked = {}
     for score in scores:
         key, full, frames = verify(args.renderer, score, args.normalize_cnti)
+        if args.priority:
+            name = score.relative_to(args.priority).as_posix()
+            if not full or key != PRIORITY[name]:
+                raise ValueError(f"Missing full-score verification for {name}")
+            print(name, key, frames, flush=True)
         checked[key] = (full, frames)
     if args.suite and checked.keys() != registry.keys():
         raise SystemExit("Suite inputs do not match the registered hashes")
