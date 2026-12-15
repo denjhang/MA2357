@@ -89,6 +89,9 @@ typedef struct {
   unsigned event_index, gate_delay;
 #ifdef MA5_TRACE_BUSES
   FILE *bus_out;
+#ifdef MA5_TRACE_POLYPHONY
+  uint64_t all64;
+#endif
   FILE *hv_commands;
   uint32_t hv_next[3], hv_control[6];
 #endif
@@ -777,6 +780,10 @@ static int run(player *p, uint64_t until) {
     int32_t l[64] = {0}, r[64] = {0};
 #ifdef MA5_TRACE_BUSES
     int32_t fm_bus[2][64];
+#ifdef MA5_TRACE_POLYPHONY
+    unsigned sounding[64] = {0};
+    int32_t previous[64] = {0};
+#endif
 #endif
 #ifdef MA5_TRACE_PEAKS
     int32_t buses[2][2][64] = {0};
@@ -841,6 +848,12 @@ static int run(player *p, uint64_t until) {
         if (!v->v[104] && !(p->reference_mode && p->filtered[j]))
           s->active = 0;
       }
+#if defined(MA5_TRACE_BUSES) && defined(MA5_TRACE_POLYPHONY)
+      for (unsigned i = 0; i < n; i++) {
+        sounding[i] += previous[i] != l[i];
+        previous[i] = l[i];
+      }
+#endif
 #ifdef MA5_TRACE_PEAKS
       for (unsigned i = 0; i < n; i++) {
         by_ch[s->channel][0][i] += l[i] - last[0][i];
@@ -865,6 +878,9 @@ static int run(player *p, uint64_t until) {
 #ifdef MA5_TRACE_BUSES
     if (p->bus_out) {
       for (unsigned i = begin; i < end; i++) {
+#ifdef MA5_TRACE_POLYPHONY
+        p->all64 += sounding[i] == 64;
+#endif
         int32_t pair[4] = {fm_bus[0][i], fm_bus[1][i], l[i], r[i]};
         if (fwrite(pair, sizeof pair, 1, p->bus_out) != 1)
           return 1;
@@ -1879,6 +1895,9 @@ static int render(int argc, char **argv, int check) {
     free(p.clips[i].pcm);
   free(p.pending);
   free(data);
+#if defined(MA5_TRACE_BUSES) && defined(MA5_TRACE_POLYPHONY)
+  printf("all64_left=%llu\n", (unsigned long long)p.all64);
+#endif
   printf("preview MA%d crc=%d frames=%llu fm=%u wt=%u fallback=%u skipped=%u "
          "steals=%u unhandled=%u filter_patches=%u stream_blocks=%u peak=%u "
          "clipped=%u streams=%u inactive_streams=%u\n",
