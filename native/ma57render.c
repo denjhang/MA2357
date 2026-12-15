@@ -12,7 +12,7 @@
 typedef struct {
   int16_t *pcm;
   unsigned frames, rate, channels, step;
-  uint64_t duration;
+  uint64_t duration, payload_ms;
 } clip;
 typedef struct {
   clip *source;
@@ -74,6 +74,9 @@ typedef struct {
   clip clips[256];
   uint8_t declared[256], stream_pan[256];
   playback stream[4];
+  uint64_t hv_tick;
+  unsigned hv_ms, hv_sustain[128];
+  uint8_t hv_channel;
   uint32_t stream_pair[4][2];
   unsigned triggers, inactive_streams;
   patch bank[MAX_PATCH];
@@ -139,6 +142,9 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
     count = (unsigned)n * 2;
     if (reference) {
       s->duration = ma5_adpcm_ms((unsigned)n, s->step * s->channels) * 48;
+      uint64_t per_ms = (uint64_t)s->step * s->channels * 48;
+      if (per_ms)
+        s->payload_ms = (((uint64_t)n << 17) + per_ms - 1) / per_ms;
       count = (unsigned)((s->duration * s->step + 65535) >> 16) * s->channels;
     }
     break;
@@ -184,7 +190,46 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   return 1;
 }
 
+/* Mthv contains a channel assignment and numbered scripts. Only the
+   sustained HV#J control clock is modeled here, not speech synthesis. */
+static void hv_scripts(player *p, const uint8_t *data, size_t size) {
+  for (size_t i = 0; i + 8 <= size;) {
+    const uint8_t *tag = data + i, *v = tag + 8;
+    size_t n = be32(tag + 4);
+    if (n > size - i - 8)
+      return;
+    if (!memcmp(tag, "Mhvs", 4) && n >= 5 && !memcmp(v, "CH\0\1", 4) &&
+        v[4] < 16)
+      p->hv_channel = v[4];
+    if (!memcmp(tag, "Mhsc", 4)) {
+      for (size_t j = 0; j + 8 <= n;) {
+        const uint8_t *script = v + j, *text = script + 8;
+        size_t len = be32(script + 4);
+        if (len > n - j - 8)
+          return;
+        if (!memcmp(script, "Msc", 3) && script[3] < 128 && len >= 4 &&
+            !memcmp(text, "HV#J", 4)) {
+          unsigned holds = 0;
+          for (size_t k = 4; k + 1 < len; k++) {
+            if (text[k] == 0x81 && (text[k + 1] == 0x7c || text[k + 1] == 0x5b))
+              holds++;
+            if ((text[k] >= 0x81 && text[k] <= 0x9f) ||
+                (text[k] >= 0xe0 && text[k] <= 0xfc))
+              k++;
+          }
+          /* A sustained syllable and each extension occupy eight
+             20 ms steps in the measured default-speed scripts. */
+          if (holds)
+            p->hv_sustain[script[3]] = (holds + 1) * 160;
+        }
+        j += 8 + len;
+      }
+    }
+    i += 8 + n;
+  }
+}
 static void streams(player *p, const uint8_t *data, size_t size) {
+  p->hv_channel = 255;
   /* The outer file was validated before this pass. */
   for (size_t i = 8; i + 8 <= size;) {
     size_t n = be32(data + i + 4);
@@ -200,6 +245,8 @@ static void streams(player *p, const uint8_t *data, size_t size) {
         size_t len = be32(body + j + 4);
         if (len > n - j - 8)
           return;
+        if (!memcmp(body + j, "Mthv", 4))
+          hv_scripts(p, body + j + 8, len);
         if (!memcmp(body + j, "Mtsp", 4)) {
           const uint8_t *q = body + j + 8;
           for (size_t k = 0; k + 8 <= len;) {
@@ -229,6 +276,16 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
     clip *s = v->source;
     if (!s || p->frame >= v->end || p->frame + n <= v->begin)
       continue;
+    /* HV control callbacks also service the mono stream ring. The
+       callback after payload exhaustion can precede the 128-byte IRQ.
+       One ms for the stream latch and one for the rounded read cursor. */
+    if (p->hv_ms && s->channels == 1 && s->payload_ms &&
+        p->frame >= v->begin + (s->payload_ms + 1) * 48 &&
+        p->frame >= p->hv_tick && p->frame - p->hv_tick < p->hv_ms * 48ull &&
+        (p->frame - p->hv_tick) % (20 * 48) == 0) {
+      v->end = p->frame;
+      continue;
+    }
     channel *c = &p->ch[v->ch];
     unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
                  ma2_attenuation(p->master) + ma2_attenuation(v->velocity);
@@ -1174,7 +1231,12 @@ static int event(void *ctx, const ma_event *e) {
     c->program = e->a;
     return 0;
   case 13:
-    /* SMW5 d8ee0 consumes channel pressure as the empty command 30. */
+    /* The assigned HV channel writes script selection register 474.
+       Other channels retain the empty-command behavior. */
+    if (p->reference_mode && ch == p->hv_channel && e->a < 128) {
+      p->hv_tick = p->frame + 96;
+      p->hv_ms = p->hv_sustain[e->a];
+    }
     if (p->model != 5)
       p->unknown++;
     return 0;

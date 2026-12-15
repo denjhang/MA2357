@@ -23,6 +23,31 @@ def idle_master(renderer, folder):
     steady = render(110)
     assert any(steady) and render(0) == steady, "Idle MA5 master ramp mismatch"
 
+def hv_stream_clock(renderer, folder):
+    # Move the stream 0, 4, 8, 12 and 16 ms after HV selection. Keep
+    # the same clip, note velocity, gate and absolute stream start times.
+    seq = bytearray.fromhex("00 f0 07 43 79 07 7f 00 69 f7 00 b9 00 7d "
+                            "00 b9 20 00 00 c9 00 00 ff 00")
+    for offset in (0, 1, 2, 3, 4, 0):
+        seq.extend((0x81, 22-offset, 0xdf, 0, offset, 0x99, 1, 100, 120))
+    seq.extend(bytes.fromhex("85 6e ff 2f 00"))
+    audio = chunk(b"Mwa\2", bytes.fromhex("20 1f 40 77") + bytes([128])*1409)
+    script = chunk(b"Msc\0", b"HV#JX0B1" + "と－－－－－－".encode("cp932"))
+    track = (bytes([2, 0, 2, 2]) + bytes(15) + b"\x80" +
+             chunk(b"Mtsq", seq) + chunk(b"Mtsp", audio))
+    for channel in (15, 14):
+        hv = chunk(b"Mhvs", b"CH\0\1" + bytes([channel])) + chunk(b"Mhsc", script)
+        src = folder / f"clock{channel}.mmf"
+        dst = src.with_suffix(".wav")
+        src.write_bytes(chunk(b"MMMD", chunk(b"MTR\6", track + chunk(b"Mthv", hv)) + bytes(2)))
+        run([renderer, "--ma5-mix=x86", src, dst], check=True)
+        with wave.open(str(dst)) as wav:
+            frames = memoryview(wav.readframes(wav.getnframes())).cast("I")
+        ends = [max(i for i in range(580*48) if frames[t*48+i]) + 1
+                for t in range(600, 3601, 600)]
+        expected = [17376, 17184, 17952, 17760, 17568, 17376] if channel == 15 else [18144]*6
+        assert ends == expected, (channel, ends)
+
 def main():
     root = Path(sys.argv[1] if len(sys.argv)>1 else "native").resolve()
     exe = ".exe" if os.name=="nt" else ""
@@ -32,6 +57,7 @@ def main():
         ma57 = root / ("ma57render" + exe)
         if ma57.exists():
             idle_master(ma57, p)
+            hv_stream_clock(ma57, p)
         src = p/"tone.mmf"
         seq = bytes.fromhex("00 00 30 00 00 21 40 60 00 00 00")
         track = bytes([0,0,2,2,0,0])+chunk(b"Mtsq",seq)

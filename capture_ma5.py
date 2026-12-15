@@ -42,7 +42,9 @@ def export_wave15(snapshot, dest):
         fp.write(raw)
 
 
-def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispatch=False):
+def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispatch=False,
+          aux=False):
+    buses = buses or aux
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
         ("M5_EmuHw.dll", "f2702720d017"),
@@ -118,8 +120,24 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             uint32_t pair[2]={block[0][i],block[1][i]};
             if(fwrite(pair,8,1,logs[j])!=1) abort();
         }
+#ifdef MA5_AUX
+        static FILE *aux;
+        if(j && n){
+            if(!aux) aux=fopen("aux.s32","wb");
+            if(!aux || uc_mem_read(uc,base+0x64c0,ptr,8) ||
+               uc_mem_read(uc,ptr[0],block[0],4*n) ||
+               uc_mem_read(uc,ptr[1],block[1],4*n)) abort();
+            for(unsigned i=0;i<n;i++){
+                uint32_t pair[2]={block[0][i],block[1][i]};
+                if(fwrite(pair,8,1,aux)!=1) abort();
+            }
+        }
+#endif
         captured[j]+=n;
         if(target && captured[0]==target && captured[1]==target){
+#ifdef MA5_AUX
+            if(!aux || fclose(aux)) abort();
+#endif
             if(fclose(logs[0]) || fclose(logs[1])) abort();
             exit(0);
         }
@@ -144,6 +162,8 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
         s = f"#define MA5_BUS_FRAMES {bus_frames}u\n" + s
     if dispatch:
         s = "#define MA5_DISPATCH 1\n" + s
+    if aux:
+        s = "#define MA5_AUX 1\n" + s
     (dest / "capture.c").write_text(s, encoding="utf8")
     stubs = (src / "win32_stubs.c").read_text(encoding="utf-8-sig")
     stubs = replace_once(stubs, "uint8_t code[14] = {", "uint8_t code[] = {")
@@ -204,6 +224,8 @@ def main():
     p.add_argument("--dispatch", action="store_true",
                    help="Also log register dispatch with dry frame and MMF callback indices")
     p.add_argument("--buses", action="store_true")
+    p.add_argument("--aux", action="store_true",
+                   help="Also capture the stereo auxiliary pair at the output mixer")
     lengths.add_argument("--bus-frames", type=int,
                          help="Stop at exactly N internal bus frames, without a host WAV")
     args = p.parse_args()
@@ -226,7 +248,7 @@ def main():
     dest = args.output.resolve()
     build(args.source.resolve(), dest, args.unicorn.resolve(),
           args.buses or args.dispatch or bool(args.bus_frames), args.bus_frames or 0,
-          dispatch=args.dispatch)
+          dispatch=args.dispatch, aux=args.aux)
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(
@@ -239,7 +261,8 @@ def main():
         )
     if args.bus_frames:
         (dest / "ma5u_test.wav").unlink(missing_ok=True)
-        for name in ("fm.s32", "dry.s32"):
+        names = ("fm.s32", "dry.s32", "aux.s32") if args.aux else ("fm.s32", "dry.s32")
+        for name in names:
             if (dest / name).stat().st_size != args.bus_frames * 8:
                 raise ValueError("Incomplete reference bus capture")
         print("Captured", args.bus_frames, "internal frames")

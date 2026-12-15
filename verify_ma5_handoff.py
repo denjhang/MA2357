@@ -39,6 +39,8 @@ def priority_scores(root):
 
 
 FULL_SCORES = {
+    "3a439b64905e2967c96323844b21dfb558e5bac7f1b58f3df6c82cd2903ea62d",
+    "25fd153ac7ee4dedba5519de5233260e26691a5231db47ec48a6a9fa1b3813f9",
     "24a2b474dff117c56f294d29c9a77e698db6604ff72f517707a494617887825f",
     "b37c34c4576cc7244c18c1eff0469051bf44b75c1a2d52152a734e15cb6862ec",
     "5554cbd90d119f5d5d1edcad2b493522d37a65eedcd35a8494bc381688761dd6",
@@ -123,6 +125,16 @@ FULL_SCORES = {
 }
 
 CAPTURES = {
+    "3a439b64905e2967c96323844b21dfb558e5bac7f1b58f3df6c82cd2903ea62d": (
+        1270896,
+        "054e0bb1a48d64e1341edf1066d8d0075a15baee0b9425712b3ac1a7d61df499",
+        "fbd6fcdfe1b449e6fb2f3bf8bcad6aa74e2b2e7af67c44424a5cabcd592274a2",
+    ),
+    "25fd153ac7ee4dedba5519de5233260e26691a5231db47ec48a6a9fa1b3813f9": (
+        3893712,
+        "74347848b73e37fb453cca3b3d6f3aa8e0df2fb1c9342378b038185c5bd5b1ac",
+        "23f8dce8c2ae1e3f3d54f266fe03a947500e7406c709f3c985c063eb4afd53ee",
+    ),
     "24a2b474dff117c56f294d29c9a77e698db6604ff72f517707a494617887825f": (
         850080,
         "9ef3a86796e9c527ddc1c3925a3b45b9bda9057c5f1b0189c3afa8118393810b",
@@ -598,7 +610,7 @@ def verify(renderer, score, normalize_cnti=False):
                 if sample != expected:
                     raise ValueError(f"{key[:8]} PCM mismatch at frame {i // 2}, side {i % 2}")
         scope = "complete" if full else "prefix"
-        print(f"{key[:8]} FM, dry and PCM match over {frames} frames ({scope})", flush=True)
+        print(f"{key[:8]} FM, dry and dry-derived PCM match over {frames} frames ({scope})", flush=True)
         return key, full, frames
 
 
