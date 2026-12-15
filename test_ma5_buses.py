@@ -36,6 +36,24 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(result["dry"]["first_frame"], n - 1)
                 self.assertEqual(result["non_fm"]["different_samples"], 1)
 
+    def test_host_dropout_is_not_hidden(self):
+        self.capture(1920)
+        self.trace.write_bytes(bytes(1920 * 16))
+        post = self.root / "post.s16"
+        dst = self.root / "model.wav"
+        x = np.zeros((1920, 2), dtype="<i2")
+        x[960, 1] = -3
+        x.tofile(post)
+        with wave.open(str(dst), "wb") as w:
+            w.setparams((2, 2, 48000, 0, "NONE", ""))
+            w.writeframes(x.tobytes())
+        result = check(self.root, self.trace, dst)
+        self.assertEqual(result["wav_vs_host"]["first_frame"], 960)
+        self.assertEqual(result["wav_vs_post"]["different_samples"], 0)
+        post.write_bytes(x.tobytes()[:-1])
+        with self.assertRaises(ValueError):
+            check(self.root, self.trace, dst)
+
     def test_exact_buses_without_host(self):
         self.capture(1200)
         (self.root / "ma5u_test.wav").unlink()

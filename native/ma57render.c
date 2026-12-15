@@ -4,6 +4,7 @@
 #include "ma_adpcm.h"
 #include "ma_score.h"
 #include "ma5_fifo.h"
+#include "ma5_hv.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,8 +89,47 @@ typedef struct {
   unsigned event_index, gate_delay;
 #ifdef MA5_TRACE_BUSES
   FILE *bus_out;
+  FILE *hv_commands;
+  uint32_t hv_next[3], hv_control[6];
+  ma5_hv_port hv_port;
+  int32_t aux[2][48];
 #endif
 } player;
+
+#ifdef MA5_TRACE_BUSES
+/* Diagnostic input for isolating the missing script compiler. No PCM,
+   oscillator states or envelope values are read from the command file. */
+static int hv_next_command(player *p) {
+  size_t n = fread(p->hv_next, 1, sizeof p->hv_next, p->hv_commands);
+  if (!n && feof(p->hv_commands)) {
+    p->hv_next[0] = UINT32_MAX;
+    return 1;
+  }
+  return n == sizeof p->hv_next && p->hv_next[1] >= 500 &&
+         p->hv_next[1] <= 536 && p->hv_next[2] < 256;
+}
+
+static int hv_output(player *p) {
+  memset(p->aux, 0, sizeof p->aux);
+  if (p->frame < p->first)
+    return 1;
+  uint64_t ms = (p->frame - p->first) / 48;
+  if (ms < p->hv_control[0] || ms >= p->hv_control[5])
+    return 1;
+  while (p->hv_next[0] != UINT32_MAX && p->hv_next[0] <= ms) {
+    if (p->hv_next[0] != ms ||
+        !ma5_hv_write(&p->hv_port, p->hv_next[1], (uint8_t)p->hv_next[2]) ||
+        !hv_next_command(p))
+      return 0;
+  }
+  const int16_t *waves[32];
+  for (int i = 0; i < 32; ++i)
+    waves[i] = p->waves.wave[i];
+  return ma5_hv_block(&p->hv_port, waves, p->bus_gain * 8,
+                      p->hv_control[1], p->hv_control[2], p->hv_control[3],
+                      p->hv_control[4], p->aux[0], p->aux[1], 48);
+}
+#endif
 
 /* The x86 emulator can read an uninitialized RAM waveform. A private
    initial state may be supplied without loading the emulator or its heap. */
@@ -489,6 +529,10 @@ static int run(player *p, uint64_t until) {
     /* The host requests one millisecond, split into 32 + 16 frames. */
     if (p->reference_mode && p->frame % 48 == 32)
       block = 16;
+#ifdef MA5_TRACE_BUSES
+    if (p->hv_commands && block > 48 - p->frame % 48)
+      block = (unsigned)(48 - p->frame % 48);
+#endif
     if (n > block)
       n = block;
     for (int j = 0; j < VOICES; j++) {
@@ -600,14 +644,24 @@ static int run(player *p, uint64_t until) {
       }
     }
 #endif
+#ifdef MA5_TRACE_BUSES
+    if (p->hv_commands && !(p->frame % 48) && !hv_output(p))
+      return 1;
+#endif
     for (unsigned j = 2 * begin; j < 2 * end; j++) {
       int x = ((j & 1) ? r : l)[j / 2];
+      int32_t aux = 0;
+#ifdef MA5_TRACE_BUSES
+      if (p->hv_commands)
+        aux = p->aux[j & 1][p->frame % 48 + j / 2];
+#endif
       if (!p->reference_mode)
         x /= 4;
-      unsigned mag = (unsigned)abs(x);
+      int64_t mixed = (int64_t)x + aux;
+      unsigned mag = (unsigned)(mixed < 0 ? -mixed : mixed);
       if (mag > p->peak)
         p->peak = mag;
-      if (x > 32767 || x < (p->model == 5 ? -32767 : -32768)) {
+      if (mixed > 32767 || mixed < (p->model == 5 ? -32767 : -32768)) {
         p->clipped++;
 #ifdef MA5_TRACE_PEAKS
         unsigned side = j & 1, i = j / 2;
@@ -619,7 +673,7 @@ static int run(player *p, uint64_t until) {
         fputc('\n', stderr);
 #endif
       }
-      pcm[j] = p->model == 5 ? ma5_mix_output(x, 0, 0xf8, 0)
+      pcm[j] = p->model == 5 ? ma5_mix_output(x, aux, 0xf8, 1)
                : x > 32767   ? 32767
                : x < -32768  ? -32768
                              : x;
@@ -1540,15 +1594,26 @@ static int render(int argc, char **argv, int check) {
     header(p.out, (unsigned)(p.limit - p.first));
 #ifdef MA5_TRACE_BUSES
   const char *trace = getenv("MA5_BUS_TRACE");
+  const char *hv = getenv("MA5_HV_COMMANDS");
+  int hv_error = 0;
+  if (hv && !check && p.reference_mode) {
+    ma5_hv_port_init(&p.hv_port);
+    p.hv_commands = fopen(hv, "rb");
+    hv_error = !p.hv_commands ||
+               fread(p.hv_control, sizeof p.hv_control, 1, p.hv_commands) != 1 ||
+               p.hv_control[0] >= p.hv_control[5] || !hv_next_command(&p);
+  }
   if (trace && !check)
     p.bus_out = fopen(trace, "wbx");
-  if (trace && !check && !p.bus_out)
+  if (hv_error || (trace && !check && !p.bus_out))
     rc = 1;
   else
 #endif
     rc = ma_score_file(data, size, &info, event, &p, NULL);
 #ifdef MA5_TRACE_BUSES
   if (p.bus_out && fclose(p.bus_out))
+    rc = 1;
+  if (p.hv_commands && fclose(p.hv_commands))
     rc = 1;
 #endif
   free(p.delays);

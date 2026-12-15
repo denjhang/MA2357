@@ -1,6 +1,10 @@
 """Compare the MA5 HV signal path with local M5_EmuHw using local wave slots."""
 import ctypes as C
 import csv
+import os
+import subprocess
+import tempfile
+import wave
 from itertools import groupby
 from ma5_fifo import commands, port2_commands
 from pathlib import Path
@@ -36,6 +40,54 @@ class Port(C.Structure):
     _fields_ = [('voice', Voice), ('patch', Patch), ('release', U * 10),
                 ('regs', C.c_uint8 * 36), ('channel', C.c_uint8),
                 ('mute', C.c_uint8), ('center', C.c_uint8)]
+
+
+def verify_mixer(renderer, directory, events, first, controls):
+    """Check both the post-filter hardware signal and complete host WAV."""
+    with (directory / 'mix.csv').open() as f:
+        rows = [tuple(map(int, row)) for row in csv.reader(f)]
+    assert all((l, r, flags & 8, enabled) == (248, 248, 8, 1)
+               for n, l, r, flags, enabled in rows)
+    frames = sum(row[0] for row in rows)
+    post = (directory / 'post.s16').read_bytes()
+    assert len(post) == frames * 4 and frames > 1920
+    mix = memoryview((directory / 'mix.s16').read_bytes()).cast('h')
+    dry = memoryview((directory / 'dry.s32').read_bytes()).cast('i')
+    aux = memoryview((directory / 'aux.s32').read_bytes()).cast('i')
+    assert len(mix) == len(dry) == len(aux) == 2*frames
+    for i, (a, b, c, d) in enumerate(zip(dry, aux, mix, memoryview(post).cast('h'))):
+        assert max(-32767, min(32767, a+b)) == c and c*32767 >> 15 == d, i
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'commands.bin'
+        with path.open('wb') as f:
+            f.write(pack('<6I', first, *controls, frames//48))
+            for tick, batch in sorted(events.items()):
+                for _, address, data in batch:
+                    if address != 483:
+                        for i, value in enumerate(data):
+                            f.write(pack('<3I', tick, address+i, value))
+        dest = Path(tmp) / 'render.wav'
+        env = dict(os.environ, MA5_HV_COMMANDS=str(path))
+        trace = Path(tmp) / 'model.s32'
+        env['MA5_BUS_TRACE'] = str(trace)
+        subprocess.run([renderer, '--ma5-mix=x86', directory / 'input.mmf', dest],
+                       env=env, check=True)
+        with trace.open('rb') as fp:
+            buses = memoryview(fp.read(16 * frames)).cast('Q')
+            assert buses[::2].tobytes() == (directory / 'fm.s32').read_bytes()
+            assert buses[1::2].tobytes() == dry.tobytes()
+        with wave.open(str(dest), 'rb') as w:
+            assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (48000, 2, 2)
+            actual = w.readframes(frames)
+    assert len(actual) == len(post)
+    if actual != post:
+        raise AssertionError(('post-filter difference at frame',
+                              next(i//4 for i, (a, b) in enumerate(zip(actual, post)) if a != b)))
+    with wave.open(str(directory / 'ma5u_test.wav'), 'rb') as w:
+        assert w.getnframes() == frames
+        host = w.readframes(frames)
+    assert host == actual, 'Host WAV differs. Re-capture with split ring locks.'
+    print(f'{frames} C mixer frames match hardware and host WAV')
 
 
 def replay_ports(directory, lib, waves):
@@ -83,6 +135,9 @@ def replay_ports(directory, lib, waves):
         i = next(i // 8 for i, (a, b) in enumerate(zip(result, ref)) if a != b)
         raise AssertionError(('HV port mismatch', i, result[i*8:i*8+8], ref[i*8:i*8+8]))
     print(f'{len(events)} HV port callbacks reproduce {len(ref)//8} auxiliary frames')
+    if os.getenv('MA5_MIX_RENDERER'):
+        verify_mixer(os.environ['MA5_MIX_RENDERER'], directory, events, first,
+                     (level, lp, rp, pitch))
 
 
 def replay_blocks(directory, lib, waves):

@@ -43,7 +43,7 @@ def export_wave15(snapshot, dest):
 
 
 def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispatch=False,
-          aux=False, hv_state=False):
+          aux=False, hv_state=False, mixer=False):
     buses = buses or aux
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
@@ -61,6 +61,15 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
     shutil.copyfile(library, dest / "unicorn.dll")
     print("libunicorn.dll", digest(library))
     s = (src / "ma5_uni.c").read_text(encoding="utf-8-sig")
+    # Lock and Unlock must describe the same ring segments. The initial
+    # 7680-byte request begins at 15360 in a 19200-byte ring. Returning
+    # a contiguous first region made Unlock copy stale data for block 2.
+    s = replace_once(s, "uint32_t ring = g_ctx ? g_ctx->ring_va : 0;",
+                     """uint32_t ring = g_ctx ? g_ctx->ring_va : 0;
+        if (bytes > RING_BYTES) abort();
+        uint32_t wrap = off + bytes > RING_BYTES ? off + bytes - RING_BYTES : 0;
+        bytes -= wrap;""")
+    s = replace_once(s, "uint32_t z2 = 0;", "uint32_t z2 = wrap;")
     pump = "void ma5u_pump_seq(ma5u_ctx_t *c) {"
     s = replace_once(
         s,
@@ -87,6 +96,34 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             entry,
             r"""
     static uint32_t captured[2];
+#ifdef MA5_MIXER
+    if(a==0x2b01e36u || a==0x2b01e4eu){
+        static FILE *out[2], *meta;
+        unsigned post=a==0x2b01e4eu;
+        uint32_t sp,base,ptr[2],n,fx;
+        int16_t samples[2][1024];
+        if(!out[post]) out[post]=fopen(post?"post.s16":"mix.s16","wb");
+        if(!out[post] || uc_reg_read(uc,UC_X86_REG_ESP,&sp) ||
+           uc_reg_read(uc,UC_X86_REG_EBX,&base) ||
+           uc_mem_read(uc,sp+4,ptr,8) || uc_mem_read(uc,sp+0x24,&n,4) ||
+           n>1024 || uc_mem_read(uc,ptr[0],samples[0],2*n) ||
+           uc_mem_read(uc,ptr[1],samples[1],2*n)) abort();
+        if(!post){
+            uint8_t g[2],bypass;
+            uint32_t enabled;
+            if(!meta) meta=fopen("mix.csv","w");
+            if(!meta || uc_mem_read(uc,base+0x6187,g,2) ||
+               uc_mem_read(uc,base+0x6197,&bypass,1) ||
+               uc_mem_read(uc,base+0x134,&fx,4) || uc_mem_read(uc,fx,&enabled,4) ||
+               fprintf(meta,"%u,%u,%u,%u,%u\n",n,g[0],g[1],bypass,enabled)<0) abort();
+        }
+        for(unsigned i=0;i<n;i++){
+            int16_t pair[2]={samples[0][i],samples[1][i]};
+            if(fwrite(pair,4,1,out[post])!=1) abort();
+        }
+        return;
+    }
+#endif
 #ifdef MA5_HV_STATE
     static uint8_t regs[36];
     if(a==0x2b03bc4u){
@@ -193,7 +230,11 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             s,
             anchor,
             """
-    { uc_hook taps[6];
+    { uc_hook taps[8];
+#ifdef MA5_MIXER
+      if(uc_hook_add(c->uc,&taps[6],UC_HOOK_CODE,hook_code,c,0x2b01e36,0x2b01e36) ||
+         uc_hook_add(c->uc,&taps[7],UC_HOOK_CODE,hook_code,c,0x2b01e4e,0x2b01e4e)) abort();
+#endif
 #ifdef MA5_HV_STATE
       if(uc_hook_add(c->uc,&taps[4],UC_HOOK_CODE,hook_code,c,0x2b03bc4,0x2b03bc4) ||
          uc_hook_add(c->uc,&taps[5],UC_HOOK_CODE,hook_code,c,0x2b06ddc,0x2b06ddc)) abort();
@@ -210,6 +251,8 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
         s = f"#define MA5_BUS_FRAMES {bus_frames}u\n" + s
     if dispatch:
         s = "#define MA5_DISPATCH 1\n" + s
+    if mixer:
+        s = "#define MA5_MIXER\n" + s
     if hv_state:
         s = "#define MA5_HV_STATE\n" + s
     if aux:
@@ -280,8 +323,12 @@ def main():
                          help="Stop at exactly N internal bus frames, without a host WAV")
     p.add_argument("--hv-state", action="store_true",
                    help="Capture private active HV sample states and auxiliary stereo")
+    p.add_argument("--mixer", action="store_true",
+                   help="Capture mixer gains and stereo samples before and after output filtering")
     args = p.parse_args()
-    args.aux |= args.hv_state
+    if args.mixer and args.bus_frames is not None:
+        p.error("--mixer requires host output, use seconds, --match or --cover")
+    args.aux |= args.hv_state or args.mixer
     target = args.match or args.cover
     if sum(x is not None for x in (args.seconds, target, args.bus_frames)) != 1:
         p.error("Specify seconds, --match WAV, --cover WAV or --bus-frames N")
@@ -301,7 +348,7 @@ def main():
     dest = args.output.resolve()
     build(args.source.resolve(), dest, args.unicorn.resolve(),
           args.buses or args.dispatch or bool(args.bus_frames), args.bus_frames or 0,
-          dispatch=args.dispatch, aux=args.aux, hv_state=args.hv_state)
+          dispatch=args.dispatch, aux=args.aux, hv_state=args.hv_state, mixer=args.mixer)
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(
