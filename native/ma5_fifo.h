@@ -17,5 +17,6 @@ typedef struct {
   uint32_t on, off;
 } ma5_event_delay;
 ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
-                                  uint32_t events, uint64_t end);
+                                  uint32_t events, uint64_t end,
+                                  uint32_t clips, int extended);
 #endif

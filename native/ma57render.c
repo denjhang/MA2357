@@ -128,9 +128,9 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   case 0x20:
   case 0x28:
     count = (unsigned)n * 2;
-    if (reference && s->channels == 1) {
-      s->duration = ma5_adpcm_ms((unsigned)n, s->step) * 48;
-      count = (unsigned)((s->duration * s->step + 65535) >> 16);
+    if (reference) {
+      s->duration = ma5_adpcm_ms((unsigned)n, s->step * s->channels) * 48;
+      count = (unsigned)((s->duration * s->step + 65535) >> 16) * s->channels;
     }
     break;
   case 0x01:
@@ -147,13 +147,14 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   s->frames = count / s->channels;
   if (!s->frames)
     return 0;
-  s->pcm = malloc(((size_t)count + 1) * sizeof(int16_t));
+  s->pcm = malloc(((size_t)count + s->channels) * sizeof(int16_t));
   if (!s->pcm)
     return 0;
   ma_adpcm state[2] = {MA_ADPCM_INIT, MA_ADPCM_INIT};
   for (unsigned j = 0; j < count; j++) {
     if (type == 0x20 || type == 0x28) {
-      unsigned byte = j / 2 < n ? p[j / 2] : 0x80;
+      unsigned byte = j / 2 < n ? p[j / 2] :
+                      s->channels == 1 ? 0x80 : ((j / 2 - n) & 1) ? 0x88 : 0;
       s->pcm[j] =
           ma_adpcm_step(&state[j % s->channels], byte >> (4 * (j & 1)));
     } else if (type == 3)
@@ -164,9 +165,13 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
                                                         : 0)) *
                             256);
   }
-  s->pcm[count] = s->pcm[count - 1];
-  if (reference && s->channels == 1 && (type == 0x20 || type == 0x28))
-    s->pcm[count] = ma_adpcm_step(state, count & 1 ? 8 : 0);
+  for (unsigned lane = 0; lane < s->channels; lane++) {
+    s->pcm[count + lane] = s->pcm[count - s->channels + lane];
+    if (reference && (type == 0x20 || type == 0x28)) {
+      unsigned phase = s->channels == 1 ? count : count / 2 - (unsigned)n;
+      s->pcm[count + lane] = ma_adpcm_step(state + lane, phase & 1 ? 8 : 0);
+    }
+  }
   return 1;
 }
 
@@ -257,7 +262,7 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
         int x = src[lane];
         if (p->reference_mode) {
           /* M5_EmuHw 18e59: interpolate before the Q15 stream gain. */
-          if (idx + 1 < s->frames || s->channels == 1) {
+          if (idx + 1 < s->frames || s->channels == 1 || s->duration) {
             unsigned frac = (frame * s->step) & 65535;
             x += (int)(((int64_t)(src[lane + s->channels] - x) * frac) >> 16);
           }
@@ -826,7 +831,7 @@ static int note(player *p, const ma_event *e) {
       if (!p->stream[i].source || p->stream[i].end < p->stream[j].end)
         j = i;
     p->stream[j] = (playback){&p->clips[clip_id], p->frame,
-                              event_frame(p, e->ms + e->gate), ch, e->b};
+                              event_frame(p, e->ms + e->gate) + 48ull * p->gate_delay, ch, e->b};
     /* Stream key-on and key-off latch one millisecond after the FIFO. */
     if (p->reference_mode) {
       p->stream[j].begin += 48;
@@ -1399,8 +1404,14 @@ static int render(int argc, char **argv, int check) {
     ma5_score_window(data, size, info.ms, &first, &limit);
   p.first = first * 48;
   p.limit = event_frame(&p, limit);
-  if (p.reference_mode && !first && limit == info.ms && !info.stream)
-    p.delays = ma5_score_delays(data, size, info.events, limit);
+  if (p.reference_mode && !first && limit == info.ms) {
+    uint32_t clips = 0;
+    for (unsigned i = 0; i < 32; i++)
+      if (p.clips[i + 1].pcm)
+        clips |= UINT32_C(1) << i;
+    p.delays = ma5_score_delays(data, size, info.events, limit, clips,
+                                p.extended_fm);
+  }
   if (p.out)
     header(p.out, (unsigned)(p.limit - p.first));
 #ifdef MA5_TRACE_BUSES

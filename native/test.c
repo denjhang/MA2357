@@ -152,12 +152,23 @@ int main(void) {
       e[3] = 100;
       e[4] = 2;
     }
-    ma5_event_delay *d = ma5_score_delays(mmf, sizeof mmf, 41, 16);
+    ma5_event_delay *d = ma5_score_delays(mmf, sizeof mmf, 41, 16, 0, 0);
     CHECK(d && !d[37].on && d[38].on == 1 && d[39].on == 1);
     CHECK(d[0].off == 1 && d[39].off == 1);
     free(d);
     mmf[44 + 38 * 5] = 1;
-    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20));
+    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20, 0, 0));
+    /* After 36 notes a 34-byte stream setup fits, but its 4-byte
+       end-of-tick latch needs a refill. Missing clips cost no setup. */
+    mmf[44 + 38 * 5] = 0;
+    mmf[44 + 37 * 5] = 1;
+    mmf[44 + 36 * 5 + 1] = 0x99;
+    mmf[44 + 36 * 5 + 2] = 0;
+    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20, 0, 0));
+    d = ma5_score_delays(mmf, sizeof mmf, 41, 20, 1, 0);
+    CHECK(d && !d[35].on && d[36].on == 1 && d[37].on == 1);
+    CHECK(d[36].off == 1);
+    free(d);
   }
   static const uint8_t score[] = {
       [0] = 3, [2] = 2, [3] = 2, [36] = 'M', 't', 's',  'q', 0, 0, 0,   13, 0,
