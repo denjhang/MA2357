@@ -20,6 +20,8 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  CHECK(ma5_hv_tick_ms(0) == 0 && ma5_hv_tick_ms(574) == 11480);
+  CHECK(ma5_hv_tick_ms(575) == 11501 && ma5_hv_tick_ms(1150) == 23002);
   {
     const uint8_t script[] = "HV#JX1L1W3S70.S50E2\x82\xcd";
     const uint8_t start[] = {0, 0xb0, 20, 12, 1, 255, 0, 0, 0x90, 192, 89, 8};

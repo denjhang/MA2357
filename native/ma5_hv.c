@@ -2,6 +2,13 @@
 #include <math.h>
 #include <string.h>
 
+/* M5_EmuHw 5ff0, registers 2e=77 and 33=7. Quantize the period
+   before multiplying by the tick count, including across rests. */
+uint64_t ma5_hv_tick_ms(uint32_t tick) {
+  const uint64_t period = (UINT64_C(0x90f5) * 77 * 7 << 16) / 1000000;
+  return (period * tick) >> 16;
+}
+
 /* Shift-JIS HV#J. Timings are measured in 20 ms ticks at S50.
    A second low byte selects a contracted syllable. */
 typedef struct {
@@ -329,7 +336,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     if (c == 'S' && n-i >= 3 && s[i+1] >= '0' && s[i+1] <= '9' &&
         s[i+2] >= '0' && s[i+2] <= '9') {
       speed = 10 * (s[i+1]-'0') + s[i+2]-'0';
-      if (speed < 25)
+      if (speed < 20)
         return 0;
       i += 3;
     } else if (c == '^' || c == '_' || c == '$' || c == '\'') {
@@ -391,6 +398,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         pitch_dir = gain_dir = 0;
       }
       i += c == ' ' ? 1 : 2;
+    } else if (c == '-' && !duration && used && i+1 == n) {
+      /* A trailing continuation after a timed stop has no active note. */
+      ++i;
     } else if (duration && !gap && (c == '-' || (n-i >= 2 && c == 0x81 &&
                (s[i+1] == 0x5b || s[i+1] == 0x7c || s[i+1] == 0x60)))) {
       if (shape.count >= 48)
@@ -405,7 +415,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       last_gain = gain;
       pitch_dir = gain_dir = 0;
       i += c == '-' ? 1 : 2;
-    } else if ((c == '.' || c == ',') && i+1 < n && (!control || !duration)) {
+    } else if ((c == '.' || c == ',') && (!control || !duration)) {
       unsigned pause = duration + gap + (speed < 60 ? (c == '.' ? 2 : 1) * (60-speed) : 1);
       if (control) {
         if (!hv_range_event(out, cap, &used, control_gap, control))
@@ -468,7 +478,11 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   }
   if (duration && !hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "", &shape))
     return 0;
-  if (control || (!duration && !gap) || !hv_record(out, cap, &used, duration+gap-shape.last_control, 0, 0, 0, "", "", NULL))
+  if (control || (!duration && !gap && !used))
+    return 0;
+  /* A final punctuation mark has already emitted its timed stop. */
+  if ((duration || gap) &&
+      !hv_record(out, cap, &used, duration+gap-shape.last_control, 0, 0, 0, "", "", NULL))
     return 0;
   if (ticks)
     *ticks = total + duration + gap;

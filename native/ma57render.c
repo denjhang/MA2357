@@ -100,6 +100,7 @@ typedef struct {
   uint8_t *hv_events;
   unsigned hv_remaining, hv_duration, hv_age, hv_stop, hv_missing;
   uint64_t hv_due, hv_start;
+  uint32_t hv_ticks;
   ma5_hv_speech hv_speech;
 } player;
 
@@ -160,6 +161,10 @@ static int hv_resources(const char *path) {
   return 1;
 }
 
+static void hv_next_tick(player *p) {
+  p->hv_due = p->hv_tick + 48 * ma5_hv_tick_ms(++p->hv_ticks);
+}
+
 static void hv_trigger(player *p, unsigned id) {
   /* An unassigned Japanese voice uses bank zero and neutral tuning.
      Keep explicit HVD entries (including slot zero) independent. */
@@ -192,7 +197,8 @@ static void hv_trigger(player *p, unsigned id) {
   p->hv_pos = p->hv_age = p->hv_stop = p->hv_remaining = 0;
   if (!p->hv_start)
     p->hv_start = p->hv_tick - 48;
-  p->hv_due = p->hv_tick + 960;
+  p->hv_ticks = 0;
+  hv_next_tick(p);
   p->hv_speech = (ma5_hv_speech){0};
 }
 
@@ -270,7 +276,7 @@ static int hv_live(player *p) {
   if (p->frame + 48 == p->hv_tick && !ma5_hv_write(&p->hv_port, 536, 0xa0))
     return 0;
   if (p->hv_due && p->frame >= p->hv_due) {
-    p->hv_due += 960;
+    hv_next_tick(p);
     if (!hv_step(p))
       return 0;
   }
