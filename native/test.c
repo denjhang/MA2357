@@ -21,6 +21,37 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  {
+    ma1_sequencer seq = {0};
+    ma1_tick_events tick;
+    CHECK(ma1_write(&seq, 0x10, 0x1234) && ma1_write(&seq, 0x30, 0x3210));
+    CHECK(ma1_write(&seq, 0x31, 72) && ma1_tick_numerator(&seq) == 365);
+    CHECK(ma1_write(&seq, 0x33, 3) && ma1_write(&seq, 0x36, 31));
+    CHECK(!ma1_write(&seq, 0x36, 32) && seq.volume[1] == 31);
+    CHECK(ma1_write(&seq, 0x34, 33) && ma1_refill_requested(&seq));
+    CHECK(!ma1_write(&seq, 0, 0x4000));
+    CHECK(ma1_write(&seq, 0, 0x4400) && ma1_write(&seq, 0, 0x455f));
+    CHECK(ma1_write(&seq, 0, 0x4611) && ma1_write(&seq, 0, 0x4788));
+    CHECK(!ma1_tick(&seq, &tick) && seq.count == 4);
+    CHECK(ma1_write(&seq, 0x32, 1) && !ma1_refill_requested(&seq));
+    CHECK(ma1_tick(&seq, &tick) && tick.count == 3 && seq.held == 7);
+    CHECK(tick.events[1].tie && ma1_refill_requested(&seq));
+    CHECK(ma1_tick(&seq, &tick) && tick.key_off == 1 && !tick.count);
+    CHECK(ma1_tick(&seq, &tick) && tick.key_off == 4 && !tick.count);
+    CHECK(ma1_tick(&seq, &tick) && tick.count == 1 && seq.held == 10);
+    CHECK(ma1_write(&seq, 0x32, 2) && !seq.held && !seq.bank.part[1]);
+    CHECK(seq.bank.words[0][0] == 0x1234 && !seq.volume[1] && !seq.tempo);
+    CHECK(!ma1_write(&seq, 0, 0x4400) && ma1_write(&seq, 0x32, 0));
+    CHECK(ma1_write(&seq, 0x32, 1) && ma1_write(&seq, 0x34, 32));
+    for (unsigned i = 0; i < 32; ++i)
+      CHECK(ma1_write(&seq, 0, 0x4400));
+    CHECK(!ma1_write(&seq, 0, 0x4400) && !ma1_refill_requested(&seq));
+    CHECK(ma1_tick(&seq, &tick) && tick.count == 32 && ma1_refill_requested(&seq));
+    CHECK(ma1_write(&seq, 0, 0x3087) && ma1_write(&seq, 0, 0x4400));
+    CHECK(ma1_tick(&seq, &tick) && tick.events[0].rest && seq.bank.part[0] == 7);
+    CHECK(ma1_tick(&seq, &tick) && ma1_tick(&seq, &tick) && ma1_tick(&seq, &tick));
+    CHECK(tick.count == 1 && tick.events[0].timbre == 7);
+  }
   CHECK(ma5_slot_count(ma5_extra_pages(0x35), 0) == 16);
   CHECK(ma5_slot_count(ma5_extra_pages(0x36), 0) == 32);
   CHECK(ma5_slot_count(ma5_extra_pages(0x37), 1) == 16);

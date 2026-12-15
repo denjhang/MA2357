@@ -25,4 +25,26 @@ int ma1_write_timbre(ma1_bank *bank, unsigned index, uint16_t value);
 int ma1_execute(ma1_bank *bank, uint16_t word, ma1_event *event);
 /* Ratio in half units. */
 unsigned ma1_multiple_x2(unsigned ml);
+/* Native sequencer. Start from a zeroed instance. One tick is 1/48
+   of a whole note. A zero interval allows several events in one tick. */
+typedef struct {
+  ma1_bank bank;
+  uint16_t fifo[32];
+  uint8_t head, count, wait, tempo, control, clock, irq, volume[3];
+  uint8_t gates[4], held;
+} ma1_sequencer;
+
+typedef struct {
+  ma1_event events[32];
+  uint8_t count, key_off;
+} ma1_tick_events;
+
+/* Write a score word, timbre, assignment or control register. Returns
+   zero on a full FIFO, invalid word, reserved bits or unsupported index. */
+int ma1_write(ma1_sequencer *s, unsigned index, uint16_t value);
+int ma1_refill_requested(const ma1_sequencer *s);
+/* Nominal duration of a tick in seconds = (tempo+1)*5 / 8739.
+   Accumulate the numerator before division to avoid per-tick drift. */
+unsigned ma1_tick_numerator(const ma1_sequencer *s);
+int ma1_tick(ma1_sequencer *s, ma1_tick_events *out);
 #endif
