@@ -223,6 +223,72 @@ def replay(directory, lib, waves, addresses):
     print(f'{changes} patch loads, {count} active HV states reproduce {len(ref)//8} auxiliary frames')
 
 
+def check_scripts(lib):
+    # Digest of the 20 ms delay sums and complete SMW5 events at RVA 6ddde.
+    import hashlib
+    scripts = [
+        'X0B1あ', 'X0B1い', 'X0B1う', 'X0B1え', 'X0B1お',
+        'X0B1か', 'X0B1き', 'X0B1く', 'X0B1け', 'X0B1こ',
+        'X0B1が', 'X0B1ぎ', 'X0B1ぐ', 'X0B1げ', 'X0B1ご',
+        'X0B1さ', 'X0B1し', 'X0B1す', 'X0B1せ', 'X0B1そ',
+        'X0B1ざ', 'X0B1じ', 'X0B1ず', 'X0B1ぜ', 'X0B1ぞ',
+        'X0B1た', 'X0B1ち', 'X0B1つ', 'X0B1て', 'X0B1と',
+        'X0B1だ', 'X0B1ぢ', 'X0B1づ', 'X0B1で', 'X0B1ど',
+        'X0B1な', 'X0B1に', 'X0B1ぬ', 'X0B1ね', 'X0B1の',
+        'X0B1は', 'X0B1ひ', 'X0B1ふ', 'X0B1へ', 'X0B1ほ',
+        'X0B1ば', 'X0B1び', 'X0B1ぶ', 'X0B1べ', 'X0B1ぼ',
+        'X0B1ぱ', 'X0B1ぴ', 'X0B1ぷ', 'X0B1ぺ', 'X0B1ぽ',
+        'X0B1ま', 'X0B1み', 'X0B1む', 'X0B1め', 'X0B1も',
+        'X0B1や', 'X0B1ゆ', 'X0B1よ', 'X0B1ら', 'X0B1り',
+        'X0B1る', 'X0B1れ', 'X0B1ろ', 'X0B1わ', 'X0B1ゐ',
+        'X0B1ゑ', 'X0B1を', 'X0B1ん', 'X0B1きゃ', 'X0B1きゅ',
+        'X0B1きょ', 'X0B1しゃ', 'X0B1しゅ', 'X0B1しょ', 'X0B1ちゃ',
+        'X0B1ちゅ', 'X0B1ちょ', 'X0B1にゃ', 'X0B1ひゃ', 'X0B1みゃ',
+        'X0B1りゃ', 'X0B1ぎゃ', 'X0B1じゃ', 'X0B1びゃ', 'X0B1ぴゃ',
+        'X0B1ふぁ', 'X0B1ふぃ', 'X0B1ふぇ', 'X0B1ふぉ', 'X0B1うぇ',
+        'X0B1とぅ', 'X0B1すぃ', 'X0B1じぃ', 'X0B1てぃ', 'X0B1でぃ',
+        'X0B1ら', 'X0B1さ', 'X0B1あ', 'X0B1と', 'X0B1は',
+        'X0B1ほ', 'X0B1ぐ', 'X0B1か', 'X0B1あ', 'X0B1あ',
+        'X0B1あ', 'X0B1あ', 'X0B1あ', 'X0B1あ', 'X0S52B1あ',
+        'X0S52B1い', 'X0S52B1か', 'X0S52B1し', 'X0S52B1た', 'X0S52B1と',
+        'X0S52B1ぱ', 'X0S52B1ほ', 'X0S52B1ん', 'X0S52B1きゃ', 'X0S52B1にゃ',
+        'X0S52B1ふぁ', 'X0B1あ', 'X0C1あ', 'X0D1あ', 'X0E1あ',
+        'X0F1あ', 'X0G1あ', 'X0A1あ', 'X0B2あ', 'X0あ',
+        'X1あ', 'X0V1あ', 'X0V5あ', 'X0B1あい', 'X0B1いい',
+        'X0B1とと', 'X0B1ほほ', 'X0B1と', 'X1B1と', 'X0S52B1と',
+        'X0B1あ', 'X0B1い', 'X0B1う', 'X0B1え', 'X0B1お',
+        'X0B1か', 'X0B1とー', 'X0B1とあ', 'X0B1と と', 'X0B1きゃ',
+        'X0B1ん', 'X0B1っ', 'X0B1ぱ', 'X0V2あ', 'X0V3あ',
+        'X0V4あ', 'X0B1あいうえお', 'X0B1とあい', 'X0B1かきく', 'X0B1にほん',
+        'X0B1ありがとう', 'X0B1あーい', 'X0S52B1ほー', 'X0B1あ.い', 'X0B1とB2い',
+        'X0B1んあ', 'X0B1をあ', 'X0B1うあ', 'X0B1こんにちは', 'X0B1さようなら',
+        'X0B1がっこう', 'X0B1と－－', 'X2B1と－－－', 'X3B1う－－－', 'X1B1ぼぅ－－',
+        'X0B1でぃ－－', 'X0B1ほーー', 'X0B1と-----', 'X0B1と－－－－－－－－－－－－－－－－－－－', 'X0B1と－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－',
+    ]
+    fn = lib.ma5_hv_script
+    fn.argtypes = [C.c_char_p, C.c_size_t, C.c_void_p, C.c_size_t, C.POINTER(C.c_uint)]
+    fn.restype = C.c_size_t
+    digest = hashlib.sha256()
+    for script in scripts:
+        raw = b'HV#J' + script.encode('cp932')
+        ticks = C.c_uint()
+        size = fn(raw, len(raw), None, 0, C.byref(ticks))
+        if not size:
+            raise AssertionError(script)
+        out = C.create_string_buffer(size)
+        if fn(raw, len(raw), out, size-1, None):
+            raise AssertionError('accepted a short event buffer')
+        if fn(raw, len(raw), out, size, None) != size:
+            raise AssertionError(script)
+        digest.update(pack('<I', ticks.value) + out.raw)
+    if digest.hexdigest() != '230727e8ab63a30a821f72cc4aa3bcb9d65fb785f066678525c137e19e9ec9b5':
+        raise AssertionError('speech timing or phoneme stream differs from SMW5')
+    for invalid in (b'HV#JX0', b'HV#JX0S', b'HV#JX0B1' + bytes([130]), b'HV#EX0a'):
+        if fn(invalid, len(invalid), None, 0, None):
+            raise AssertionError(invalid)
+    print(len(scripts), 'Japanese script event streams match')
+
+
 def check_commands(lib):
     f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
     cpu = f.cpu
@@ -254,6 +320,7 @@ def main(path):
     lib = C.CDLL(str(Path(path).resolve()))
     for name in ('channel', 'gain', 'excitation', 'mix', 'decode', 'init48', 'port_init'):
         getattr(lib, 'ma5_hv_' + name).restype = None
+    check_scripts(lib)
     check_commands(lib)
     f.load('dll/f2702720d017/M5_EmuHw.dll')
     cpu = f.cpu

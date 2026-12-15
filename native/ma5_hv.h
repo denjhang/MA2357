@@ -1,6 +1,12 @@
 #ifndef MA5_HV_H
 #define MA5_HV_H
 #include <stdint.h>
+#include <stddef.h>
+
+/* Compile supported Japanese script events. NULL output measures the size.
+   Zero means unsupported input or insufficient space. Discard partial output. */
+size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
+                     unsigned *ticks);
 
 /* Each active oscillator references a caller-owned 1024-sample cycle. */
 typedef struct {

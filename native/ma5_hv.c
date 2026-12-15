@@ -2,6 +2,245 @@
 #include <math.h>
 #include <string.h>
 
+/* Shift-JIS HV#J. Timings are measured in 20 ms ticks at S50.
+   A second low byte selects a contracted syllable. */
+typedef struct {
+  uint8_t first, second, ticks;
+  char phones[5];
+} hv_syllable;
+
+static const hv_syllable syllables[] = {
+  {0xa1, 0, 6, "i"},
+  {0xa3, 0, 6, "M"},
+  {0xa0, 0x00,  8, "a"},
+  {0xa2, 0x00,  7, "i"},
+  {0xa4, 0x00,  7, "M"},
+  {0xa6, 0x00,  8, "e"},
+  {0xa8, 0x00,  8, "o"},
+  {0xa9, 0x00,  8, "ka"},
+  {0xab, 0x00,  7, "k'i"},
+  {0xad, 0x00,  7, "kM"},
+  {0xaf, 0x00,  8, "ke"},
+  {0xb1, 0x00,  8, "ko"},
+  {0xaa, 0x00,  8, "ga"},
+  {0xac, 0x00,  8, "g'i"},
+  {0xae, 0x00,  7, "gM"},
+  {0xb0, 0x00,  8, "ge"},
+  {0xb2, 0x00,  8, "go"},
+  {0xb3, 0x00,  8, "sa"},
+  {0xb5, 0x00,  9, "Si"},
+  {0xb7, 0x00,  9, "sM"},
+  {0xb9, 0x00,  9, "se"},
+  {0xbb, 0x00,  9, "so"},
+  {0xb4, 0x00,  9, "dza"},
+  {0xb6, 0x00,  9, "dZi"},
+  {0xb8, 0x00,  9, "dzM"},
+  {0xba, 0x00,  9, "dze"},
+  {0xbc, 0x00,  9, "dzo"},
+  {0xbd, 0x00,  9, "ta"},
+  {0xbf, 0x00,  7, "tSi"},
+  {0xc2, 0x00,  9, "tsM"},
+  {0xc4, 0x00,  9, "te"},
+  {0xc6, 0x00,  8, "to"},
+  {0xbe, 0x00,  8, "da"},
+  {0xc0, 0x00, 10, "dZi"},
+  {0xc3, 0x00,  9, "dzM"},
+  {0xc5, 0x00,  9, "de"},
+  {0xc7, 0x00,  8, "do"},
+  {0xc8, 0x00,  9, "na"},
+  {0xc9, 0x00,  9, "Ji"},
+  {0xca, 0x00,  8, "nM"},
+  {0xcb, 0x00,  9, "ne"},
+  {0xcc, 0x00,  9, "no"},
+  {0xcd, 0x00,  9, "ha"},
+  {0xd0, 0x00,  9, "Ci"},
+  {0xd3, 0x00, 10, "p\\M"},
+  {0xd6, 0x00, 11, "he"},
+  {0xd9, 0x00, 11, "ho"},
+  {0xce, 0x00,  9, "ba"},
+  {0xd1, 0x00,  9, "b'i"},
+  {0xd4, 0x00, 10, "bM"},
+  {0xd7, 0x00, 11, "be"},
+  {0xda, 0x00, 10, "bo"},
+  {0xcf, 0x00,  9, "pa"},
+  {0xd2, 0x00, 11, "p'i"},
+  {0xd5, 0x00, 11, "pM"},
+  {0xd8, 0x00, 11, "pe"},
+  {0xdb, 0x00, 11, "po"},
+  {0xdc, 0x00,  9, "ma"},
+  {0xdd, 0x00,  9, "m'i"},
+  {0xde, 0x00,  8, "mM"},
+  {0xdf, 0x00,  9, "me"},
+  {0xe0, 0x00,  9, "mo"},
+  {0xe2, 0x00,  9, "ja"},
+  {0xe4, 0x00,  8, "jM"},
+  {0xe6, 0x00,  9, "jo"},
+  {0xe7, 0x00,  9, "4a"},
+  {0xe8, 0x00,  9, "4'i"},
+  {0xe9, 0x00,  9, "4M"},
+  {0xea, 0x00, 10, "4e"},
+  {0xeb, 0x00, 10, "4o"},
+  {0xed, 0x00,  9, "wa"},
+  {0xee, 0x00,  5, "i"},
+  {0xef, 0x00,  6, "e"},
+  {0xf0, 0x00,  9, "o"},
+  {0xf1, 0x00,  9, "N\\"},
+  {0xab, 0xe1, 10, "k'a"},
+  {0xab, 0xe3,  8, "k'M"},
+  {0xab, 0xe5, 10, "k'o"},
+  {0xb5, 0xe1, 12, "Sa"},
+  {0xb5, 0xe3, 11, "SM"},
+  {0xb5, 0xe5, 12, "So"},
+  {0xbf, 0xe1, 13, "tSa"},
+  {0xbf, 0xe3, 11, "tSM"},
+  {0xbf, 0xe5, 13, "tSo"},
+  {0xc9, 0xe1, 11, "Ja"},
+  {0xd0, 0xe1, 11, "Ca"},
+  {0xdd, 0xe1, 10, "m'a"},
+  {0xe8, 0xe1, 11, "4'a"},
+  {0xac, 0xe1, 10, "g'a"},
+  {0xb6, 0xe1, 11, "dZa"},
+  {0xd1, 0xe1, 11, "b'a"},
+  {0xd2, 0xe1, 11, "p'a"},
+  {0xd3, 0x9f, 11, "p\\a"},
+  {0xd3, 0xa1, 11, "p\\'i"},
+  {0xd3, 0xa5, 11, "p\\e"},
+  {0xd3, 0xa7, 11, "p\\o"},
+  {0xa4, 0xa5,  8, "we"},
+  {0xc6, 0xa3,  8, "tM"},
+  {0xb7, 0xa1, 12, "si"},
+  {0xc4, 0xa1,  8, "t'i"},
+  {0xc5, 0xa1,  9, "d'i"},
+};
+
+static const hv_syllable *hv_lookup(const uint8_t *s, size_t n) {
+  const hv_syllable *single = NULL;
+  if (n < 2 || s[0] != 0x82)
+    return NULL;
+  for (size_t i = 0; i < sizeof syllables / sizeof *syllables; ++i) {
+    const hv_syllable *v = syllables + i;
+    if (v->first != s[1])
+      continue;
+    if (!v->second)
+      single = v;
+    else if (n >= 4 && s[2] == 0x82 && s[3] == v->second)
+      return v;
+  }
+  return single;
+}
+
+static int hv_record(uint8_t *out, size_t cap, size_t *used, unsigned delay,
+                     unsigned pitch, unsigned level, unsigned duration,
+                     const char *phones, const char *link) {
+  static const uint8_t tail[] = {2,0,0,64,127,0,64,2,0,96,127,96,0};
+  size_t a = strlen(phones), b = strlen(link);
+  size_t len = (a ? 21 + a + b + (duration >= 128) : 3) + (delay >= 128);
+  if (delay > 16383 || duration > 16383 || cap - *used < len)
+    return 0;
+  if (out) {
+    uint8_t *p = out + *used;
+    if (delay >= 128)
+      *p++ = (uint8_t)(128 | (delay >> 7));
+    p[0] = delay & 127;
+    if (a) {
+      p[1] = 0x90;
+      p[2] = (uint8_t)pitch;
+      p[3] = (uint8_t)level;
+      if (duration >= 128) {
+        p[4] = (uint8_t)(128 | (duration >> 7));
+        ++p;
+      }
+      p[4] = duration & 127;
+      p[5] = (uint8_t)(15 + a + b);
+      p[6] = 0;
+      p[7] = (uint8_t)(a + b);
+      memcpy(p + 8, phones, a);
+      memcpy(p + 8 + a, link, b);
+      memcpy(p + 8 + a + b, tail, sizeof tail);
+    } else {
+      p[1] = 0xff;
+      p[2] = 0;
+    }
+  }
+  *used += len;
+  return 1;
+}
+
+size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
+                     unsigned *ticks) {
+  static const unsigned note[] = {9,11,0,2,4,5,7};
+  static const unsigned volume[] = {32,45,64,89,127};
+  unsigned pitch = 128, level = 89, speed = 50, delay = 0, total = 0;
+  unsigned prev_pitch = 0, prev_level = 0, duration = 0, gap = 0, base = 0;
+  size_t used = 0;
+  const char *prev = "";
+  if (!s || n < 7 || memcmp(s, "HV#JX", 5) || (s[5] < '0' || s[5] > '9'))
+    return 0;
+  if (!out)
+    cap = SIZE_MAX;
+  for (size_t i = 6; i < n;) {
+    unsigned c = s[i];
+    if (c == 'S' && n-i >= 3 && s[i+1] == '5' &&
+        (s[i+2] == '0' || s[i+2] == '2')) {
+      speed = 50 + s[i+2] - '0';
+      i += 3;
+    } else if (c >= 'A' && c <= 'G' && n-i >= 2 &&
+               (s[i+1] == '1' || s[i+1] == '2')) {
+      pitch = 176 + note[c-'A'] + 12 * (s[i+1]-'1');
+      i += 2;
+    } else if (c == 'V' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
+      level = volume[s[i+1]-'1'];
+      i += 2;
+    } else if (c == ' ' || (n-i >= 2 && c == 0x82 && s[i+1] == 0xc1)) {
+      gap += (c == ' ' ? 60 : 56) - speed;
+      if (gap > 127)
+        return 0;
+      i += c == ' ' ? 1 : 2;
+    } else if (duration && !gap && (c == '-' || (n-i >= 2 && c == 0x81 &&
+               (s[i+1] == 0x5b || s[i+1] == 0x7c)))) {
+      if (duration >= 48 * base)
+        return 0;
+      duration += base;
+      i += c == '-' ? 1 : 2;
+    } else if (c == '.' && duration && i+1 < n) {
+      unsigned pause = duration + gap + 2 * (60-speed);
+      if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "") ||
+          !hv_record(out, cap, &used, pause, 0, 0, 0, "", ""))
+        return 0;
+      total += pause;
+      duration = gap = 0;
+      ++i;
+    } else {
+      const hv_syllable *v = hv_lookup(s+i, n-i);
+      if (!v)
+        return 0;
+      if (duration) {
+        const char *link = !gap && (v->phones[1] == 0 || v->phones[0] == 'N')
+                           ? v->phones : "";
+        if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, link))
+          return 0;
+      }
+      delay = duration + gap;
+      if (delay > 16383 || total > UINT32_MAX - 65536)
+        return 0;
+      total += delay;
+      gap = 0;
+      duration = base = v->ticks + 50 - speed;
+      prev = v->phones;
+      prev_pitch = pitch;
+      prev_level = level;
+      i += v->second ? 4 : 2;
+    }
+  }
+  if (duration && !hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, ""))
+    return 0;
+  if ((!duration && !gap) || !hv_record(out, cap, &used, duration+gap, 0, 0, 0, "", ""))
+    return 0;
+  if (ticks)
+    *ticks = total + duration + gap;
+  return used;
+}
+
 /* SMW5 c946e. A partial update retains the previous waveform selectors. */
 unsigned ma5_hv_command(uint8_t out[39], const uint8_t *frame, unsigned size,
                         uint8_t indicators, uint8_t channel) {
