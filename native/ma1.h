@@ -1,6 +1,7 @@
 #ifndef MA1_H
 #define MA1_H
 #include <stdint.h>
+#include <stddef.h>
 
 /* YMU757B register words. These are not SMAF file bytes. */
 typedef struct {
@@ -67,4 +68,9 @@ typedef struct {
 } ma1_fm;
 int ma1_fm_write(ma1_fm *fm, unsigned index, uint16_t value);
 int ma1_render(ma1_fm *fm, unsigned rate, int16_t *mono, unsigned frames);
+/* Single-track legacy HPS, embedded tones only. Returns zero on
+   unsupported data or sink failure. NULL sink validates without output. */
+typedef int (*ma1_sink)(void *ctx, const int16_t *pcm, unsigned frames);
+int ma1_mmf(const uint8_t *data, size_t size, unsigned rate,
+            ma1_sink sink, void *ctx, unsigned *notes);
 #endif

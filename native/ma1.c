@@ -1,6 +1,7 @@
 /* YMU757B MA-1C, 4mu757b30, musical score and timbre registers pp. 9-17. */
 #include "ma1.h"
 #include <math.h>
+#include <string.h>
 
 unsigned ma1_multiple_x2(unsigned ml) {
   return ml > 7 ? 0 : ml ? 2 * ml : 1;
@@ -206,6 +207,13 @@ int ma1_fm_write(ma1_fm *fm, unsigned index, uint16_t value) {
   return 1;
 }
 
+static void start_note(ma1_fm *fm, ma1_event e) {
+  ma1_voice *v = &fm->voices[e.part];
+  *v = (ma1_voice){.note = e, .hz = 440 * exp2((e.midi - 69) / 12.0)};
+  for (unsigned k = 0; k < 2; ++k)
+    v->op[k] = (ma1_osc){.attenuation = 48, .stage = ATTACK};
+}
+
 static void dispatch(ma1_fm *fm) {
   ma1_tick_events t;
   if (!ma1_tick(&fm->seq, &t))
@@ -219,10 +227,7 @@ static void dispatch(ma1_fm *fm) {
     ma1_event e = t.events[i];
     if (e.rest)
       continue;
-    ma1_voice *v = &fm->voices[e.part];
-    *v = (ma1_voice){.note = e, .hz = 440 * exp2((e.midi - 69) / 12.0)};
-    for (unsigned k = 0; k < 2; ++k)
-      v->op[k] = (ma1_osc){.attenuation = 48, .stage = ATTACK};
+    start_note(fm, e);
   }
 }
 
@@ -242,6 +247,28 @@ static double osc(ma1_osc *o, const ma1_operator *p, double step,
   return y;
 }
 
+static int16_t sample_fm(ma1_fm *fm, unsigned rate, const uint8_t *levels) {
+  double sum = 0;
+  double vibrato = exp2(13.47 / 1200 * sin(2 * MA1_PI * fm->lfo));
+  fm->lfo += 6.4 / rate;
+  fm->lfo -= floor(fm->lfo);
+  for (unsigned j = 0; j < 4; ++j) {
+    ma1_voice *v = &fm->voices[j];
+    if (!v->op[1].stage)
+      continue;
+    double vib = v->note.vibrato ? vibrato : 1;
+    double step = v->hz / rate;
+    double m = osc(v->op, &v->note.modulator, step, vib, 0, rate);
+    unsigned fl = v->note.carrier.fl;
+    double fb = fl ? MA1_PI * (1u << fl) / 32 : 0;
+    /* Provisional modulation index and one-sample feedback delay. */
+    v->feedback = osc(v->op + 1, &v->note.carrier, step, vib,
+                      2 * MA1_PI * m + fb * v->feedback, rate);
+    sum += v->feedback * (levels ? levels[j] / 127.0 : 1);
+  }
+  return (int16_t)lround(sum * 8191);
+}
+
 int ma1_render(ma1_fm *fm, unsigned rate, int16_t *mono, unsigned frames) {
   if (!fm || !mono || !rate)
     return 0;
@@ -259,25 +286,225 @@ int ma1_render(ma1_fm *fm, unsigned rate, int16_t *mono, unsigned frames) {
       fm->countdown += (uint64_t)rate * ma1_tick_numerator(&fm->seq);
     }
     fm->countdown -= 8739;
-    double sum = 0;
-    double vibrato = exp2(13.47 / 1200 * sin(2 * MA1_PI * fm->lfo));
-    fm->lfo += 6.4 / rate;
-    fm->lfo -= floor(fm->lfo);
-    for (unsigned j = 0; j < 4; ++j) {
-      ma1_voice *v = &fm->voices[j];
-      if (!v->op[1].stage)
-        continue;
-      double vib = v->note.vibrato ? vibrato : 1;
-      double step = v->hz / rate;
-      double m = osc(v->op, &v->note.modulator, step, vib, 0, rate);
-      unsigned fl = v->note.carrier.fl;
-      double fb = fl ? MA1_PI * (1u << fl) / 32 : 0;
-      /* Provisional modulation index and one-sample feedback delay. */
-      v->feedback = osc(v->op + 1, &v->note.carrier, step, vib,
-                        2 * MA1_PI * m + fb * v->feedback, rate);
-      sum += v->feedback;
-    }
-    mono[i] = (int16_t)lround(sum * 8191);
+    mono[i] = sample_fm(fm, rate, NULL);
   }
   return 1;
+}
+
+/* Legacy HPS uses absolute millisecond scheduling, independent of the
+   YMU757B hardware FIFO interval table. */
+typedef struct {
+  const uint8_t *p;
+  size_t n;
+} ma1_bytes;
+
+static int get_chunk(ma1_bytes *src, const uint8_t **tag, ma1_bytes *out) {
+  if (src->n < 8)
+    return 0;
+  const uint8_t *p = src->p;
+  size_t n = ((size_t)p[4] << 24) | ((size_t)p[5] << 16) |
+             ((size_t)p[6] << 8) | p[7];
+  if (n > src->n - 8)
+    return 0;
+  *tag = p;
+  *out = (ma1_bytes){p + 8, n};
+  src->p += 8 + n;
+  src->n -= 8 + n;
+  return 1;
+}
+
+static int read_delta(ma1_bytes *s) {
+  if (!s->n)
+    return -1;
+  unsigned a = *s->p++;
+  --s->n;
+  if (a < 128)
+    return (int)a;
+  if (!s->n || *s->p > 127)
+    return -1;
+  --s->n;
+  return (int)((a - 127) * 128 + *s->p++);
+}
+
+typedef struct {
+  ma1_fm fm;
+  uint8_t levels[4];
+  uint64_t now, off[4];
+  unsigned rate;
+  ma1_sink sink;
+  void *ctx;
+} ma1_stream;
+
+static int advance_stream(ma1_stream *st, unsigned ms) {
+  uint64_t end = ((uint64_t)ms * st->rate + 500) / 1000;
+  if (!st->sink)
+    return 1;
+  while (st->now < end) {
+    int16_t pcm[512];
+    unsigned n = end - st->now > 512 ? 512 : (unsigned)(end - st->now);
+    for (unsigned i = 0; i < n; ++i, ++st->now) {
+      for (unsigned j = 0; j < 4; ++j)
+        if (st->off[j] && st->off[j] <= st->now) {
+          st->off[j] = 0;
+          for (unsigned k = 0; k < 2; ++k) {
+            ma1_osc *o = &st->fm.voices[j].op[k];
+            if (o->stage)
+              o->stage = RELEASE;
+          }
+        }
+      pcm[i] = sample_fm(&st->fm, st->rate, st->levels);
+    }
+    if (!st->sink(st->ctx, pcm, n))
+      return 0;
+  }
+  return 1;
+}
+
+int ma1_mmf(const uint8_t *data, size_t size, unsigned rate,
+            ma1_sink sink, void *ctx, unsigned *notes) {
+  ma1_bytes file = {data, size}, root, tr = {0}, setup = {0}, seq = {0}, item;
+  const uint8_t *tag;
+  if (!data || rate < 8000 || rate > 192000 ||
+      !get_chunk(&file, &tag, &root) || file.n || memcmp(tag, "MMMD", 4) ||
+      root.n < 2)
+    return 0;
+  root.n -= 2; /* CRC is outside the chunk list. */
+  while (root.n) {
+    if (!get_chunk(&root, &tag, &item))
+      return 0;
+    if (!memcmp(tag, "MTR", 3) && !tr.p && !tag[3])
+      tr = item;
+    else if (memcmp(tag, "CNTI", 4) && memcmp(tag, "OPDA", 4))
+      return 0;
+  }
+  if (tr.n < 6 || tr.p[0] || tr.p[1] || tr.p[2] > 3 || tr.p[3] > 3)
+    return 0;
+  static const unsigned units[] = {1, 2, 4, 5};
+  unsigned tick = units[tr.p[2]], gate = units[tr.p[3]];
+  tr.p += 6;
+  tr.n -= 6;
+  size_t marker = SIZE_MAX;
+  while (tr.n) {
+    if (!get_chunk(&tr, &tag, &item))
+      return 0;
+    if (!memcmp(tag, "Mtsu", 4) && !setup.p)
+      setup = item;
+    else if (!memcmp(tag, "Mtsq", 4) && !seq.p)
+      seq = item;
+    else if (!memcmp(tag, "MspI", 4) && item.n >= 7 &&
+             !memcmp(item.p, "st:", 3))
+      marker = ((size_t)item.p[3] << 24) | ((size_t)item.p[4] << 16) |
+               ((size_t)item.p[5] << 8) | item.p[6];
+    else
+      return 0;
+  }
+  const uint8_t *tones[8];
+  unsigned count = 0;
+  while (setup.n) {
+    if (setup.n < 3 || setup.p[0] != 255 || setup.p[1] != 240)
+      return 0;
+    unsigned n = setup.p[2];
+    const uint8_t *v = setup.p + 3;
+    if (n > setup.n - 3 || n < 5 || v[0] != 67 || v[1] != 2 || v[n-1] != 247)
+      return 0;
+    if (n == 19 && count < 8)
+      tones[count++] = v;
+    else if (n != 5 || v[2] != 128)
+      return 0;
+    setup.p += 3 + n;
+    setup.n -= 3 + n;
+  }
+  ma1_stream st = {.levels = {127,127,127,127}, .rate = rate,
+                   .sink = sink, .ctx = ctx};
+  uint8_t pc[4] = {0}, bank[4] = {0}, vib[4] = {0};
+  int octave[4] = {0};
+  unsigned ms = 0, end = 0, total = 0;
+  size_t bytes = seq.n;
+  int started = 0;
+  while (seq.n) {
+    if (bytes - seq.n == marker)
+      started = 1;
+    int delay = read_delta(&seq);
+    if (delay < 0 || !seq.n)
+      return 0;
+    ms += delay * tick;
+    if (ms > 3600000 || (started && !advance_stream(&st, ms)))
+      return 0;
+    if (!started)
+      st.now = ((uint64_t)ms * rate + 500) / 1000;
+    unsigned a = *seq.p++;
+    --seq.n;
+    if (a == 255) {
+      if (!seq.n)
+        return 0;
+      unsigned type = *seq.p++;
+      --seq.n;
+      if (!type)
+        continue;
+      if (type != 240 || seq.n < 7 || memcmp(seq.p, "\006\103\001\200\061", 5)
+          || seq.p[6] != 247)
+        return 0;
+      seq.p += 7;
+      seq.n -= 7;
+    } else if (!a) {
+      if (!seq.n)
+        return 0;
+      unsigned b = *seq.p++, j = b >> 6, cmd = b & 63;
+      --seq.n;
+      if (!b && seq.n == 1 && !seq.p[0])
+        break;
+      if (cmd >= 33 && cmd <= 46) {
+        vib[j] = cmd != 33;
+        continue;
+      }
+      if (cmd < 48 || !seq.n)
+        return 0;
+      unsigned x = *seq.p++;
+      --seq.n;
+      if (cmd == 48)
+        pc[j] = x;
+      else if (cmd == 49)
+        bank[j] = x;
+      else if (cmd == 50 && (x <= 4 || (x >= 129 && x <= 132)))
+        octave[j] = x <= 4 ? (int)x : 128 - (int)x;
+      else if (cmd == 51 && x < 128)
+        vib[j] = x != 0;
+      else if (cmd == 55 && x < 128)
+        st.levels[j] = x;
+      else
+        return 0;
+    } else {
+      int len = read_delta(&seq);
+      if (len < 0)
+        return 0;
+      if (!len)
+        continue;
+      unsigned j = a >> 6;
+      const uint8_t *v = NULL;
+      for (unsigned k = 0; k < count; ++k)
+        if (tones[k][3] == bank[j] && tones[k][4] == pc[j])
+          v = tones[k];
+      if (!v)
+        return 0;
+      uint16_t words[4];
+      for (unsigned k = 0; k < 4; ++k)
+        words[k] = (uint16_t)(v[6 + k*2] * 256 + v[7 + k*2]);
+      int pitch = 36 + 12 * ((int)((a >> 4) & 3) + octave[j]) + (int)(a & 15);
+      if (pitch < 0 || pitch > 127)
+        return 0;
+      ma1_event e = {.part = j, .midi = pitch, .vibrato = vib[j],
+                     .modulator = decode_operator(words),
+                     .carrier = decode_operator(words + 2)};
+      started = 1;
+      start_note(&st.fm, e);
+      unsigned stop = ms + len * gate;
+      st.off[j] = ((uint64_t)stop * rate + 500) / 1000;
+      if (stop > end)
+        end = stop;
+      ++total;
+    }
+  }
+  if (notes)
+    *notes = total;
+  return total && advance_stream(&st, end);
 }
