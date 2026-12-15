@@ -247,7 +247,12 @@ static double osc(ma1_osc *o, const ma1_operator *p, double step,
   return y;
 }
 
-static int16_t sample_fm(ma1_fm *fm, unsigned rate, const uint8_t *levels) {
+static double feedback_index(unsigned fl) {
+  return fl ? MA1_PI * (1u << fl) / 32 : 0;
+}
+
+static int16_t sample_fm(ma1_fm *fm, unsigned rate, const uint8_t *levels,
+                         int legacy_mmf) {
   double sum = 0;
   double vibrato = exp2(13.47 / 1200 * sin(2 * MA1_PI * fm->lfo));
   fm->lfo += 6.4 / rate;
@@ -258,13 +263,19 @@ static int16_t sample_fm(ma1_fm *fm, unsigned rate, const uint8_t *levels) {
       continue;
     double vib = v->note.vibrato ? vibrato : 1;
     double step = v->hz / rate;
-    double m = osc(v->op, &v->note.modulator, step, vib, 0, rate);
-    unsigned fl = v->note.carrier.fl;
-    double fb = fl ? MA1_PI * (1u << fl) / 32 : 0;
-    /* Provisional modulation index and one-sample feedback delay. */
-    v->feedback = osc(v->op + 1, &v->note.carrier, step, vib,
-                      2 * MA1_PI * m + fb * v->feedback, rate);
-    sum += v->feedback * (levels ? levels[j] / 127.0 : 1);
+    /* SSC-MA1's 13-byte records put FL on operator 0, as does the
+       legacy HPS unpacker. Raw YMU757B writes follow the carrier-side
+       FL assignment in 4mu757b30 p.15. The delay and index remain
+       nominal pending independent hardware recordings. */
+    double fm_index = 2 * MA1_PI;
+    double feedback = v->feedback * feedback_index(
+        legacy_mmf ? v->note.modulator.fl : v->note.carrier.fl);
+    double m = osc(v->op, &v->note.modulator, step, vib,
+                   legacy_mmf ? feedback : 0, rate);
+    double c = osc(v->op + 1, &v->note.carrier, step, vib,
+                   fm_index * m + (legacy_mmf ? 0 : feedback), rate);
+    v->feedback = legacy_mmf ? m : c;
+    sum += c * (levels ? levels[j] / 127.0 : 1);
   }
   return (int16_t)lround(sum * 8191);
 }
@@ -286,7 +297,7 @@ int ma1_render(ma1_fm *fm, unsigned rate, int16_t *mono, unsigned frames) {
       fm->countdown += (uint64_t)rate * ma1_tick_numerator(&fm->seq);
     }
     fm->countdown -= 8739;
-    mono[i] = sample_fm(fm, rate, NULL);
+    mono[i] = sample_fm(fm, rate, NULL, 0);
   }
   return 1;
 }
@@ -352,7 +363,7 @@ static int advance_stream(ma1_stream *st, unsigned ms) {
               o->stage = RELEASE;
           }
         }
-      pcm[i] = sample_fm(&st->fm, st->rate, st->levels);
+      pcm[i] = sample_fm(&st->fm, st->rate, st->levels, 1);
     }
     if (!st->sink(st->ctx, pcm, n))
       return 0;
