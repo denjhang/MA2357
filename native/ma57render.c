@@ -165,6 +165,15 @@ static void hv_next_tick(player *p) {
   p->hv_due = p->hv_tick + 48 * ma5_hv_tick_ms(++p->hv_ticks);
 }
 
+static const uint8_t *hv_profile(const player *p, unsigned voice) {
+  /* An unassigned Japanese voice uses bank zero and neutral tuning.
+     Keep explicit HVD entries (including slot zero) independent. */
+  static const uint8_t neutral[46] = {
+      0, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64,
+      64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 127, 127, 1};
+  return p->hv_profiles[voice] ? p->hv_profiles[voice] : neutral;
+}
+
 static void hv_trigger(player *p, unsigned id) {
   /* Selecting an absent Msc interrupts speech without starting another
      service clock. An existing but unsupported script is diagnostic. */
@@ -172,11 +181,6 @@ static void hv_trigger(player *p, unsigned id) {
     p->hv_due = 0;
     return;
   }
-  /* An unassigned Japanese voice uses bank zero and neutral tuning.
-     Keep explicit HVD entries (including slot zero) independent. */
-  static const uint8_t neutral[46] = {
-      0, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64,
-      64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 127, 127, 1};
   size_t n = ma5_hv_script(p->script[id], p->script_len[id], NULL, 0, NULL);
   unsigned voice = 0;
   if (n) {
@@ -185,7 +189,7 @@ static void hv_trigger(player *p, unsigned id) {
     if (text[6] >= '0' && text[6] <= '9')
       voice = 10 * voice + text[6] - '0';
   }
-  const uint8_t *profile = p->hv_profiles[voice] ? p->hv_profiles[voice] : neutral;
+  const uint8_t *profile = hv_profile(p, voice);
   if (!n || profile[0] > 1) {
     ++p->hv_missing;
     return;
@@ -233,6 +237,12 @@ static int hv_step(player *p) {
         return hv_step(p);
       }
       p->hv_remaining = 0;
+    } else if (*e == 0xc0) {
+      const uint8_t *profile = hv_profile(p, e[1] & 127);
+      if (profile[0] > 1)
+        return 0;
+      p->hv_body = profile;
+      e += 2;
     } else if (*e == 0xb0) {
       if (e[1] == 0x14)
         p->hv_speech.bend_semitones = e[2];
@@ -362,6 +372,11 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
          Interpolation and normal refill still use the quantized pitch. */
       uint64_t rate = (uint64_t)s->rate * s->channels;
       s->payload_ms = (((uint64_t)n * 500 + rate - 1) / rate) * 4;
+      /* On long clips the quantized cursor can still be reading the
+         payload when the nominal service deadline is reached. */
+      uint64_t cursor_ms = ((uint64_t)n << 17) / (48ull * s->step * s->channels);
+      if (cursor_ms > s->payload_ms)
+        s->payload_ms = cursor_ms;
       count = (unsigned)((s->duration * s->step + 65535) >> 16) * s->channels;
     }
     break;

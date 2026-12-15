@@ -66,6 +66,22 @@ def hv_fractional_stream_clock(renderer, folder):
         frames = memoryview(wav.readframes(wav.getnframes())).cast("I")
     active = [i for i, sample in enumerate(frames) if sample]
     assert active == list(range(580992, 598224))
+    # Start both voices together. The longer payload has not cleared
+    # the quantized read cursor when the speech service first checks it.
+    seq = seq.replace(bytes.fromhex("96 3c 99 01 64 78 85 6e"),
+                      bytes.fromhex("00 99 01 64 97 38 9a 00"))
+    for size, end in ((45984, 580944), (46000, 581184)):
+        audio = chunk(b"Mwa\2", bytes.fromhex("20 1f 40 77") + bytes([128])*(size-1))
+        track = (bytes([2, 0, 2, 2]) + bytes(15) + b"\x80" + chunk(b"Mtsq", seq)
+                 + chunk(b"Mtsp", audio) + chunk(b"Mthv", hv))
+        src = folder / f"continuous{size}.mmf"
+        src.write_bytes(chunk(b"MMMD", chunk(b"MTR\6", track) + bytes(2)))
+        dst = src.with_suffix(".wav")
+        run([renderer, "--ma5-mix=x86", src, dst], check=True)
+        with wave.open(str(dst)) as wav:
+            frames = memoryview(wav.readframes(wav.getnframes())).cast("I")
+        assert not any(frames[:28848]) and all(frames[28848:end])
+        assert len(frames) > end and not any(frames[end:])
 
 
 def hv_payload_boundary(renderer, folder, rate):

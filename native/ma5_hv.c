@@ -120,6 +120,7 @@ static const hv_syllable syllables[] = {
   {0xe8, 0xe1, 11, "4'a"},
   {0xac, 0xe1, 10, "g'a"},
   {0xb6, 0xe1, 11, "dZa"},
+  {0xb6, 0xa5, 12, "dZe"},
   {0xd1, 0xe1, 11, "b'a"},
   {0xd2, 0xe1, 11, "p'a"},
   {0xd3, 0x9f, 11, "p\\a"},
@@ -334,9 +335,12 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   unsigned quick_bend = 0, reset = 0, control_gap = 0;
   unsigned fixed_length = 0;
   unsigned accent = 0;
+  unsigned program = 0;
   int pitch_dir = 0, gain_dir = 0;
   for (size_t i = first; i < n;) {
     unsigned c = s[i];
+    if (c == 0x82 && i+1 < n && s[i+1] >= 0x81 && s[i+1] <= 0x9a)
+      c = 'a' + s[++i] - 0x81; /* Shift-JIS full-width lowercase */
     if (c == 0x81 && i+1 < n && (s[i+1] == 0x4f || s[i+1] == 0x48)) {
       c = s[++i] == 0x4f ? '^' : '?';
     }
@@ -361,7 +365,13 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     }
     if (c >= 'a' && c <= 'z')
       c -= 'a' - 'A';
-    if (c == 'S' && n-i >= 3 && s[i+1] >= '0' && s[i+1] <= '9' &&
+    if (c == 'X' && n-i >= 2 && s[i+1] >= '0' && s[i+1] <= '9') {
+      program = s[i+1] - '0';
+      i += 2;
+      if (i < n && s[i] >= '0' && s[i] <= '9')
+        program = 10 * program + s[i++] - '0';
+      program |= 128;
+    } else if (c == 'S' && n-i >= 3 && s[i+1] >= '0' && s[i+1] <= '9' &&
         s[i+2] >= '0' && s[i+2] <= '9') {
       speed = 10 * (s[i+1]-'0') + s[i+2]-'0';
       if (speed < 20)
@@ -418,6 +428,10 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     } else if (c == 'V' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
       level = volume[s[i+1]-'1'];
       i += 2;
+      /* The velocity selector consumes one digit. Ignore an extra
+         digit before the next command, as in V52C2. */
+      if (i < n && s[i] >= '0' && s[i] <= '9')
+        ++i;
     } else if (c == ' ' || (n-i >= 2 && ((c == 0x82 && s[i+1] == 0xc1) ||
                                          (c == 0x81 && s[i+1] == 0x40)))) {
       unsigned length = c != 0x82 ? 60 : fixed_length ? 58 : 56;
@@ -478,7 +492,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       if (!v)
         return 0;
       if (duration) {
-        const char *link = !gap && (v->phones[1] == 0 || v->phones[0] == 'N')
+        const char *link = !gap && !program && (v->phones[1] == 0 || v->phones[0] == 'N')
                            ? v->phones : "";
         if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, link, &shape))
           return 0;
@@ -496,6 +510,17 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         delay = after;
       }
       gap = 0;
+      if (program) {
+        if (delay > 127 || cap - used < 3)
+          return 0;
+        if (out) {
+          out[used] = (uint8_t)delay;
+          out[used+1] = 0xc0;
+          out[used+2] = (uint8_t)program;
+        }
+        used += 3;
+        program = delay = 0;
+      }
       shape.count = 1;
       shape.question = 0;
       if (accent) {
