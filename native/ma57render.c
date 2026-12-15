@@ -1404,13 +1404,13 @@ static int render(int argc, char **argv, int check) {
     ma5_score_window(data, size, info.ms, &first, &limit);
   p.first = first * 48;
   p.limit = event_frame(&p, limit);
-  if (p.reference_mode && !first && limit == info.ms) {
+  if (p.reference_mode && first <= UINT32_MAX && limit == info.ms) {
     uint32_t clips = 0;
     for (unsigned i = 0; i < 32; i++)
       if (p.clips[i + 1].pcm)
         clips |= UINT32_C(1) << i;
     p.delays = ma5_score_delays(data, size, info.events, limit, clips,
-                                p.extended_fm);
+                                p.extended_fm, (uint32_t)first);
   }
   if (p.out)
     header(p.out, (unsigned)(p.limit - p.first));

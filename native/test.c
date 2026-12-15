@@ -152,20 +152,39 @@ int main(void) {
       e[3] = 100;
       e[4] = 2;
     }
-    ma5_event_delay *d = ma5_score_delays(mmf, sizeof mmf, 41, 16, 0, 0);
+    ma5_event_delay *d = ma5_score_delays(mmf, sizeof mmf, 41, 16, 0, 0, 0);
     CHECK(d && !d[37].on && d[38].on == 1 && d[39].on == 1);
     CHECK(d[0].off == 1 && d[39].off == 1);
     free(d);
+    /* Pick an AL voice before the playback window. Its initial filter
+       upload leaves room for 17 triggers instead of 19 in packet one. */
+    uint8_t al[333] = {0};
+    memcpy(al, mmf, 44);
+    al[6] = al[14] = al[42] = 1;
+    al[7] = 69;
+    al[15] = 59;
+    al[43] = 31;
+    const uint8_t setup[83] = {
+        0, 240, 69, 67, 121, 7, 127, 1, 124, 3, 3, 0, 2,
+        [71] = 247, 0, 176, 0, 124, 0, 176, 32, 3, 0, 192, 3};
+    memcpy(al + 44, setup, sizeof setup);
+    memcpy(al + 127, mmf + 44, sizeof mmf - 44);
+    al[127] = 50;
+    for (int i = 1; i < 40; i++)
+      al[128 + 5 * i] = 0x91;
+    d = ma5_score_delays(al, sizeof al, 45, 216, 0, 0, 200);
+    CHECK(d && !d[39].on && d[40].on == 1 && d[4].off == 1);
+    free(d);
     mmf[44 + 38 * 5] = 1;
-    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20, 0, 0));
+    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20, 0, 0, 0));
     /* After 36 notes a 34-byte stream setup fits, but its 4-byte
        end-of-tick latch needs a refill. Missing clips cost no setup. */
     mmf[44 + 38 * 5] = 0;
     mmf[44 + 37 * 5] = 1;
     mmf[44 + 36 * 5 + 1] = 0x99;
     mmf[44 + 36 * 5 + 2] = 0;
-    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20, 0, 0));
-    d = ma5_score_delays(mmf, sizeof mmf, 41, 20, 1, 0);
+    CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20, 0, 0, 0));
+    d = ma5_score_delays(mmf, sizeof mmf, 41, 20, 1, 0, 0);
     CHECK(d && !d[35].on && d[36].on == 1 && d[37].on == 1);
     CHECK(d[36].off == 1);
     free(d);

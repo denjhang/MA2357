@@ -4,18 +4,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum operation { NONE, PROGRAM, LEVELS, CONTROL, NOTE, GATE, STREAM, STOP };
+enum operation { NONE, PROGRAM, LEVELS, CONTROL, PITCH, NOTE, GATE, STREAM, STOP };
 typedef struct {
-  uint32_t ms, index, position;
+  uint32_t ms, index, position, filter;
   uint8_t channel, note, kind, wave, hat;
 } write_op;
 
 typedef struct {
   write_op *ops;
   size_t capacity, count, index;
-  uint32_t clips;
+  uint32_t clips, origin;
   uint8_t msb[16], lsb[16], bank[16], sub[16], program[16];
   uint8_t custom[11][128];
+  uint8_t drums[11][128];
 } collector;
 
 static int compare_op(const void *a, const void *b) {
@@ -36,9 +37,14 @@ static int collect(void *ctx, const ma_event *e) {
     return 1;
   write_op op = {.ms = (uint32_t)e->ms, .index = (uint32_t)c->index++,
                  .channel = ch, .note = e->a};
+  if (op.ms < c->origin && ((e->status >> 4) == 14 ||
+      ((e->status >> 4) == 11 && e->a != 0 && e->a != 32)))
+    return 0;
   switch (e->status >> 4) {
   case 8:
   case 9: {
+    if (op.ms < c->origin)
+      return 1;
     int drum = c->bank[ch] == 125 || (!c->bank[ch] && ch == 9);
     if (!e->b || !e->gate || e->a >= 128)
       return 1;
@@ -59,8 +65,19 @@ static int collect(void *ctx, const ma_event *e) {
             ma2_percussion(e->a, &type, &key))
           op.wave = type != 0;
         op.hat = e->a == 42 || e->a == 44 || e->a == 46;
+        unsigned kit = c->bank[ch] ? c->program[ch] : 0;
+        if (kit < 11 && c->drums[kit][e->a]) {
+          op.wave = c->drums[kit][e->a] - 1;
+          /* A mixed FM/WT hat group needs an extra cross-engine cut
+             that the single-pool gate allocator cannot represent. */
+          if (op.hat && !op.wave && kit != 1)
+            return 1;
+        }
       } else if (c->bank[ch] == 124 && c->sub[ch] < 11) {
-        op.wave = c->custom[c->sub[ch]][c->program[ch]];
+        unsigned type = c->custom[c->sub[ch]][c->program[ch]];
+        op.wave = type & 1;
+        if (type >= 2)
+          op.filter = 1 + c->sub[ch] * 128 + c->program[ch];
       }
     }
     c->ops[c->count++] = op;
@@ -85,6 +102,9 @@ static int collect(void *ctx, const ma_event *e) {
     c->program[ch] = e->a;
     op.kind = PROGRAM;
     break;
+  case 14:
+    op.kind = PITCH;
+    break;
   case 15:
     if (e->status == 240) {
       const uint8_t *v = e->data;
@@ -93,8 +113,13 @@ static int collect(void *ctx, const ma_event *e) {
       if (!v[4])
         op.kind = LEVELS;
       else if (v[4] == 1 && e->length > 12 && v[5] == 124 &&
-               v[6] < 11 && v[7] < 128 && v[9] < 2)
+               v[6] < 11 && v[7] < 128 && v[9] < 4)
         c->custom[v[6]][v[7]] = v[9];
+      else if (op.ms < c->origin && v[4] == 1 && e->length > 12 &&
+               v[5] == 125 && v[6] == 0 && v[7] < 11 && v[8] < 128 && v[9] < 2)
+        c->drums[v[7]][v[8]] = v[9] + 1;
+      else if (op.ms < c->origin && v[4] == 13)
+        break;
       else if (v[4] != 7 && v[4] != 3 && v[4] != 11)
         return 1;
     } else if (e->status == 255 && !e->a)
@@ -103,7 +128,10 @@ static int collect(void *ctx, const ma_event *e) {
   default:
     return 1;
   }
-  c->ops[c->count++] = op;
+  /* Keep bank and patch state from the setup interval. Its traffic
+     precedes the two packets primed at the playback origin. */
+  if (op.ms >= c->origin)
+    c->ops[c->count++] = op;
   return 0;
 }
 
@@ -137,11 +165,11 @@ static int assign(held_key *pool, unsigned limit, const write_op *op) {
 
 ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
                                   uint32_t events, uint64_t end,
-                                  uint32_t clips, int extended) {
+                                  uint32_t clips, int extended, uint32_t origin) {
   if (!events || events > 1000000 || !end)
     return NULL;
   size_t cap = 2 * (size_t)events;
-  collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)), .clips = clips};
+  collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)), .clips = clips, .origin = origin};
   ma_score_info info;
   ma5_fifo_command *cmd = NULL;
   ma5_event_delay *result = NULL;
@@ -155,7 +183,7 @@ ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
   size_t count = 0;
   held_key held[2][32] = {0};
   unsigned stream[2] = {0}, lane = 0;
-  uint32_t last = 0;
+  uint32_t last = origin, filter = 0;
   for (size_t i = 0; i < c.count && c.ops[i].ms < end;) {
     uint32_t ms = c.ops[i].ms;
     size_t first = count;
@@ -166,6 +194,9 @@ ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
       switch (op->kind) {
       case NONE:
         writes = 0;
+        break;
+      case PITCH:
+        bytes = 5;
         break;
       case PROGRAM:
         writes = count == first;
@@ -179,8 +210,19 @@ ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
       case GATE:
         if (!assign(held[op->wave], !op->wave && extended ? 32 : 16, op))
           writes = count == first;
-        if (op->kind == NOTE)
+        if (op->kind == NOTE) {
           bytes = 13;
+          /* The AL register block at 537 is 30 bytes including its
+             address and delta. Later changes are part of the key-on. */
+          if (op->filter && op->filter != filter) {
+            if (!filter) {
+              cmd[count++] = (ma5_fifo_command){ms, 0, 30, 0, 0, 0};
+              last = ms;
+            } else
+              bytes += 30;
+            filter = op->filter;
+          }
+        }
         break;
       case STREAM:
         if (stream[lane])
