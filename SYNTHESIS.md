@@ -38,7 +38,7 @@
 
 | 路径 | 音色公共字段 | 每算子字段 | 双算子 / 四算子合计 | 统计口径 |
 |---|---:|---:|---:|---|
-| MA1 兼容 | 未独立解包 | 未独立解包 | 待测 | 不套用后代的参数数目 |
+| MA1 YMU757B 寄存器 | 0 | 11 | 22 / 不适用 | 两组各 32 位。调制器 FL 保留原值，手册要求写零，实际有 21 个有效字段 |
 | MA2 VMA | 3 | 15 | 33 / 63 | LFO、FB、ALG，加每算子 5 字节，不算外层库号和保留字节 |
 | MA3、MA5 共享 FM 主体 | 5 | 18 个已命名字段 | 41 / 77 | 不含前置 DrumKey、额外控制位和 AL 块 |
 | 同上，按 C 解包结构 | 5 | 19 个位置 | 43 / 81 | 每算子还复制一个未确认语义的位。双算子也用 81 字节缓冲区 |
@@ -311,3 +311,23 @@ WT 也有 AR、DR、SR、RR、SL、TL 和调制参数。它以一段采样作为
 * **MA2、MA3**　Yamaha `SSD_GL_MA2_120_e.pdf` 第 5 页、`SSD_GL_MA3_MA5_121_e.pdf` 第 7 页。状态布局和 API 见 [native/README.md](native/README.md)。
 * **MA5**　Yamaha [HV 定义](https://manuals.plus/m/66bfe529849a714a1d213edf827619a5c58de8170e50de271d0a9ea7e8cb2892.pdf#page=9)、[脚本分配](https://manuals.plus/m/66bfe529849a714a1d213edf827619a5c58de8170e50de271d0a9ea7e8cb2892.pdf#page=35)、[声线参数](https://manuals.plus/m/66bfe529849a714a1d213edf827619a5c58de8170e50de271d0a9ea7e8cb2892.pdf#page=75)。本地英文手册文件名为 `AT_Manual_e.pdf`。原厂工具参数、DLL 静态标签、运行时实测分别记录。
 * **MA7**　[FM 对照](verify_ma7_fm.py)、[音色参数](verify_ma7_patch.py)、[版本差异](verify_ma7_versions.py)、[空间运动](verify_spatial.py)。本地编辑器 DLL 只用于确认接口，未随文档分发。
+
+## MA1 原生算子寄存器
+
+依据 [YMU757B 手册第 14–16 页](https://courses.cs.washington.edu/courses/cse466/06sp/labs/l5/Lab5_files/4mu757b30.pdf#page=14)。下表的 A、B 分别代表每个算子的偶地址字和奇地址字。每字 16 位，最低位为 0。
+
+| 字段 | 位置 | 编码数 | 意义 |
+|---|---|---:|---|
+| ML | A15–13 | 8 | 0 对应半倍，1–7 对应一至七倍 |
+| VIB | A12 | 2 | 算子颤音许可，还需音符允许。标称 6.4 Hz，深度 ±13.47 音分 |
+| EGT | A11 | 2 | 衰减型或持续型包络 |
+| SUS | A10 | 2 | 延音开关 |
+| RR | A9–6 | 16 | 释放速率 |
+| DR | A5–2 | 16 | 衰减速率 |
+| AR | A1–0、B15–14 | 16 | 攻击速率，A 提供高两位 |
+| SL | B13–10 | 16 | 维持电平 |
+| TL | B9–4 | 64 | 总电平衰减，每级 0.75 dB |
+| WAV | B3 | 2 | 正弦或半波整流正弦 |
+| FL | B2–0 | 8 | 载波反馈，调制器此字段写零 |
+
+以上描述硬件编码。当前 [解码器](native/ma1.c) 保留原始字段，后续合成和实测需分别验证。

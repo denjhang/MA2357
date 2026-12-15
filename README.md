@@ -29,9 +29,9 @@ Linux 或其他 C11 环境可以直接编译。已验证的二进制平台为 Wi
 
 ```sh
 cd native
-cc -std=c11 -O3 ma2.c hps.c -lm -o ma2render
-cc -std=c11 -O3 -c ma2.c ma_adpcm.c ma_ports.c ma5_voice.c ma_spatial.c ma7_fm.c ma_score.c ma57_tone.c
-ar rcs libma2357.a ma2.o ma_adpcm.o ma_ports.o ma5_voice.o ma_spatial.o ma7_fm.o ma_score.o ma57_tone.o
+cc -std=c11 -O3 ma2.c ma_adpcm.c ma_ports.c hps.c -lm -o ma2render
+cc -std=c11 -O3 -c ma1.c ma2.c ma_adpcm.c ma_ports.c ma5_voice.c ma5_fifo.c ma5_schedule.c ma5_hv.c ma_spatial.c ma7_fm.c ma_score.c ma57_tone.c
+ar rcs libma2357.a ma1.o ma2.o ma_adpcm.o ma_ports.o ma5_voice.o ma5_fifo.o ma5_schedule.o ma5_hv.o ma_spatial.o ma7_fm.o ma_score.o ma57_tone.o
 cc -std=c11 -O3 ma57render.c libma2357.a -lm -o ma57render
 cc -std=c11 -O3 test.c libma2357.a -lm -o test
 ./test

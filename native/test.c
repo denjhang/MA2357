@@ -1,3 +1,4 @@
+#include "ma1.h"
 #include "ma2.h"
 #include "ma5_hv.h"
 #include "ma5_voice.h"
@@ -20,6 +21,29 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  {
+    ma1_bank bank = {0};
+    ma1_event e;
+    CHECK(ma1_multiple_x2(0) == 1 && ma1_multiple_x2(7) == 14);
+    CHECK(ma1_write_timbre(&bank, 0x30, 0x3210));
+    CHECK(!ma1_write_timbre(&bank, 0x30, 0x8000));
+    CHECK(ma1_execute(&bank, 0x4600, &e) && e.part == 2 && e.timbre == 2);
+    CHECK(e.midi == 49 && e.interval == 0 && e.gate == 1);
+    CHECK(ma1_write_timbre(&bank, 0x2c, 0xb6ad));
+    CHECK(ma1_write_timbre(&bank, 0x2d, 0xb55e));
+    CHECK(ma1_write_timbre(&bank, 0x2f, 0xc000));
+    CHECK(ma1_execute(&bank, 0x3287, &e) && e.rest && e.interval == 3);
+    CHECK(bank.part[2] == 7 && bank.part[3] == 3);
+    CHECK(ma1_execute(&bank, 0xfedf, &e) && e.timbre == 7 && e.midi == 84);
+    CHECK(e.vibrato && e.tie && !e.interval && !e.gate);
+    CHECK(e.modulator.ml == 5 && e.modulator.vib && !e.modulator.egt);
+    CHECK(e.modulator.sus && e.modulator.rr == 10 && e.modulator.dr == 11);
+    CHECK(e.modulator.ar == 6 && e.modulator.sl == 13 && e.modulator.tl == 21);
+    CHECK(e.modulator.wav && e.modulator.fl == 6 && e.carrier.ar == 3);
+    CHECK(!ma1_execute(&bank, 0x4000, &e) && e.midi == 84);
+    CHECK(ma1_execute(&bank, 0x3258, &e) && e.interval == 1 && e.timbre == 7);
+    CHECK(ma1_execute(&bank, 0x6c56, &e) && e.midi == 57 && e.gate == 11);
+  }
   {
     /* A missing X selector leaves the event stream unchanged. */
     const uint8_t factory[] = "HV#JK11L0S54\x82\xb6\x82\xe3-";
