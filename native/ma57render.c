@@ -236,6 +236,10 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
 /* Shift-JIS HV#J timing in 20 ms control steps. This clocks stream
    service only. It does not assign phoneme patches. */
 static unsigned hv_script_ms(const uint8_t *s, size_t n) {
+  unsigned ticks;
+  if (ma5_hv_script(s, n, NULL, 0, &ticks) && ticks <= UINT32_MAX / 20 - 2)
+    return (ticks + 2) * 20;
+  /* Scripts with unimplemented controls retain the older estimate. */
   unsigned speed = 50, steps = 0;
   int join = 0;
   for (size_t k = 4; k < n; k++) {

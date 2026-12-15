@@ -265,28 +265,119 @@ def check_scripts(lib):
         'X0B1がっこう', 'X0B1と－－', 'X2B1と－－－', 'X3B1う－－－', 'X1B1ぼぅ－－',
         'X0B1でぃ－－', 'X0B1ほーー', 'X0B1と-----', 'X0B1と－－－－－－－－－－－－－－－－－－－', 'X0B1と－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－－',
     ]
+    controls = [
+        'X12あいうえおかきく',
+        'X0あいうえおかきく',
+        'X0ああああああああ',
+        'X0V4ああああああああ',
+        'X12S53ぉぅ',
+        'X12S52とぉ',
+        'X12S55ぅ',
+        'X14とぅ^ぅ',
+        'X0あ^あ',
+        'X0あ^3あ',
+        'X0あ_あ',
+        'X0S53あS52い',
+        'X0S52あS53い',
+        'X0S53ぉぅS52とぉS55ぅ',
+        'X0S55いうえお',
+        'X0S57あいうえお',
+        'X0S48あいうえお',
+        'X0あぁぃぅぇぉ',
+        'X0あ^いう',
+        'X0あ^^いう',
+        'X0あ^2いう',
+        'X0あ^3いう',
+        'X0あ^4いう',
+        'X0あ^5いう',
+        'X0あ_いう',
+        'X0あ_2いう',
+        'X0あ^い_う',
+        'X0あ^い^う',
+        'X0あ^い.う',
+        'X0あ^い う',
+        'X0あ,い',
+        'X0L0あ',
+        'X0L1あ',
+        'X0W1あ',
+        'X0W2あ',
+        'X0W3あ',
+        'X0W4あ',
+        'X0W5あ',
+        'X0あW3い',
+        'X0あW5^い',
+        'X0S58と',
+        'X0S56ほ',
+        'X0S57ほ',
+        'X0S58ほ',
+        'X0S48ほ',
+        'X0S25あ',
+        'X0S40あ',
+        'X0S53せ^ぇる',
+        'X0ふぅ',
+        'X0わぁん',
+    ]
     fn = lib.ma5_hv_script
     fn.argtypes = [C.c_char_p, C.c_size_t, C.c_void_p, C.c_size_t, C.POINTER(C.c_uint)]
     fn.restype = C.c_size_t
-    digest = hashlib.sha256()
-    for script in scripts:
-        raw = b'HV#J' + script.encode('cp932')
-        ticks = C.c_uint()
-        size = fn(raw, len(raw), None, 0, C.byref(ticks))
-        if not size:
-            raise AssertionError(script)
-        out = C.create_string_buffer(size)
-        if fn(raw, len(raw), out, size-1, None):
-            raise AssertionError('accepted a short event buffer')
-        if fn(raw, len(raw), out, size, None) != size:
-            raise AssertionError(script)
-        digest.update(pack('<I', ticks.value) + out.raw)
-    if digest.hexdigest() != '230727e8ab63a30a821f72cc4aa3bcb9d65fb785f066678525c137e19e9ec9b5':
-        raise AssertionError('speech timing or phoneme stream differs from SMW5')
+    for inputs, expected in (
+        (scripts, '230727e8ab63a30a821f72cc4aa3bcb9d65fb785f066678525c137e19e9ec9b5'),
+        (controls, '00b7d1b860c6b5662a4f8a618c80063cef16b2227d8cacc15572fc579ff8a934'),
+    ):
+        digest = hashlib.sha256()
+        for script in inputs:
+            raw = b'HV#J' + script.encode('cp932')
+            ticks = C.c_uint()
+            size = fn(raw, len(raw), None, 0, C.byref(ticks))
+            if not size:
+                raise AssertionError(script)
+            out = C.create_string_buffer(size)
+            if fn(raw, len(raw), out, size-1, None):
+                raise AssertionError('accepted a short event buffer')
+            if fn(raw, len(raw), out, size, None) != size:
+                raise AssertionError(script)
+            digest.update(pack('<I', ticks.value) + out.raw)
+        if digest.hexdigest() != expected:
+            raise AssertionError('speech timing or phoneme stream differs from SMW5')
     for invalid in (b'HV#JX0', b'HV#JX0S', b'HV#JX0B1' + bytes([130]), b'HV#EX0a'):
         if fn(invalid, len(invalid), None, 0, None):
             raise AssertionError(invalid)
-    print(len(scripts), 'Japanese script event streams match')
+    print(len(scripts) + len(controls), 'Japanese script event streams match')
+
+    # Optional original-score check. Only the digest and event count are public.
+    trace = os.environ.get('MA5_HV_SCRIPT_TRACE')
+    score = os.environ.get('MA5_HV_SCRIPT_SCORE')
+    if trace or score:
+        if not trace or not score:
+            raise ValueError('supply both MA5_HV_SCRIPT_TRACE and MA5_HV_SCRIPT_SCORE')
+        data = Path(score).read_bytes()
+        if hashlib.sha256(data).hexdigest() != '25fd153ac7ee4dedba5519de5233260e26691a5231db47ec48a6a9fa1b3813f9':
+            raise ValueError('expected original 25fd153a')
+        pos = data.index(b'Msc\x0a') + 4
+        raw = data[pos+4:pos+4+int.from_bytes(data[pos:pos+4], 'big')]
+        out = C.create_string_buffer(4096)
+        ticks = C.c_uint()
+        size = fn(raw, len(raw), out, len(out), C.byref(ticks))
+        if not size or ticks.value != 34:
+            raise AssertionError('X10 timing')
+        stream = bytearray()
+        count = 0
+        for line in Path(trace).read_text().splitlines():
+            fields = line.split()
+            if len(fields) < 4 or fields[1] != '1006ddde':
+                continue
+            if int(fields[0]) >= 1200000:
+                break
+            if len(fields) == 5:
+                stream.extend(bytes.fromhex(fields[4]))
+            elif stream:
+                if count < 8 and stream != out.raw[:size]:
+                    raise AssertionError(('X10 event mismatch', count))
+                count += 1
+                stream.clear()
+        if count < 8:
+            raise AssertionError('short X10 trace')
+        print('Eight original X10 triggers match at 34 ticks each')
 
 
 def check_commands(lib):
