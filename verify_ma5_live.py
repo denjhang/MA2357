@@ -10,6 +10,8 @@ import wave
 
 # Input SHA-256 -> frame count and host PCM SHA-256, excluding capture padding.
 BASELINES = {
+    'fca5236cd8f13cf53595fed733d4baf48d302c25f6088792b19cce287e0a3747':
+        (3845136, 'a3ac3cc72e1b834eef071adb6c67d90089119f04a08cac88d0db894b5520b493'),
     'd7d96988fd35fe93ca894c63b88c4d9b0be2a772739677609b4eae4858d439bc':
         (3839568, 'aee794bfd463fc3778e0111661a6c9b6757aa58543fceea2556e499da962ec89'),
     '8aa5c2e069cce3fe9a96638dcf78085724b92218154373610d4a9fa153dc9a94':

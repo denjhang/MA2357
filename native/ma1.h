@@ -47,4 +47,24 @@ int ma1_refill_requested(const ma1_sequencer *s);
    Accumulate the numerator before division to avoid per-tick drift. */
 unsigned ma1_tick_numerator(const ma1_sequencer *s);
 int ma1_tick(ma1_sequencer *s, ma1_tick_events *out);
+/* Nominal pre-volume FM model. Initialize to zero and keep the sample
+   rate fixed. Write through ma1_fm_write so reset also clears oscillators. */
+typedef struct {
+  double phase, attenuation;
+  uint8_t stage;
+} ma1_osc;
+typedef struct {
+  ma1_event note;
+  ma1_osc op[2];
+  double hz, feedback;
+} ma1_voice;
+typedef struct {
+  ma1_sequencer seq;
+  ma1_voice voices[4];
+  uint64_t countdown;
+  double lfo;
+  uint8_t started;
+} ma1_fm;
+int ma1_fm_write(ma1_fm *fm, unsigned index, uint16_t value);
+int ma1_render(ma1_fm *fm, unsigned rate, int16_t *mono, unsigned frames);
 #endif

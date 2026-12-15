@@ -1,5 +1,6 @@
 /* YMU757B MA-1C, 4mu757b30, musical score and timbre registers pp. 9-17. */
 #include "ma1.h"
+#include <math.h>
 
 unsigned ma1_multiple_x2(unsigned ml) {
   return ml > 7 ? 0 : ml ? 2 * ml : 1;
@@ -151,6 +152,132 @@ int ma1_tick(ma1_sequencer *s, ma1_tick_events *out) {
       s->held |= 1u << e->part;
       s->gates[e->part] = e->gate;
     }
+  }
+  return 1;
+}
+
+/* YMU757B pp. 14-15. Times in microseconds for a 48 dB excursion.
+   Linear dB ramps are a model assumption; endpoints are specified. */
+enum { SILENT, ATTACK, DECAY, HOLD, TAIL, RELEASE };
+static const unsigned attacks[16] = {
+    0, 0, 19040840, 9520420, 4760210, 2380100, 1190050, 595030,
+    297510, 148760, 74380, 37190, 18590, 9300, 4650, 0};
+static const unsigned falls[16] = {
+    0, 0, 36617000, 18308500, 9154250, 4577120, 2288560, 1144250,
+    572140, 286070, 143040, 71520, 35760, 17880, 8940, 2230};
+
+static void envelope(ma1_osc *o, const ma1_operator *p, double us) {
+  while (o->stage != SILENT && o->stage != HOLD) {
+    double target = 48;
+    unsigned duration = falls[p->rr];
+    unsigned next = SILENT;
+    if (o->stage == ATTACK) {
+      if (p->ar < 2)
+        return;
+      target = 0;
+      duration = attacks[p->ar];
+      next = DECAY;
+    } else if (o->stage == DECAY) {
+      target = 3 * p->sl;
+      duration = falls[p->dr];
+      next = p->egt ? HOLD : TAIL;
+    } else if (o->stage == RELEASE) {
+      duration = p->sus ? falls[6] : p->egt ? falls[p->rr] : 286000;
+    }
+    if (!duration && o->stage != ATTACK && target != o->attenuation)
+      return;
+    double delta = target - o->attenuation;
+    double needed = fabs(delta) * duration / 48;
+    if (needed > us) {
+      o->attenuation += (delta < 0 ? -48 : 48) * us / duration;
+      return;
+    }
+    o->attenuation = target;
+    o->stage = next;
+    us -= needed;
+  }
+}
+
+int ma1_fm_write(ma1_fm *fm, unsigned index, uint16_t value) {
+  if (!fm || !ma1_write(&fm->seq, index, value))
+    return 0;
+  if (index == 0x32 && (value & 2))
+    *fm = (ma1_fm){.seq = fm->seq};
+  return 1;
+}
+
+static void dispatch(ma1_fm *fm) {
+  ma1_tick_events t;
+  if (!ma1_tick(&fm->seq, &t))
+    return;
+  for (unsigned j = 0; j < 4; ++j)
+    if (t.key_off & (1u << j))
+      for (unsigned k = 0; k < 2; ++k)
+        if (fm->voices[j].op[k].stage)
+          fm->voices[j].op[k].stage = RELEASE;
+  for (unsigned i = 0; i < t.count; ++i) {
+    ma1_event e = t.events[i];
+    if (e.rest)
+      continue;
+    ma1_voice *v = &fm->voices[e.part];
+    *v = (ma1_voice){.note = e, .hz = 440 * exp2((e.midi - 69) / 12.0)};
+    for (unsigned k = 0; k < 2; ++k)
+      v->op[k] = (ma1_osc){.attenuation = 48, .stage = ATTACK};
+  }
+}
+
+#define MA1_PI 3.14159265358979323846
+static double osc(ma1_osc *o, const ma1_operator *p, double step,
+                  double vib, double pm, unsigned rate) {
+  if (!o->stage)
+    return 0;
+  envelope(o, p, 0);
+  double y = sin(2 * MA1_PI * o->phase + pm);
+  if ((p->wav && y < 0) || o->attenuation >= 48)
+    y = 0;
+  y *= pow(10, -(o->attenuation + 0.75 * p->tl) / 20);
+  o->phase += step * ma1_multiple_x2(p->ml) * 0.5 * (p->vib ? vib : 1);
+  o->phase -= floor(o->phase);
+  envelope(o, p, 1000000.0 / rate);
+  return y;
+}
+
+int ma1_render(ma1_fm *fm, unsigned rate, int16_t *mono, unsigned frames) {
+  if (!fm || !mono || !rate)
+    return 0;
+  for (unsigned i = 0; i < frames; ++i) {
+    mono[i] = 0;
+    if (fm->seq.control != 1)
+      continue;
+    if (!fm->started) {
+      fm->countdown = 8738;
+      fm->started = 1;
+    }
+    /* Dispatch at the first sample on or after the tick boundary. */
+    while (fm->countdown < 8739) {
+      dispatch(fm);
+      fm->countdown += (uint64_t)rate * ma1_tick_numerator(&fm->seq);
+    }
+    fm->countdown -= 8739;
+    double sum = 0;
+    double vibrato = exp2(13.47 / 1200 * sin(2 * MA1_PI * fm->lfo));
+    fm->lfo += 6.4 / rate;
+    fm->lfo -= floor(fm->lfo);
+    for (unsigned j = 0; j < 4; ++j) {
+      ma1_voice *v = &fm->voices[j];
+      if (!v->op[1].stage)
+        continue;
+      double vib = v->note.vibrato ? vibrato : 1;
+      double step = v->hz / rate;
+      double m = osc(v->op, &v->note.modulator, step, vib, 0, rate);
+      unsigned fl = v->note.carrier.fl;
+      double fb = fl ? MA1_PI * (1u << fl) / 32 : 0;
+      /* Provisional modulation index and one-sample feedback delay. */
+      v->feedback = osc(v->op + 1, &v->note.carrier, step, vib,
+                        2 * MA1_PI * m + fb * v->feedback, rate);
+      sum += v->feedback;
+    }
+    mono[i] = (int16_t)lround(sum * 8191);
   }
   return 1;
 }

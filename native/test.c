@@ -22,6 +22,53 @@
   } while (0)
 int main(void) {
   {
+    ma1_fm fm = {0};
+    int16_t a[4800], b[4800];
+    /* Instant attack, sustained sine, silent modulator, A4. */
+    CHECK(ma1_fm_write(&fm, 0x12, 0x2bc3));
+    CHECK(ma1_fm_write(&fm, 0x13, 0xc000));
+    CHECK(ma1_fm_write(&fm, 0x31, 72));
+    CHECK(ma1_fm_write(&fm, 0, 0xac00));
+    CHECK(ma1_fm_write(&fm, 0x32, 1));
+    ma1_fm other = fm;
+    CHECK(ma1_render(&fm, 48000, a, 4800));
+    CHECK(ma1_render(&other, 48000, b, 2005));
+    CHECK(other.seq.held == 1 && other.voices[0].hz == 440);
+    CHECK(ma1_render(&other, 48000, b + 2005, 1));
+    CHECK(!other.seq.held);
+    CHECK(ma1_render(&other, 48000, b + 2006, 2794));
+    CHECK(!memcmp(a, b, sizeof a));
+    CHECK(a[0] == 0 && a[27] > 8180 && a[82] < -8180);
+    CHECK(a[2200] == 0 && a[4799] == 0);
+    /* AR=14 reaches zero attenuation at 4.65 ms. DR=15 needs
+       1.115 ms to reach SL=8. SUS overrides RR=15 on key-off. */
+    ma1_fm env = {0};
+    CHECK(ma1_fm_write(&env, 0x12, 0x2fff));
+    CHECK(ma1_fm_write(&env, 0x13, 0xa000));
+    CHECK(ma1_fm_write(&env, 0x31, 72));
+    CHECK(ma1_fm_write(&env, 0, 0xac00));
+    CHECK(ma1_fm_write(&env, 0x32, 1));
+    CHECK(ma1_render(&env, 100000, b, 465));
+    double level = env.voices[0].op[1].attenuation;
+    CHECK(level >= 0 && level < 0.000001);
+    CHECK(ma1_render(&env, 100000, b, 112));
+    CHECK(env.voices[0].op[1].attenuation == 24);
+    CHECK(ma1_render(&env, 100000, b, 4000));
+    level = env.voices[0].op[1].attenuation;
+    CHECK(!env.seq.held && level > 24.08 && level < 24.09);
+    CHECK(ma1_fm_write(&fm, 0x32, 2));
+    CHECK(!fm.started && !fm.voices[0].hz && fm.seq.bank.words[0][2] == 0x2bc3);
+    CHECK(ma1_fm_write(&fm, 0x32, 0));
+    CHECK(ma1_fm_write(&fm, 0x13, 0xc008));
+    for (unsigned j = 0; j < 4; ++j)
+      CHECK(ma1_fm_write(&fm, 0, 0xac5f | (j << 8)));
+    CHECK(ma1_fm_write(&fm, 0x32, 1));
+    CHECK(ma1_render(&fm, 48000, a, 4800));
+    CHECK(fm.seq.held == 15 && a[27] > 32720 && a[82] == 0);
+    for (unsigned j = 0; j < 4800; ++j)
+      CHECK(a[j] >= 0);
+  }
+  {
     ma1_sequencer seq = {0};
     ma1_tick_events tick;
     CHECK(ma1_write(&seq, 0x10, 0x1234) && ma1_write(&seq, 0x30, 0x3210));
