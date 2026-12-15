@@ -2,10 +2,18 @@
 
 import unittest
 
-from ma5_fifo import boundaries, execution, stream_writes
+from ma5_fifo import boundaries, execution, port2_commands, stream_writes
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_hv_registers(self):
+        data = bytes.fromhex("74 83 00 26 80 18 84 bf 18 84 a0")
+        rows = [(i // 3, 2, v) for i, v in enumerate(data)]
+        self.assertEqual(list(port2_commands(rows)), [
+            (0, 500, bytes.fromhex("00 26 80"), 3),
+            (1, 536, bytes([191]), 1), (2, 536, bytes([160]), 1)])
+        self.assertEqual(list(stream_writes(rows)), [])
+
     def test_stream_writes(self):
         # Short registers, split long header and an embedded false header.
         data = [128, 0, 128, 124, 131, 128, 32, 56, 129, 133,

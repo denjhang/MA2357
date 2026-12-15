@@ -88,6 +88,33 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             r"""
     static uint32_t captured[2];
 #ifdef MA5_HV_STATE
+    static uint8_t regs[36];
+    if(a==0x2b03bc4u){
+        uint32_t base,sp;
+        if(uc_reg_read(uc,UC_X86_REG_EDI,&base) ||
+           uc_reg_read(uc,UC_X86_REG_ESP,&sp) ||
+           uc_mem_read(uc,base+0x6454,regs,35) ||
+           uc_mem_read(uc,sp+0x54,regs+35,1)) abort();
+        return;
+    }
+    if(a==0x2b06ddcu){
+        static FILE *blocks;
+        uint32_t sp,ctx,slot,ctrl[6],h[16]={0},release[128]={0};
+        if(!blocks) blocks=fopen("hv_blocks.bin","wb");
+        if(!blocks || uc_reg_read(uc,UC_X86_REG_ESP,&sp) ||
+           uc_reg_read(uc,UC_X86_REG_ECX,&ctx) ||
+           uc_mem_read(uc,sp+4,&slot,4) || uc_mem_read(uc,sp+16,h+1,4) ||
+           uc_mem_read(uc,ctx+0x1920,ctrl,sizeof ctrl) || ctrl[4]>128 ||
+           uc_mem_read(uc,ctrl[3],release,ctrl[4]*4) ||
+           uc_mem_read(uc,ctrl[5]+176,h+5,4) || uc_mem_read(uc,ctrl[5],h+6,4) ||
+           uc_mem_read(uc,slot+0xcc,h+7,16) ||
+           uc_mem_read(uc,slot+0xbc,h+11,1) || uc_mem_read(uc,slot+0xb4,h+12,1) ||
+           uc_mem_read(uc,slot+0xbb,h+13,1) || uc_mem_read(uc,slot+0xb6,h+14,1)) abort();
+        h[0]=captured[1]; h[2]=ctrl[0]; h[3]=ctrl[2]; h[4]=ctrl[4];
+        if(fwrite(h,sizeof h,1,blocks)!=1 || fwrite(regs,sizeof regs,1,blocks)!=1 ||
+           fwrite(release,sizeof release,1,blocks)!=1) abort();
+        return;
+    }
     if(a==0x2b06ee8u){
         static FILE *trace;
         uint32_t sp,z[4],h[5],v[70];
@@ -166,8 +193,10 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             s,
             anchor,
             """
-    { uc_hook taps[4];
+    { uc_hook taps[6];
 #ifdef MA5_HV_STATE
+      if(uc_hook_add(c->uc,&taps[4],UC_HOOK_CODE,hook_code,c,0x2b03bc4,0x2b03bc4) ||
+         uc_hook_add(c->uc,&taps[5],UC_HOOK_CODE,hook_code,c,0x2b06ddc,0x2b06ddc)) abort();
       if(uc_hook_add(c->uc,&taps[3],UC_HOOK_CODE,hook_code,c,0x2b06ee8,0x2b06ee8)) abort();
 #endif
 #ifdef MA5_DISPATCH

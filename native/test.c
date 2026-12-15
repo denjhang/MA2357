@@ -21,6 +21,42 @@
   } while (0)
 int main(void) {
   {
+    ma5_hv_port h;
+    ma5_hv_port_init(&h);
+    CHECK(!ma5_hv_write(&h, 499, 0) && !ma5_hv_write(&h, 537, 0));
+    CHECK(ma5_hv_write(&h, 500, 38));
+    CHECK(ma5_hv_write(&h, 509, 0x15) && ma5_hv_write(&h, 510, 0x26));
+    CHECK(!h.patch.data[0] && !h.patch.data[18]);
+    CHECK(ma5_hv_write(&h, 535, 0x84));
+    CHECK(h.patch.data[0] == 6 && h.patch.data[1] == 1 && h.patch.noisy);
+    CHECK(h.patch.data[17] == 2 && h.patch.data[18] == 166 && h.patch.data[19] == 2);
+    CHECK(ma5_hv_write(&h, 536, 0xcf) && h.channel == 15 && h.patch.pending);
+    CHECK(ma5_hv_write(&h, 536, 0xbf) && ma5_hv_write(&h, 536, 0xa0));
+    CHECK(!h.patch.pending && h.voice.reset && h.mute);
+  }
+  {
+    ma5_hv v = {0};
+    ma5_hv_patch p = {.pending = 1, .pitch = 65536};
+    uint32_t release[10];
+    int16_t wave[1024] = {1000};
+    const int16_t *waves[32] = {wave};
+    uint8_t regs[36] = {32};
+    regs[35] = 4;
+    for (unsigned i = 1; i < 8; ++i)
+      regs[8 + 3*i] = 127;
+    ma5_hv_init48(&p, release);
+    ma5_hv_decode(&p, regs);
+    ma5_hv_channel(&v, 32768, 32768, 16384, 0, 0);
+    int32_t l[48] = {0}, r[48] = {0};
+    CHECK(ma5_hv_render(&v, &p, waves, 32768, release, 10, l, r, 48));
+    CHECK(!l[0] && !r[47] && v.noise_state == 1 && v.level == 32768);
+    CHECK(ma5_hv_render(&v, &p, waves, 32768, release, 10, l, r, 48));
+    CHECK(l[0] == -1000 && r[47] == -500 && v.noise_state == 2);
+    p.pending = 0;
+    CHECK(ma5_hv_render(&v, &p, waves, 32768, release, 10, l, r, 48));
+    CHECK(l[0] == -1889 && l[9] == -1000 && !v.stage && !v.level);
+  }
+  {
     ma5_hv v = {0};
     const int16_t cycle[1024] = {-1001};
     const uint32_t release[] = {0, 16384};

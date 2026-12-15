@@ -6,8 +6,8 @@ from itertools import groupby
 from pathlib import Path
 
 
-def stream_writes(rows):
-    """Yield (callback, ring offset, bytes) for port 2's upper 992-byte page.
+def port2_commands(rows):
+    """Yield (callback, address, register bytes or None, payload length).
 
     The callback is the ordinal at the start of the command. A payload can
     include any byte, including a complete apparent command header.
@@ -29,8 +29,12 @@ def stream_writes(rows):
             address |= (second & 127) << 7
             width = 2 if second & 128 else 3
         if width < 3:
-            while not take() & 128:
-                pass
+            values = bytearray()
+            while True:
+                values.append(take())
+                if values[-1] & 128:
+                    break
+            yield cb, address, bytes(values), len(values)
             continue
         address |= (take() & 127) << 14
         low = take()
@@ -39,6 +43,14 @@ def stream_writes(rows):
             length |= (take() & 127) << 7
         for _ in range(length):
             take()
+        yield cb, address, None, length
+
+
+def stream_writes(rows):
+    """Yield (callback, ring offset, bytes) for port 2's upper 992-byte page."""
+    for cb, address, values, length in port2_commands(rows):
+        if values is not None:
+            continue
         start = max(address, 0x5C20)
         end = min(address + length, 0x6000)
         if start < end:

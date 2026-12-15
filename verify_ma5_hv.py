@@ -1,5 +1,8 @@
 """Compare the MA5 HV signal path with local M5_EmuHw using local wave slots."""
 import ctypes as C
+import csv
+from itertools import groupby
+from ma5_fifo import commands, port2_commands
 from pathlib import Path
 from random import Random
 from struct import pack, unpack, iter_unpack, pack_into
@@ -19,13 +22,97 @@ class Voice(C.Structure):
     _fields_ = [('osc', Osc * 8), ('history', I * 4), ('excitation', I),
                 ('gain', U * 2), ('level', U), ('noisy', C.c_uint8),
                 ('reset', C.c_uint8), ('pending', C.c_uint8), ('stage', U),
-                ('age', U), ('duration', U), ('decay', U), ('channel', U * 2), ('latched', U * 2)]
+                ('age', U), ('duration', U), ('decay', U), ('channel', U * 2),
+                ('latched', U * 2), ('noise_state', U)]
 
 
 class Patch(C.Structure):
     _fields_ = [('data', C.c_uint8 * 48), ('pending', C.c_uint8), ('noisy', C.c_uint8),
                 ('shift', C.c_uint8), ('bypass', C.c_uint8), ('frequency', C.c_uint16),
                 ('pitch', U), ('rate', U), ('decay', U * 2)]
+
+
+class Port(C.Structure):
+    _fields_ = [('voice', Voice), ('patch', Patch), ('release', U * 10),
+                ('regs', C.c_uint8 * 36), ('channel', C.c_uint8),
+                ('mute', C.c_uint8), ('center', C.c_uint8)]
+
+
+def replay_ports(directory, lib, waves):
+    """Isolated, constant-channel HV probes with no split FIFO commands."""
+    ref = (directory / 'aux.s32').read_bytes()
+    result = bytearray(len(ref))
+    with (directory / 'writes.csv').open() as f:
+        rows = [tuple(map(int, row)) for row in csv.reader(f)]
+    delta = 2**32 // ((0x3998 >> 2) * 0x43d0000 // 1000000)
+    starts = iter(t - t*(delta-16384)//delta for t, a, _ in commands(rows) if a == 474)
+    updates = [(cb, a, v) for cb, a, v, _ in port2_commands(rows)
+               if v and (a == 483 or 500 <= a <= 536)]
+    events = {}
+    first = None
+    for _, group in groupby(updates, key=lambda x: x[0]):
+        batch = list(group)
+        if batch[0][1] == 483:
+            tick = next(starts) + 2
+            if first is None:
+                first = tick - 1
+        else:
+            tick += 20
+        events[tick] = batch
+    assert first is not None and len(ref) % 384 == 0
+    meta = (directory / 'hv_blocks.bin').read_bytes()
+    controls = {row[7:11] for row in iter_unpack('<16I36s128I', meta)}
+    buses = list(dict.fromkeys(row[2] for row in iter_unpack('<16I36s128I', meta)))
+    assert len(controls) == 1
+    assert len(buses) == 2
+    level, lp, rp, pitch = controls.pop()
+    h = Port()
+    lib.ma5_hv_port_init(C.byref(h))
+    bus = buses[0]
+    for ms in range(first, len(ref)//384):
+        for _, a, data in events.get(ms, ()):
+            if a == 483:
+                continue
+            bus = buses[1]
+            for i, value in enumerate(data):
+                assert lib.ma5_hv_write(C.byref(h), a+i, value)
+        l, r = (I * 48)(), (I * 48)()
+        assert lib.ma5_hv_block(C.byref(h), waves, bus, level, lp, rp, pitch, l, r, 48)
+        pack_into('<96i', result, ms*384, *(v for pair in zip(l, r) for v in pair))
+    if ref != result:
+        i = next(i // 8 for i, (a, b) in enumerate(zip(result, ref)) if a != b)
+        raise AssertionError(('HV port mismatch', i, result[i*8:i*8+8], ref[i*8:i*8+8]))
+    print(f'{len(events)} HV port callbacks reproduce {len(ref)//8} auxiliary frames')
+
+
+def replay_blocks(directory, lib, waves):
+    """Drive a continuous C voice using register and channel inputs only."""
+    ref = (directory / 'aux.s32').read_bytes()
+    result = bytearray(len(ref))
+    v, p = Voice(), Patch()
+    release = (U * 10)()
+    lib.ma5_hv_init48(C.byref(p), release)
+    count = end = 0
+    blocks = (directory / 'hv_blocks.bin').read_bytes()
+    for row in iter_unpack('<16I36s128I', blocks):
+        frame, n, bus, rate, size = row[:5]
+        assert frame >= end and 0 < n <= 64 and rate == p.rate
+        assert tuple(p.decay) == row[5:7]
+        assert size == len(release) and tuple(release) == row[17:17+size]
+        level, left, right, p.pitch, p.pending, mute, center, v.reset = row[7:15]
+        lib.ma5_hv_decode(C.byref(p), row[16])
+        lib.ma5_hv_channel(C.byref(v), level, left, right, mute, center)
+        l, r = (I * n)(), (I * n)()
+        assert lib.ma5_hv_render(C.byref(v), C.byref(p), waves, bus, release, size, l, r, n)
+        end = min(frame + n, len(ref)//8)
+        for j in range(end - frame):
+            pack_into('<ii', result, (frame+j)*8, l[j], r[j])
+        count += 1
+    assert any(ref) and count
+    if ref != result:
+        i = next(i // 8 for i, (a, b) in enumerate(zip(result, ref)) if a != b)
+        raise AssertionError(('HV block mismatch', i, result[i*8:i*8+8], ref[i*8:i*8+8]))
+    print(f'{count} HV control blocks reproduce {len(ref)//8} auxiliary frames')
 
 
 def replay(directory, lib, waves, addresses):
@@ -83,7 +170,7 @@ def replay(directory, lib, waves, addresses):
 
 def main(path):
     lib = C.CDLL(str(Path(path).resolve()))
-    for name in ('channel', 'gain', 'excitation', 'mix'):
+    for name in ('channel', 'gain', 'excitation', 'mix', 'decode', 'init48', 'port_init'):
         getattr(lib, 'ma5_hv_' + name).restype = None
     f.load('dll/f2702720d017/M5_EmuHw.dll')
     cpu = f.cpu
@@ -100,6 +187,9 @@ def main(path):
         waves[i] = (C.c_int16 * 1024).from_buffer_copy(cpu.mem_read(addr, 2048))
     p = Patch()
     for directory in sys.argv[2:]:
+        if (Path(directory) / 'hv_blocks.bin').exists():
+            replay_blocks(Path(directory), lib, waves)
+            replay_ports(Path(directory), lib, waves)
         replay(Path(directory), lib, waves, addresses)
 
     def check_setup():

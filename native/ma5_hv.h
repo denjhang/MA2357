@@ -17,6 +17,7 @@ typedef struct {
   uint8_t reset, pending;
   uint32_t stage, age, duration, decay;
   uint32_t channel[2], latched[2];
+  uint32_t noise_state;
 } ma5_hv;
 
 typedef struct {
@@ -25,6 +26,32 @@ typedef struct {
   uint16_t frequency;
   uint32_t pitch, rate, decay[2];
 } ma5_hv_patch;
+
+/* Latch the 500..535 register image on a write to 535. Gate (536),
+   pitch, sample rate and decay coefficients are supplied separately. */
+void ma5_hv_decode(ma5_hv_patch *p, const uint8_t regs[36]);
+
+/* Initialize the 48 kHz hardware timing constants. */
+void ma5_hv_init48(ma5_hv_patch *p, uint32_t release[10]);
+
+typedef struct {
+  ma5_hv voice;
+  ma5_hv_patch patch;
+  uint32_t release[10];
+  uint8_t regs[36], channel, mute, center;
+} ma5_hv_port;
+
+void ma5_hv_port_init(ma5_hv_port *h);
+int ma5_hv_write(ma5_hv_port *h, unsigned address, uint8_t value);
+int ma5_hv_block(ma5_hv_port *h, const int16_t *const waves[32], uint32_t bus,
+                 uint32_t level, uint32_t left_pan, uint32_t right_pan,
+                 uint32_t pitch, int32_t *left, int32_t *right, unsigned frames);
+
+/* One hardware block, 1..64 frames. Call ma5_hv_channel first. */
+int ma5_hv_render(ma5_hv *v, const ma5_hv_patch *p,
+                  const int16_t *const waves[32], uint32_t bus,
+                  const uint32_t *release, uint32_t count,
+                  int32_t *left, int32_t *right, unsigned frames);
 
 /* Call on envelope restart or live parameter refresh. Keeps phase intact. */
 int ma5_hv_setup(ma5_hv *v, const ma5_hv_patch *p,

@@ -1,5 +1,100 @@
 #include "ma5_hv.h"
 #include <math.h>
+#include <string.h>
+
+void ma5_hv_port_init(ma5_hv_port *h) {
+  memset(h, 0, sizeof *h);
+  ma5_hv_init48(&h->patch, h->release);
+}
+
+int ma5_hv_write(ma5_hv_port *h, unsigned address, uint8_t value) {
+  if (address < 500 || address > 536)
+    return 0;
+  if (address == 536) {
+    h->channel = value & 15;
+    h->voice.reset |= (value >> 4) & 1;
+    h->mute = (value >> 5) & 1;
+    h->patch.pending = (value >> 6) & 1;
+  } else {
+    h->regs[address - 500] = value;
+    if (address == 535) {
+      ma5_hv_decode(&h->patch, h->regs);
+      h->center = (value >> 1) & 1;
+    }
+  }
+  return 1;
+}
+
+int ma5_hv_block(ma5_hv_port *h, const int16_t *const waves[32], uint32_t bus,
+                 uint32_t level, uint32_t left_pan, uint32_t right_pan,
+                 uint32_t pitch, int32_t *left, int32_t *right, unsigned frames) {
+  h->patch.pitch = pitch;
+  ma5_hv_channel(&h->voice, level, left_pan, right_pan, h->mute, h->center);
+  return ma5_hv_render(&h->voice, &h->patch, waves, bus, h->release, 10,
+                       left, right, frames);
+}
+
+void ma5_hv_init48(ma5_hv_patch *p, uint32_t release[10]) {
+  p->rate = 48000;
+  p->decay[0] = 1067870819u; /* t_decay3[44], Q30 */
+  p->decay[1] = 1u << 30;
+  for (unsigned i = 0; i < 10; ++i)
+    release[i] = 32768u - (32768u * i) / 9;
+}
+
+static uint16_t number(const uint8_t *d) {
+  return (uint16_t)(((d[0] & 7) << 7) | (d[1] & 127));
+}
+
+void ma5_hv_decode(ma5_hv_patch *p, const uint8_t regs[36]) {
+  for (unsigned i = 0; i < 8; ++i) {
+    p->data[2*i] = regs[i] & 31;
+    p->data[2*i+1] = (regs[i] >> 5) & 1;
+    const uint8_t *src = regs + 8 + i*3;
+    uint8_t *dst = p->data + 16 + i*4;
+    uint16_t f = number(src + 1);
+    dst[0] = src[0] & 127;
+    dst[1] = (src[1] >> 3) & 7;
+    dst[2] = (uint8_t)f;
+    dst[3] = (uint8_t)(f >> 8);
+  }
+  p->shift = (regs[33] >> 3) & 7;
+  p->frequency = number(regs + 33);
+  p->noisy = (regs[35] >> 2) & 1;
+  p->bypass = regs[35] & 1;
+}
+
+int ma5_hv_render(ma5_hv *v, const ma5_hv_patch *p,
+                  const int16_t *const waves[32], uint32_t bus,
+                  const uint32_t *release, uint32_t count,
+                  int32_t *left, int32_t *right, unsigned frames) {
+  if (!frames || frames > 64 || !p->rate || (count && !release))
+    return 0;
+  if (ma5_hv_refresh(v, p->noisy))
+    ma5_hv_setup(v, p, waves);
+  /* 6ddc takes both output gains before gate transitions. A new latch
+     therefore affects the next block, even on mid-block restarts. */
+  ma5_hv_gain(v, bus, p->bypass);
+  if (!p->pending && v->stage > 1) {
+    v->age = 0;
+    v->stage = 1;
+    ma5_hv_setup(v, p, waves);
+  } else if (p->pending && !v->stage) {
+    v->stage = 3;
+    ma5_hv_setup(v, p, waves);
+  }
+  /* 1d060 returns the old high half. All bits of the shifted word
+     participate in the feedback addition. */
+  uint32_t x = v->noise_state;
+  v->noise_state = 2u*x + (((x >> 31) ^ (x >> 2)) | (x == 0));
+  ma5_hv_excitation(v, (int16_t)(x >> 16));
+  for (unsigned i = 0; i < frames; ++i) {
+    if (ma5_hv_envelope(v, release, count))
+      ma5_hv_setup(v, p, waves);
+    ma5_hv_mix(v, left + i, right + i);
+  }
+  return 1;
+}
 
 /* 6b48. Switching out of noise first releases the old bank. */
 int ma5_hv_refresh(ma5_hv *v, uint8_t next_noisy) {
