@@ -29,6 +29,30 @@ def melody_rows():
     return rows
 
 
+def check_sample_regions(rom, root):
+    starts = (0x301C, 0x2A4E, 0x31F2, 0x38D6, 0x3B42, 0x4CAE, 0x41C0,
+              0xD4B4, 0xDC74, 0xCBF2, 0xDF52, 0xE240, 0xD17E, 0xE686,
+              0xE81A, 0xE9E4, 0xEB92, 0xEF8C, 0xF790, 0xFB84, 0xFD76,
+              0xF55C, 0x560E, 0x637E, 0x74AA, 0x8646, 0x95B6, 0xA814, 0xBBCA)
+    segments = [rom[a:min(b for b in starts + (len(rom),) if b > a)] for a in starts]
+    for name, revisions, count in (
+        ("ma2syn.dll", ["c263ad87b1f9"], 7),
+        ("ma3smwemu.dll", ["fe23024433ab"], 7),
+        ("M5_EmuHw.dll", ["665c88dffb84", "953a01844c11", "f2702720d017"], 7),
+        ("M7_EmuHw.dll", ["9943a62862e2", "d1aec3bbc9bb"], 29),
+    ):
+        for revision in revisions:
+            path = root / revision / name
+            if not path.exists():
+                print("Skipped missing", path)
+                continue
+            data = path.read_bytes()
+            hits = [i for i, segment in enumerate(segments) if segment in data]
+            require(hits == list(range(count)), f"{path}: segments {hits}")
+            require(data.find(rom) == (0x20F0E0 if count == 29 else -1), str(path))
+            print(revision, name, count, "matching sample regions")
+
+
 def check_tables(dm, dll_root):
     text = (Path(__file__).parent / "native/tables.inc").read_text(encoding="utf8")
     melody = bytes(array(text, "t_melody"))
@@ -85,6 +109,8 @@ def check_tables(dm, dll_root):
             require(hashlib.sha256(rom64).hexdigest() ==
                     "9de9d99125ad7d37234301bdb953b886475ce4586cf45f2c97be2a347aac6904",
                     f"{folder} ROM revision")
+        if dll_root:
+            check_sample_regions(rom64, dll_root)
         source = dm / "libymf825_ma3/src/wave_drum.cpp"
         other = source.read_text(encoding="utf8")
         raw = other.split("PRESET_RAW[", 1)[1].split("};", 1)[0]
