@@ -302,6 +302,12 @@ static int hv_step(player *p) {
   return n != 0;
 }
 
+/* The x86 pitch register discards the low code bit for both ordinary
+   voices and speech. A one-bit error can shorten the HV period. */
+static unsigned ma5_pitch_ratio(const channel *c) {
+  return (ma5_bend_code(c->bend >> 7, c->bend_range) & ~1u) << 6;
+}
+
 static int hv_live(player *p) {
   memset(p->aux, 0, sizeof p->aux);
   if (!p->hv_start || p->frame < p->hv_start)
@@ -332,7 +338,7 @@ static int hv_live(player *p) {
   unsigned bus = p->bus_gain * (p->hv_port.mute ? 1 : 8);
   return ma5_hv_block(&p->hv_port, waves, bus, ma5_gain_scale(gain),
                       ma5_gain_scale(pan[0]), ma5_gain_scale(pan[1]),
-                      64 * ma5_bend_code(c->bend >> 7, c->bend_range),
+                      ma5_pitch_ratio(c),
                       p->aux[0], p->aux[1], 48);
 }
 
@@ -681,7 +687,7 @@ static void controls(player *p, int j) {
   unsigned ratio;
   if (p->model == 5) {
     /* M5_EmuHw 4354 drops bit zero of the 12-bit FIFO multiplier. */
-    ratio = (ma5_bend_code(c->bend >> 7, c->bend_range) & ~1u) << 6;
+    ratio = ma5_pitch_ratio(c);
     set_gain_target(c, p->master);
     ma5_pan_indices(c->pan_target, c->pan);
     if (!c->gain_set || !p->reference_mode) {
