@@ -317,11 +317,78 @@ def check_scripts(lib):
         'X0ふぅ',
         'X0わぁん',
     ]
+    holds = [
+        'X0あ^－',
+        'X0あ－^－',
+        'X0あ－^－－',
+        'X0あ^－^－',
+        'X0あ^－－^－',
+        'X0あ_－',
+        'X0あ－_－',
+        'X0あ^－_－',
+        'X0あ～',
+        'X0あ^～',
+        'X0あ～～^～',
+        'X0あ<～',
+        'X0あ<～～^～',
+        'X0あ>～',
+        'X0あW5－',
+        'X0あW5<～',
+        'X0あS52－',
+        'X0あS52～',
+        'X0S58き～～^～S50～^～',
+        'X0あ^－い',
+        'X0あ^－^－い',
+        'X0あ^－－－',
+        'X0あ－^－－－',
+        'X0あ－－^－－',
+        'X0あ^～^～^～',
+        'X0あ－<－',
+        'X0あ<－',
+        'X0あ>－',
+        'X0あ<あ',
+        'X0あ>あ',
+        'X0^あ－',
+        'X0あ^－い',
+        'X0あ_－－',
+        'X0あ－^－－－い',
+        'X0あ<～い',
+        'X0あ<～～',
+        'X0あ<～>～',
+        'X0あ^^～_～',
+        'X0あ～－～',
+        'X0あW2～W5～',
+        'X0あS55^～',
+        'X0あS55_～',
+        'X0あS55<～',
+        'X0あ～^～^～^～^～^～^～^～^～^～',
+        'X0あW2～い',
+        'X0い－^－',
+        'X0W1あW2^～W4^～い',
+    ]
+    limits = [
+        'X0S56あ^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-',
+        'X0S56あ^-^-^-^-^-^-^-^-^-^-^-',
+        'X0S56あ^-^-^-^-^-^-^-^-^-^-^-^-',
+        'X0S56あ^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-',
+        'X0S56あ^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-',
+        'X0S56あ^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-^-',
+        'X0あ^9い^3う',
+        'X0あ^9い^3う_え',
+        'X0あ_9い_3う',
+        'X0あ^12い',
+        'X0あ^10い',
+        'X0あ^11い',
+        'X0あ^9い^9う',
+        'X0あ^9い^2う^え^お_あ',
+    ]
     fn = lib.ma5_hv_script
     fn.argtypes = [C.c_char_p, C.c_size_t, C.c_void_p, C.c_size_t, C.POINTER(C.c_uint)]
     fn.restype = C.c_size_t
     for inputs, expected in (
         (scripts, '230727e8ab63a30a821f72cc4aa3bcb9d65fb785f066678525c137e19e9ec9b5'),
+        (limits, 'c62e59f8ff4137fb06de31dc563b14e8ddfd94e2251ab946826f7800654115b0'),
+        (holds, '442a4997a35c31179de0d570a4d17bc7277df329b42821c924e214533b4ab605'),
         (controls, '00b7d1b860c6b5662a4f8a618c80063cef16b2227d8cacc15572fc579ff8a934'),
     ):
         digest = hashlib.sha256()
@@ -342,7 +409,7 @@ def check_scripts(lib):
     for invalid in (b'HV#JX0', b'HV#JX0S', b'HV#JX0B1' + bytes([130]), b'HV#EX0a'):
         if fn(invalid, len(invalid), None, 0, None):
             raise AssertionError(invalid)
-    print(len(scripts) + len(controls), 'Japanese script event streams match')
+    print(len(scripts) + len(controls) + len(holds) + len(limits), 'Japanese script event streams match')
 
     # Optional original-score check. Only the digest and event count are public.
     trace = os.environ.get('MA5_HV_SCRIPT_TRACE')
@@ -353,13 +420,29 @@ def check_scripts(lib):
         data = Path(score).read_bytes()
         if hashlib.sha256(data).hexdigest() != '25fd153ac7ee4dedba5519de5233260e26691a5231db47ec48a6a9fa1b3813f9':
             raise ValueError('expected original 25fd153a')
-        pos = data.index(b'Msc\x0a') + 4
-        raw = data[pos+4:pos+4+int.from_bytes(data[pos:pos+4], 'big')]
-        out = C.create_string_buffer(4096)
-        ticks = C.c_uint()
-        size = fn(raw, len(raw), out, len(out), C.byref(ticks))
-        if not size or ticks.value != 34:
-            raise AssertionError('X10 timing')
+        # Each Msc script was also triggered in isolation in the original engine.
+        digest = hashlib.sha256()
+        for index in (*range(13), 14):
+            pos = data.index(b'Msc' + bytes([index])) + 4
+            raw = data[pos+4:pos+4+int.from_bytes(data[pos:pos+4], 'big')]
+            out = C.create_string_buffer(4096)
+            size = fn(raw, len(raw), out, len(out), None)
+            if not size:
+                raise AssertionError(('unsupported script', index))
+            digest.update(out.raw[:size])
+        if digest.hexdigest() != '2921cf02bbe4114f1727e689415e1a6353e6b5fa9bce1070e9769b5a4d1088d5':
+            raise AssertionError('isolated script events differ')
+        print('All 14 isolated script streams match')
+        expected = []
+        for index, duration, repeats in ((10, 34, 8), (5, 54, 3)):
+            pos = data.index(b'Msc' + bytes([index])) + 4
+            raw = data[pos+4:pos+4+int.from_bytes(data[pos:pos+4], 'big')]
+            out = C.create_string_buffer(4096)
+            ticks = C.c_uint()
+            size = fn(raw, len(raw), out, len(out), C.byref(ticks))
+            if not size or ticks.value != duration:
+                raise AssertionError(('script timing', index))
+            expected.extend([out.raw[:size]] * repeats)
         stream = bytearray()
         count = 0
         for line in Path(trace).read_text().splitlines():
@@ -371,13 +454,13 @@ def check_scripts(lib):
             if len(fields) == 5:
                 stream.extend(bytes.fromhex(fields[4]))
             elif stream:
-                if count < 8 and stream != out.raw[:size]:
-                    raise AssertionError(('X10 event mismatch', count))
+                if count >= len(expected) or stream != expected[count]:
+                    raise AssertionError(('script event mismatch', count))
                 count += 1
                 stream.clear()
-        if count < 8:
-            raise AssertionError('short X10 trace')
-        print('Eight original X10 triggers match at 34 ticks each')
+        if count != len(expected) or stream:
+            raise AssertionError('incomplete speech trace')
+        print('Eight X10 and three X5 triggers match')
 
 
 def check_commands(lib):

@@ -132,13 +132,91 @@ static const hv_syllable *hv_lookup(const uint8_t *s, size_t n) {
   return single;
 }
 
+/* Each held segment contributes a time interval to a single note.
+   Keep unscaled times until the final duration is known. */
+typedef struct {
+  unsigned end, gain, control, slur;
+  int bend;
+} hv_segment;
+
+typedef struct {
+  hv_segment parts[48];
+  unsigned count, initial_gain, last_control;
+  int initial_bend;
+} hv_contour;
+
+static int hv_point(uint8_t *buf, unsigned width, unsigned pos, int value) {
+  if (*buf >= 32)
+    return 0;
+  uint8_t *p = buf + 1 + width * (*buf)++;
+  p[0] = (uint8_t)pos;
+  /* The relative bend accumulator continues past either wire limit. */
+  if (value < 0)
+    value = 0;
+  if (value > 16383)
+    value = 16383;
+  p[1] = value & 127;
+  if (width == 3)
+    p[2] = value >> 7;
+  return 1;
+}
+
+static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
+                         unsigned duration) {
+  uint8_t pitch[97] = {0}, gain[65] = {0}, slurs[49] = {0};
+  int bend = shape->initial_bend;
+  unsigned level = shape->initial_gain, start = 0;
+  unsigned last_pitch = 0, last_gain = 0, slur = 0;
+  hv_point(pitch, 3, 0, bend);
+  hv_point(gain, 2, 0, level);
+  for (unsigned i = 0; i < shape->count; ++i) {
+    const hv_segment *part = shape->parts + i;
+    unsigned span = part->end - start, pos = start * 127 / duration;
+    if (bend != part->bend) {
+      if (start != last_pitch && !hv_point(pitch, 3, pos, bend))
+        return 0;
+      unsigned fraction = part->bend < bend ? 20 : 127;
+      if (!hv_point(pitch, 3, (start * 127 + fraction * span) / duration, part->bend))
+        return 0;
+      last_pitch = fraction == 127 ? part->end : 0;
+      bend = part->bend;
+    }
+    if (level != part->gain) {
+      if (start != last_gain && !hv_point(gain, 2, pos, level))
+        return 0;
+      if (!hv_point(gain, 2, (start * 127 + 64 * span) / duration, part->gain))
+        return 0;
+      last_gain = 0;
+      level = part->gain;
+    }
+    if (i && part->slur != slur) {
+      slurs[++slurs[0]] = (uint8_t)pos;
+      slur = part->slur;
+    }
+    start = part->end;
+  }
+  if (last_pitch != duration && !hv_point(pitch, 3, 127, bend))
+    return 0;
+  if (!hv_point(gain, 2, 127, level))
+    return 0;
+  unsigned a = 1 + 3 * pitch[0], b = 1 + 2 * gain[0], c = 1 + slurs[0];
+  if (a + b + c > 192)
+    return 0;
+  memcpy(result, pitch, a);
+  memcpy(result + a, gain, b);
+  memcpy(result + a + b, slurs, c);
+  return a + b + c;
+}
+
 static int hv_record(uint8_t *out, size_t cap, size_t *used, unsigned delay,
                      unsigned pitch, unsigned level, unsigned duration,
-                     const char *phones, const char *link, unsigned from, unsigned to) {
-  static const uint8_t tail[] = {2,0,0,64,127,0,64,2,0,96,127,96,0};
+                     const char *phones, const char *link, const hv_contour *shape) {
+  uint8_t tail[192];
   size_t a = strlen(phones), b = strlen(link);
-  unsigned extra = from > to ? 3 : 0;
-  size_t len = (a ? 21 + extra + a + b + (duration >= 128) : 3) + (delay >= 128);
+  unsigned bytes = a ? hv_curve(tail, shape, duration) : 0;
+  if (a && (!bytes || bytes + 2 + a + b > 127))
+    return 0;
+  size_t len = (a ? 8 + bytes + a + b + (duration >= 128) : 3) + (delay >= 128);
   if (delay > 16383 || duration > 16383 || cap - *used < len)
     return 0;
   if (out) {
@@ -155,31 +233,34 @@ static int hv_record(uint8_t *out, size_t cap, size_t *used, unsigned delay,
         ++p;
       }
       p[4] = duration & 127;
-      p[5] = (uint8_t)(15 + extra + a + b);
+      p[5] = (uint8_t)(2 + bytes + a + b);
       p[6] = 0;
       p[7] = (uint8_t)(a + b);
       memcpy(p + 8, phones, a);
       memcpy(p + 8 + a, link, b);
-      uint8_t *curve = p + 8 + a + b;
-      memcpy(curve, tail, sizeof tail);
-      curve[2] = from & 127;
-      curve[3] = from >> 7;
-      if (extra) {
-        memcpy(curve + 7, tail + 4, sizeof tail - 4);
-        curve[0] = 3;
-        curve[4] = 20;
-        curve[5] = to & 127;
-        curve[6] = to >> 7;
-        curve += 3;
-      }
-      curve[5] = to & 127;
-      curve[6] = to >> 7;
+      memcpy(p + 8 + a + b, tail, bytes);
     } else {
       p[1] = 0xff;
       p[2] = 0;
     }
   }
   *used += len;
+  unsigned last = 0;
+  for (unsigned i = 1; a && i < shape->count; ++i) {
+    if (!shape->parts[i].control)
+      continue;
+    unsigned at = shape->parts[i-1].end;
+    if (at - last > 127 || cap - *used < 4)
+      return 0;
+    if (out) {
+      out[*used] = (uint8_t)(at - last);
+      out[*used+1] = 0xb0;
+      out[*used+2] = 0x14;
+      out[*used+3] = (uint8_t)shape->parts[i].control;
+    }
+    *used += 4;
+    last = at;
+  }
   return 1;
 }
 
@@ -189,7 +270,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   static const unsigned volume[] = {32,45,64,89,127};
   unsigned pitch = 128, level = 89, speed = 50, delay = 0, total = 0;
   unsigned prev_pitch = 0, prev_level = 0, duration = 0, gap = 0, base = 0;
-  unsigned from = 8192, to = 8192, bend = 8192, control = 0;
+  int to = 8192, bend = 8192;
+  unsigned control = 0, gain = 96, last_gain = 96;
+  hv_contour shape = {0};
   size_t used = 0;
   const char *prev = "";
   if (!s || n < 7 || memcmp(s, "HV#JX", 5) || (s[5] < '0' || s[5] > '9'))
@@ -212,10 +295,16 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       ++i;
       if (i < n && s[i] >= '1' && s[i] <= '9')
         count = s[i++] - '0';
-      int target = (int)bend + (c == '^' ? 700 : -700) * (int)count;
-      if (target < 0 || target > 16383)
+      if (i < n && s[i] >= '0' && s[i] <= '9')
+        count = 10 * count + s[i++] - '0';
+      if (bend < -1000000 || bend > 1000000)
         return 0;
-      bend = (unsigned)target;
+      bend += (c == '^' ? 700 : -700) * (int)count;
+    } else if (c == '<' || c == '>') {
+      gain = c == '<' ? gain + 1 : gain - 1;
+      if (gain > 127)
+        return 0;
+      ++i;
     } else if (c == 'L' && n-i >= 2 && (s[i+1] == '0' || s[i+1] == '1')) {
       i += 2;
     } else if (c == 'W' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
@@ -237,20 +326,28 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         return 0;
       i += c == ' ' ? 1 : 2;
     } else if (duration && !gap && (c == '-' || (n-i >= 2 && c == 0x81 &&
-               (s[i+1] == 0x5b || s[i+1] == 0x7c)))) {
-      /* A control inside a held syllable needs a multi-point curve. */
-      if (bend != to || control || duration >= 48 * base)
+               (s[i+1] == 0x5b || s[i+1] == 0x7c || s[i+1] == 0x60)))) {
+      if (shape.count >= 48)
         return 0;
-      duration += base;
+      if (control)
+        shape.last_control = duration;
+      duration += base > speed ? base - speed : 1;
+      shape.parts[shape.count++] = (hv_segment){duration, gain, control,
+                                                c == 0x81 && s[i+1] == 0x60, bend};
+      control = 0;
+      to = bend;
+      last_gain = gain;
       i += c == '-' ? 1 : 2;
     } else if ((c == '.' || c == ',') && duration && !control && i+1 < n) {
       unsigned pause = duration + gap + (c == '.' ? 2 : 1) * (60-speed);
-      if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "", from, to) ||
-          !hv_record(out, cap, &used, pause, 0, 0, 0, "", "", 0, 0))
+      if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "", &shape) ||
+          !hv_record(out, cap, &used, pause - shape.last_control, 0, 0, 0, "", "", NULL))
         return 0;
       total += pause;
       duration = gap = 0;
       to = bend = 8192;
+      gain = last_gain = 96;
+      shape.last_control = 0;
       ++i;
     } else {
       const hv_syllable *v = hv_lookup(s+i, n-i);
@@ -259,13 +356,14 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       if (duration) {
         const char *link = !gap && (v->phones[1] == 0 || v->phones[0] == 'N')
                            ? v->phones : "";
-        if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, link, from, to))
+        if (!hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, link, &shape))
           return 0;
       }
       delay = duration + gap;
       if (delay > 16383 || total > UINT32_MAX - 65536)
         return 0;
       total += delay;
+      delay -= shape.last_control;
       gap = 0;
       if (control) {
         if (delay > 127 || cap - used < 4)
@@ -279,21 +377,24 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         used += 4;
         control = delay = 0;
       }
-      /* Upward changes slide from the previous bend. Downward changes
-         reach the target at position 20 of 127. Each step is 700 units around 8192. */
-      from = to;
+      shape.count = 1;
+      shape.initial_bend = to;
+      shape.initial_gain = last_gain;
+      shape.last_control = 0;
       to = bend;
-      unsigned nominal = v->ticks + 50;
-      duration = base = nominal > speed ? nominal - speed : 1;
+      last_gain = gain;
+      base = v->ticks + 50;
+      duration = base > speed ? base - speed : 1;
+      shape.parts[0] = (hv_segment){duration, gain, 0, 0, bend};
       prev = v->phones;
       prev_pitch = pitch;
       prev_level = level;
       i += v->second ? 4 : 2;
     }
   }
-  if (duration && !hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "", from, to))
+  if (duration && !hv_record(out, cap, &used, delay, prev_pitch, prev_level, duration, prev, "", &shape))
     return 0;
-  if (control || (!duration && !gap) || !hv_record(out, cap, &used, duration+gap, 0, 0, 0, "", "", 0, 0))
+  if (control || (!duration && !gap) || !hv_record(out, cap, &used, duration+gap-shape.last_control, 0, 0, 0, "", "", NULL))
     return 0;
   if (ticks)
     *ticks = total + duration + gap;
