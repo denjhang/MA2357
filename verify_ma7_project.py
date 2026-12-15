@@ -42,7 +42,7 @@ def describe(record, address, drum):
             if params[9] & 128:
                 refs.append(f"R{index}")
             else:
-                refs.append(f"P{index}" if 66 <= index <= 127 else f"??({index})")
+                refs.append(f"P{index}" if 66 <= index <= 127 else f"待核({index})")
     return name + " " + ("/".join(dict.fromkeys(refs)) or "WT?")
 
 

@@ -101,7 +101,7 @@
 | 88 | NewAgePd FM | NewAgePd FM | NewAgePd FM |
 | 89 | Warm Pad FM | Warm Pad FM | Warm Pad2 FM |
 | 90 | PolySyPd FM | PolySyPd FM | PolySyPd FM |
-| 91 | ChoirPad FM | ChoirPad FM | ChoirPad2 P68/P67/??(0) |
+| 91 | ChoirPad FM | ChoirPad FM | ChoirPad2 P68/P67/待核(0) |
 | 92 | BowedPad FM | BowedPad FM | BowedPad FM |
 | 93 | MetalPad FM | MetalPad FM | MetalPad FM |
 | 94 | Halo Pad FM | Halo Pad FM | Halo Pad FM |
