@@ -160,7 +160,7 @@ typedef struct {
 
 typedef struct {
   hv_segment parts[48];
-  unsigned count, initial_gain, last_control, reset;
+  unsigned count, initial_gain, last_control, reset, question;
   int initial_bend;
 } hv_contour;
 
@@ -188,6 +188,17 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
   unsigned last_pitch = 0, last_gain = 0, slur = 0;
   hv_point(pitch, 3, 0, bend);
   hv_point(gain, 2, 0, level);
+  if (shape->question) {
+    hv_point(pitch, 3, 64, bend + 300);
+    hv_point(pitch, 3, 96, bend + 700);
+    hv_point(pitch, 3, 127, bend + 1700);
+    hv_point(gain, 2, 64, level);
+    hv_point(gain, 2, 127, level + 1);
+    memcpy(result, pitch, 13);
+    memcpy(result + 13, gain, 7);
+    result[20] = 0;
+    return 21;
+  }
   /* An ampersand preserves the previous endpoints on the wire, then
      emits the new origin at the same timestamp. */
   if (shape->reset) {
@@ -322,9 +333,19 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     ++first;
   unsigned quick_bend = 0, reset = 0, control_gap = 0;
   unsigned fixed_length = 0;
+  unsigned accent = 0;
   int pitch_dir = 0, gain_dir = 0;
   for (size_t i = first; i < n;) {
     unsigned c = s[i];
+    if (c == 0x81 && i+1 < n && (s[i+1] == 0x4f || s[i+1] == 0x48)) {
+      c = s[++i] == 0x4f ? '^' : '?';
+    }
+    if (c == ';') {
+      if (!duration)
+        accent = 2;
+      ++i;
+      continue;
+    }
     if (c == '&' || c == '/') {
       reset = c == '&' ? 1 : 2;
       bend = 8192;
@@ -399,7 +420,8 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       i += 2;
     } else if (c == ' ' || (n-i >= 2 && ((c == 0x82 && s[i+1] == 0xc1) ||
                                          (c == 0x81 && s[i+1] == 0x40)))) {
-      gap += c != 0x82 ? (speed < 60 ? 60 - speed : 1) : speed < 56 ? 56 - speed : 1;
+      unsigned length = c != 0x82 ? 60 : fixed_length ? 58 : 56;
+      gap += length > speed ? length - speed : 1;
       if (gap > 127)
         return 0;
       if (c == 0x82) {
@@ -408,6 +430,11 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         pitch_dir = gain_dir = 0;
       }
       i += c == ' ' ? 1 : 2;
+    } else if (c == '-' && gap && fixed_length) {
+      gap += speed < 58 ? 58 - speed : 1;
+      if (gap > 127)
+        return 0;
+      ++i;
     } else if (c == '-' && !duration && used && i+1 == n) {
       /* A trailing continuation after a timed stop has no active note. */
       ++i;
@@ -425,8 +452,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       last_gain = gain;
       pitch_dir = gain_dir = 0;
       i += c == '-' ? 1 : 2;
-    } else if ((c == '.' || c == ',') && (!control || !duration)) {
-      unsigned pause = duration + gap + (speed < 60 ? (c == '.' ? 2 : 1) * (60-speed) : 1);
+    } else if ((c == '.' || c == ',' || c == '?') && (!control || !duration)) {
+      shape.question = c == '?';
+      unsigned pause = duration + gap + (speed < 60 ? (c == ',' ? 1 : 2) * (60-speed) : 1);
       if (control) {
         if (!hv_range_event(out, cap, &used, control_gap, control))
           return 0;
@@ -469,6 +497,11 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       }
       gap = 0;
       shape.count = 1;
+      shape.question = 0;
+      if (accent) {
+        to = bend = accent == 2 ? 7192 : 9292;
+        --accent;
+      }
       shape.reset = reset;
       reset = 0;
       shape.initial_bend = to;

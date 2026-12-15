@@ -166,6 +166,12 @@ static void hv_next_tick(player *p) {
 }
 
 static void hv_trigger(player *p, unsigned id) {
+  /* Selecting an absent Msc interrupts speech without starting another
+     service clock. An existing but unsupported script is diagnostic. */
+  if (!p->script[id]) {
+    p->hv_due = 0;
+    return;
+  }
   /* An unassigned Japanese voice uses bank zero and neutral tuning.
      Keep explicit HVD entries (including slot zero) independent. */
   static const uint8_t neutral[46] = {
@@ -273,8 +279,15 @@ static int hv_live(player *p) {
     return 1;
   /* A replacement script mutes the previous voice one block before
      the script clock starts. Keep its release and oscillator state. */
-  if (p->frame + 48 == p->hv_tick && !ma5_hv_write(&p->hv_port, 536, 0xa0))
-    return 0;
+  if (p->frame + 48 == p->hv_tick) {
+    if (!ma5_hv_write(&p->hv_port, 536, 0xa0))
+      return 0;
+    if (!p->hv_due) {
+      /* No new service request. Preserve the noise state until restart. */
+      p->hv_start = 0;
+      return 1;
+    }
+  }
   if (p->hv_due && p->frame >= p->hv_due) {
     hv_next_tick(p);
     if (!hv_step(p))

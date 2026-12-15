@@ -48,6 +48,26 @@ def hv_stream_clock(renderer, folder):
         expected = [17376, 17184, 17952, 17760, 17568, 17376] if channel == 15 else [18144]*6
         assert ends == expected, (channel, ends)
 
+def hv_fractional_stream_clock(renderer, folder):
+    """A short stream starts after the 575th speech tick."""
+    seq = bytes.fromhex("00 f0 07 43 79 07 7f 00 69 f7 00 b9 00 7d "
+                        "00 b9 20 00 00 c9 00 00 ff 00 81 16 df 00 "
+                        "96 3c 99 01 64 78 85 6e ff 2f 00")
+    audio = chunk(b"Mwa\2", bytes.fromhex("20 1f 40 77") + bytes([128])*1409)
+    script = chunk(b"Msc\0", b"HV#JX0B1L1S25\x82\xc6" + b"-"*19)
+    hv = chunk(b"Mhvs", b"CH\0\1\x0f") + chunk(b"Mhsc", script)
+    track = (bytes([2, 0, 2, 2]) + bytes(15) + b"\x80" + chunk(b"Mtsq", seq)
+             + chunk(b"Mtsp", audio) + chunk(b"Mthv", hv))
+    src = folder / "fractional.mmf"
+    src.write_bytes(chunk(b"MMMD", chunk(b"MTR\6", track) + bytes(2)))
+    dst = src.with_suffix(".wav")
+    run([renderer, "--ma5-mix=x86", src, dst], check=True)
+    with wave.open(str(dst)) as wav:
+        frames = memoryview(wav.readframes(wav.getnframes())).cast("I")
+    active = [i for i, sample in enumerate(frames) if sample]
+    assert active == list(range(580992, 598224))
+
+
 def hv_payload_boundary(renderer, folder, rate):
     """Sweep six mono payload sizes across the 200 ms boundary."""
     seq = bytearray.fromhex("00 f0 07 43 79 07 7f 00 69 f7 00 b9 00 7d "
@@ -103,6 +123,7 @@ def main():
         if ma57.exists():
             idle_master(ma57, p)
             hv_stream_clock(ma57, p)
+            hv_fractional_stream_clock(ma57, p)
             for rate in (8000, 16000):
                 hv_payload_boundary(ma57, p, rate)
             al_plain_fm(ma57, p)
