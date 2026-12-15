@@ -754,6 +754,9 @@ static uint64_t event_frame(const player *p, uint64_t ms) {
     ms = origin + ma5_fifo_ms(ms - origin);
   return ms * 48;
 }
+static uint64_t gate_frame(const player *p, const ma_event *e) {
+  return event_frame(p, e->ms + e->gate) + 48ull * p->gate_delay;
+}
 /* Each note schedules its own key-off. A retrigger may consume the
    earlier gate, leaving a later one to release a subsequent note.
    Simultaneous releases keep the order of the original gate writes. */
@@ -831,7 +834,7 @@ static int note(player *p, const ma_event *e) {
       if (!p->stream[i].source || p->stream[i].end < p->stream[j].end)
         j = i;
     p->stream[j] = (playback){&p->clips[clip_id], p->frame,
-                              event_frame(p, e->ms + e->gate) + 48ull * p->gate_delay, ch, e->b};
+                              gate_frame(p, e), ch, e->b};
     /* Stream key-on and key-off latch one millisecond after the FIFO. */
     if (p->reference_mode) {
       p->stream[j].begin += 48;
@@ -886,6 +889,9 @@ static int note(player *p, const ma_event *e) {
   const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
                               ? t->payload - 27
                               : NULL;
+  /* A drum key selects the patch. The patch's base note supplies the
+     filter tracking pitch, even when the WT playback key becomes 60. */
+  const unsigned tracking_note = filter && drum ? t->base & 127 : note;
   if (p->reference_mode && filter) {
     /* The two AL engines share the filter channel. A change of engine
        cuts the old tail. Overlapping keys on one patch retune the held
@@ -900,7 +906,7 @@ static int note(player *p, const ma_event *e) {
     if (old->active && !old->released && old->channel == ch &&
         old->off > p->frame && p->filtered[i] &&
         !memcmp(patch, filter, 25)) {
-      unsigned offset = ma5_filter_tracking(note, filter[26]);
+      unsigned offset = ma5_filter_tracking(tracking_note, filter[26]);
       patch[25] = (filter[25] & 64) | (offset >> 7);
       patch[26] = offset & 127;
       ma7_lpf targets;
@@ -911,7 +917,11 @@ static int note(player *p, const ma_event *e) {
       old->note = note;
       old->key = kind ? (drum ? 60 : note) : key;
       old->velocity = e->b;
-      old->off = event_frame(p, e->ms + e->gate);
+      /* A shorter overlapping AL note retunes the held key without
+         cancelling the longer gate. */
+      uint64_t end = gate_frame(p, e);
+      if (end > old->off)
+        old->off = end;
       controls(p, i);
       if (kind)
         p->wt_notes++;
@@ -927,7 +937,7 @@ static int note(player *p, const ma_event *e) {
       slot *old = p->slots + i;
       if (old->active && !old->released && old->channel == ch &&
           (!p->reference_mode || old->off > p->frame)) {
-        uint64_t end = event_frame(p, e->ms + e->gate);
+        uint64_t end = gate_frame(p, e);
         /* Legato extends the gate without reallocating the oscillator.
            Equal deadlines follow the order of the replacement gates. */
         if (old->off <= end) {
@@ -1069,7 +1079,7 @@ static int note(player *p, const ma_event *e) {
                (!p->filtered[j] ||
                 memcmp(p->filter_patch[j] + 1, filter + 1, 24) != 0);
   if (filter && (!kind || p->reference_mode)) {
-    unsigned offset = ma5_filter_tracking(note, filter[26]);
+    unsigned offset = ma5_filter_tracking(tracking_note, filter[26]);
     uint8_t *patch = p->filter_patch[j];
     memcpy(patch, filter, 27);
     patch[25] = (filter[25] & 64) | (offset >> 7);
@@ -1109,7 +1119,7 @@ static int note(player *p, const ma_event *e) {
                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
   unsigned tuning = p->reference_mode && !drum ? ma5_tuning(c->program) : 0;
   p->slots[j] = (slot){1, 0, ch, note, e->b, key, tuning, p->frame,
-                       event_frame(p, e->ms + e->gate) + 48ull * p->gate_delay};
+                       gate_frame(p, e)};
   schedule_gate(p, j, (gate){ch, note, ++p->serial, p->slots[j].off});
   adjust_filter(p, j);
   controls(p, j);

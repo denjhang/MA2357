@@ -56,6 +56,9 @@ int main(void) {
   CHECK(ma5_gain_scale(884) == 15393 && ma5_gain_scale(917) == 18393);
   CHECK(ma5_filter_tracking(74, 0) == 0);
   CHECK(ma5_filter_tracking(74, 1) == 1596);
+  /* Drum key 42 selects a patch rooted at 90. The observed 0x232
+     payload is 81,92 including the restart bit. */
+  CHECK(ma5_filter_tracking(90, 1) == ((81 - 64) << 7) + 92);
   CHECK(ma5_filter_tracking(117, 1) == 3402);
   CHECK(ma5_filter_tracking(118, 1) == 8191);
   CHECK(ma5_bus_gain(0xc8) == 21553);
