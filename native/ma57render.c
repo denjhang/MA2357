@@ -111,6 +111,15 @@ static unsigned clamp(unsigned x, unsigned max) { return x > max ? max : x; }
 static unsigned be32(const uint8_t *p) {
   return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | p[2] << 8 | p[3];
 }
+/* Both stereo decoders alternate 0 and 8. The fill pattern starts
+   again at the next transfer, even when the last payload was odd. */
+static unsigned pad_code(unsigned channels, unsigned sample, size_t n,
+                         uint64_t boundary) {
+  if (channels == 1)
+    return (sample & 1) * 8;
+  unsigned byte = sample / 2;
+  return ((byte - (byte < boundary ? n : boundary)) & 1) * 8;
+}
 static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   if (n <= 3 || s->pcm)
     return 0;
@@ -151,12 +160,12 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   if (!s->pcm)
     return 0;
   ma_adpcm state[2] = {MA_ADPCM_INIT, MA_ADPCM_INIT};
+  uint64_t boundary = ma5_adpcm_bytes((unsigned)n);
   for (unsigned j = 0; j < count; j++) {
     if (type == 0x20 || type == 0x28) {
-      unsigned byte = j / 2 < n ? p[j / 2] :
-                      s->channels == 1 ? 0x80 : ((j / 2 - n) & 1) ? 0x88 : 0;
-      s->pcm[j] =
-          ma_adpcm_step(&state[j % s->channels], byte >> (4 * (j & 1)));
+      unsigned code = j / 2 < n ? (unsigned)p[j / 2] >> (4 * (j & 1))
+                                : pad_code(s->channels, j, n, boundary);
+      s->pcm[j] = ma_adpcm_step(&state[j % s->channels], code);
     } else if (type == 3)
       s->pcm[j] = (int16_t)(p[2 * j] | p[2 * j + 1] << 8);
     else
@@ -168,8 +177,8 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   for (unsigned lane = 0; lane < s->channels; lane++) {
     s->pcm[count + lane] = s->pcm[count - s->channels + lane];
     if (reference && (type == 0x20 || type == 0x28)) {
-      unsigned phase = s->channels == 1 ? count : count / 2 - (unsigned)n;
-      s->pcm[count + lane] = ma_adpcm_step(state + lane, phase & 1 ? 8 : 0);
+      unsigned code = pad_code(s->channels, count + lane, n, boundary);
+      s->pcm[count + lane] = ma_adpcm_step(state + lane, code);
     }
   }
   return 1;
@@ -645,6 +654,12 @@ static int exclusive(player *p, const ma_event *e) {
        CC7/CC10 writes at the same timestamp ramp from these values. */
     if (p->reference_mode && !p->frame && !p->started)
       latch_initial_levels(p);
+    /* A master write updates all 16 channel registers. Ramps continue
+       while a channel has no assigned oscillator. */
+    if (p->reference_mode)
+      for (unsigned ch = 0; ch < 16; ch++)
+        if (p->ch[ch].gain_set)
+          set_gain_target(p->ch + ch, p->master);
     for (int j = 0; j < VOICES; j++)
       if (p->slots[j].active)
         controls(p, j);
@@ -1385,7 +1400,9 @@ static int render(int argc, char **argv, int check) {
   memset(p.stream_pan, 255, sizeof p.stream_pan);
   p.filter_ch = 255;
   p.resonance = p.cutoff = 64;
-  p.master = 127;
+  /* Before the first master SysEx, the x86 setup pass writes level
+     80 for CC7=100 and level 100 for CC7=127. */
+  p.master = p.model == 5 && measured ? 100 : 127;
   for (int i = 0; i < 32; i++)
     p.ch[i] = (channel){.vol = 100,
                         .exp = 127,

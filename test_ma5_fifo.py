@@ -2,10 +2,25 @@
 
 import unittest
 
-from ma5_fifo import boundaries, execution
+from ma5_fifo import boundaries, execution, stream_writes
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_stream_writes(self):
+        # Short registers, split long header and an embedded false header.
+        data = [128, 0, 128, 124, 131, 128, 32, 56, 129, 133,
+                32, 56, 129, 129, 0, 127, 63, 129, 130, 0, 0]
+        rows = [(i // 8, 2, v) for i, v in enumerate(data)]
+        rows.insert(8, (1, 1, 255))
+        self.assertEqual(list(stream_writes(rows)), [(0, 0, 5), (1, 991, 1)])
+        with self.assertRaises(ValueError):
+            list(stream_writes(rows[:-1]))
+
+    def test_stream_page(self):
+        data = [32, 56, 129, 96, 135] + [128] * 992
+        self.assertEqual(list(stream_writes((4, 2, x) for x in data)),
+                         [(4, 0, 992)])
+
     def test_same_tick(self):
         rows = [(cb, 1, v) for cb in (10, 16, 20)
                 for v in (130 if cb == 10 else 128, 39, 129, 128)]

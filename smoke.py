@@ -7,12 +7,31 @@ import os, sys, wave
 def chunk(tag, data):
     return tag + len(data).to_bytes(4, "big") + data
 
+def idle_master(renderer, folder):
+    """The channel must finish its gain ramp before its first note."""
+    def render(initial):
+        master = bytes.fromhex("f0 07 43 79 07 7f 00")
+        seq = (bytes([0]) + master + bytes([initial, 247, 8]) + master
+               + bytes.fromhex("6e f7 10 91 3c 64 20 30 ff 2f 00"))
+        track = bytes([2, 0, 2, 2]) + bytes(16) + chunk(b"Mtsq", seq)
+        src = folder / f"idle{initial}.mmf"
+        dst = src.with_suffix(".wav")
+        src.write_bytes(chunk(b"MMMD", chunk(b"MTR\0", track) + bytes(2)))
+        run([renderer, "--ma5-mix=x86", src, dst], check=True)
+        with wave.open(str(dst)) as wav:
+            return wav.readframes(wav.getnframes())
+    steady = render(110)
+    assert any(steady) and render(0) == steady, "Idle MA5 master ramp mismatch"
+
 def main():
     root = Path(sys.argv[1] if len(sys.argv)>1 else "native").resolve()
     exe = ".exe" if os.name=="nt" else ""
     run([root/("test"+exe)],check=True)
     with TemporaryDirectory() as d:
         p = Path(d)
+        ma57 = root / ("ma57render" + exe)
+        if ma57.exists():
+            idle_master(ma57, p)
         src = p/"tone.mmf"
         seq = bytes.fromhex("00 00 30 00 00 21 40 60 00 00 00")
         track = bytes([0,0,2,2,0,0])+chunk(b"Mtsq",seq)

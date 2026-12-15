@@ -6,6 +6,45 @@ from itertools import groupby
 from pathlib import Path
 
 
+def stream_writes(rows):
+    """Yield (callback, ring offset, bytes) for port 2's upper 992-byte page.
+
+    The callback is the ordinal at the start of the command. A payload can
+    include any byte, including a complete apparent command header.
+    """
+    data = ((cb, byte) for cb, port, byte in rows if port == 2)
+
+    def take():
+        item = next(data, None)
+        if item is None:
+            raise ValueError("Incomplete port 2 command")
+        return item[1]
+
+    for cb, first in data:
+        address = first & 127
+        if first & 128:
+            width = 1
+        else:
+            second = take()
+            address |= (second & 127) << 7
+            width = 2 if second & 128 else 3
+        if width < 3:
+            while not take() & 128:
+                pass
+            continue
+        address |= (take() & 127) << 14
+        low = take()
+        length = low & 127
+        if not low & 128:
+            length |= (take() & 127) << 7
+        for _ in range(length):
+            take()
+        start = max(address, 0x5C20)
+        end = min(address + length, 0x6000)
+        if start < end:
+            yield cb, start - 0x5C20, end - start
+
+
 def commands(rows, dispatch=None):
     # A callback number is an ordinal, not an audio timestamp. Keep the
     # callback of every byte, including split headers and opaque data.
@@ -150,14 +189,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
     parser.add_argument("--min-callbacks", type=int, default=3)
+    parser.add_argument("--stream-writes", action="store_true",
+                        help="List port 2 upper stream page transfers as callback, offset, bytes")
     parser.add_argument("--dispatch", action="store_true",
                         help="Verify dispatch.csv and report splits by audio frame")
     parser.add_argument("--predict", type=Path, metavar="LIBRARY",
                         help="Check native packet predictions against callback boundaries")
     args = parser.parse_args()
+    if args.stream_writes and (args.predict or args.dispatch):
+        parser.error("Use --stream-writes separately from port 1 reports")
     for folder in args.captures:
         with (folder / "writes.csv").open(newline="") as f:
             rows = (tuple(map(int, row)) for row in csv.reader(f))
+            if args.stream_writes:
+                for transfer in stream_writes(rows):
+                    print(folder.name, *transfer)
+                continue
             if args.predict:
                 rows = list(rows)
                 packets, predicted = predict(rows, args.predict)

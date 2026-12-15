@@ -65,6 +65,8 @@ int main(void) {
   CHECK(ma5_wt_pitch_code(8000, 60) == 2389);
   CHECK(ma5_wt_pitch_code(24000, 60) == 4096);
   CHECK(ma5_adpcm_ms(992, 32768) == 83);
+  CHECK(ma5_adpcm_bytes(155431) == 155520);
+  CHECK(ma5_adpcm_bytes(991) == 992);
   CHECK(ma5_adpcm_ms(993, 32768) == 94);
   CHECK(ma5_adpcm_ms(1120, 32768) == 94);
   CHECK(ma5_adpcm_ms(1121, 32768) == 104);
