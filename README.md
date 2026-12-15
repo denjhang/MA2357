@@ -4,6 +4,8 @@
 
 [下载发布版](https://github.com/denjhang/MA2357/releases/latest) · [接口和状态布局](native/README.md) · [黑盒逆向实录](METHOD.md) · [版本记录](CHANGELOG.md)
 
+**[按代查 ROM 与乐器](VOICES.md)**　[MA2](VOICES.md#ma2-软件预置) · [MA3](VOICES.md#ma3-早期预置与-vm3) · [MA5](VOICES.md#ma5-默认库-vm5) · [MA7](VOICES.md#ma7-采样区与原厂程序) · [FM 参数与 PCM 分支](SYNTHESIS.md)
+
 **[MA1、MA2、MA3、MA5、MA7 特性与实现一览](FEATURES.md)** 汇总当前源码的功能、使用方法和验收边界。MA1 走 MA2 或 MA3 兼容路径。MA5 和 MA7 可用 `ma57render` 预览整曲，详见 [模块与跨平台验证](MA57.md)。
 
 ## 快速开始

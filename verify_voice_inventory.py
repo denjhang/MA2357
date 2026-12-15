@@ -21,7 +21,7 @@ def array(text, name):
 
 def melody_rows():
     doc = Path(__file__).with_name("VOICES.md").read_text(encoding="utf8")
-    table = doc.split("### 旋律程序表", 1)[1].split("### 打击乐键位表", 1)[0]
+    table = doc.split("### 旋律程序表", 1)[1].split("## 内置音色与波形 ROM", 1)[0]
     rows = [line.strip("| ").split(" | ") for line in table.splitlines()
             if re.match(r"^\| [0-9]+ \|", line)]
     require(len(rows) == 128 and all(len(row) == 6 and row[0] == str(i)
