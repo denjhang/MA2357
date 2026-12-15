@@ -67,6 +67,7 @@ typedef struct {
   ma5_hv_cursor cursor;
   uint32_t link, phase;
   uint8_t vibrato;
+  uint8_t bend_semitones; /* Script W1..W5. Zero selects the default 12. */
 } ma5_hv_speech;
 
 /* One active tick of an already compiled phoneme event. The caller

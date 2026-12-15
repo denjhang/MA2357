@@ -1,10 +1,20 @@
 """Compare independent MA5 speech synthesis with a private capture."""
 import argparse
+from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import wave
+
+
+# Input SHA-256 -> frame count and host PCM SHA-256, excluding capture padding.
+BASELINES = {
+    '25fd153ac7ee4dedba5519de5233260e26691a5231db47ec48a6a9fa1b3813f9':
+        (3893712, '406d6ec90651ef0e6d1a99f010029fc15d809398724153083066a7b32be7e473'),
+    '64ba2ba65282cc3096586143a3a5fcd7c6af276b2b7f7bc10ea040645da71050':
+        (1036704, '9d43f2ca59235417b155c0e2c8dcd2678059aa4d7834def2076867fe880815c4'),
+}
 
 
 def pcm(path):
@@ -33,6 +43,10 @@ def verify(renderer, banks, directory, prefix):
     size = len(host) if prefix else len(model)
     if min(len(host), len(model)) < size:
         raise ValueError('capture or model shorter than requested comparison')
+    baseline = BASELINES.get(sha256((directory / 'input.mmf').read_bytes()).hexdigest())
+    if baseline and not prefix:
+        if (size // 4, sha256(host[:size]).hexdigest()) != baseline:
+            raise AssertionError('model length or captured host PCM changed')
     for label, expected in [('mixer', post), ('host', host)]:
         if model[:size] != expected[:size]:
             first = next(i for i in range(size) if model[i] != expected[i])

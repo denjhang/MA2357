@@ -775,7 +775,8 @@ int ma5_hv_speak(ma5_hv_speech *state, const uint8_t *bank, size_t size,
   if (!ma5_hv_schedule(&probe, record, other, &selected))
     return 0;
   ma5_hv_note note = {duration, tick, next.phase, (uint16_t)hv_pair(bank+16),
-                      1200, pitch, velocity, next.cursor.row >= hv_pair(record+2),
+                      next.bend_semitones ? 100 * next.bend_semitones : 1200,
+                      pitch, velocity, next.cursor.row >= hv_pair(record+2),
                       hv_pair(record + 10 + 26*selected.row) == 16383, next.vibrato};
   ma5_hv_formants controls = {0};
   if (!ma5_hv_controls(&controls, body, &note, curves, bytes, variation) ||

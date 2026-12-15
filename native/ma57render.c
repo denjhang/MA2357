@@ -216,6 +216,8 @@ static int hv_step(player *p) {
       }
       p->hv_remaining = 0;
     } else if (*e == 0xb0) {
+      if (e[1] == 0x14)
+        p->hv_speech.bend_semitones = e[2];
       e += 3;
     } else if (*e == 0x90) {
       p->hv_note = e;
@@ -257,6 +259,10 @@ static int hv_live(player *p) {
   memset(p->aux, 0, sizeof p->aux);
   if (!p->hv_start || p->frame < p->hv_start)
     return 1;
+  /* A replacement script mutes the previous voice one block before
+     the script clock starts. Keep its release and oscillator state. */
+  if (p->frame + 48 == p->hv_tick && !ma5_hv_write(&p->hv_port, 536, 0xa0))
+    return 0;
   if (p->hv_due && p->frame >= p->hv_due) {
     p->hv_due += 960;
     if (!hv_step(p))
@@ -268,7 +274,9 @@ static int hv_live(player *p) {
   channel *c = p->ch + p->hv_channel;
   const unsigned *pan = c->pan_pos;
   unsigned gain = c->gain_pos;
-  return ma5_hv_block(&p->hv_port, waves, p->bus_gain * 8, ma5_gain_scale(gain),
+  /* The last latched samples during mute use the unboosted bus. */
+  unsigned bus = p->bus_gain * (p->hv_port.mute ? 1 : 8);
+  return ma5_hv_block(&p->hv_port, waves, bus, ma5_gain_scale(gain),
                       ma5_gain_scale(pan[0]), ma5_gain_scale(pan[1]),
                       64 * ma5_bend_code(c->bend >> 7, c->bend_range),
                       p->aux[0], p->aux[1], 48);
