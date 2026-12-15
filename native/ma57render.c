@@ -181,6 +181,16 @@ static const uint8_t *hv_profile(const player *p, unsigned voice) {
   return voice < 128 && p->hv_profiles[voice] ? p->hv_profiles[voice] : neutral;
 }
 
+/* The high bit distinguishes user HVD slots from factory programs.
+   K0 is neutral even without the optional preset table. */
+static const uint8_t *hv_program(const player *p, unsigned program) {
+  if (program & 128)
+    return hv_profile(p, program & 127);
+  if (program >= 16 || (!program && !hv_have_presets))
+    return hv_profile(p, 128);
+  return hv_have_presets ? hv_presets[program] : NULL;
+}
+
 static void hv_trigger(player *p, unsigned id) {
   /* Selecting an absent Msc interrupts speech without starting another
      service clock. An existing but unsupported script is diagnostic. */
@@ -196,18 +206,9 @@ static void hv_trigger(player *p, unsigned id) {
     unsigned voice = text[5] - '0';
     if (text[6] >= '0' && text[6] <= '9')
       voice = 10 * voice + text[6] - '0';
-    if (text[4] != 'K') {
-      profile = hv_profile(p, voice);
-    } else if (voice < 16) {
-      if (!hv_have_presets && voice) {
-        ++p->hv_missing;
-        return;
-      }
-      if (hv_have_presets)
-        profile = hv_presets[voice];
-    }
+    profile = hv_program(p, text[4] == 'K' ? voice : voice | 128);
   }
-  if (!n || profile[0] > 1) {
+  if (!n || !profile || profile[0] > 1) {
     ++p->hv_missing;
     return;
   }
@@ -255,9 +256,12 @@ static int hv_step(player *p) {
       }
       p->hv_remaining = 0;
     } else if (*e == 0xc0) {
-      const uint8_t *profile = hv_profile(p, e[1] & 127);
-      if (profile[0] > 1)
+      const uint8_t *profile = hv_program(p, e[1]);
+      if (!profile || profile[0] > 1) {
+        ++p->hv_missing;
         return 0;
+      }
+      p->hv_speech.phase = 0;
       p->hv_body = profile;
       e += 2;
     } else if (*e == 0xb0) {

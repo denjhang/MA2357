@@ -131,10 +131,15 @@ static const hv_syllable syllables[] = {
   {0xd3, 0xa5, 11, "p\\e"},
   {0xd3, 0xa7, 11, "p\\o"},
   {0xa4, 0xa1,  9, "wi"},
+  {0xa4, 0xa7,  8, "wo"},
   {0xa4, 0xa5,  8, "we"},
   {0xc6, 0xa3,  8, "tM"},
+  {0xb8, 0xa1, 11, "dzi"},
+  {0xc3, 0xa1, 10, "dzi"},
   {0xb7, 0xa1, 12, "si"},
   {0xc4, 0xa1,  8, "t'i"},
+  {0xc4, 0xa5,  9, "t'e"},
+  {0xc5, 0xa5,  8, "d'e"},
   {0xc5, 0xa1,  9, "d'i"},
 };
 
@@ -372,17 +377,17 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     }
     if (c >= 'a' && c <= 'z')
       c -= 'a' - 'A';
-    if (c == 'X' && n-i >= 2 && s[i+1] >= '0' && s[i+1] <= '9') {
+    if ((c == 'X' || c == 'K') && n-i >= 2 && s[i+1] >= '0' && s[i+1] <= '9') {
       program = s[i+1] - '0';
       i += 2;
       if (i < n && s[i] >= '0' && s[i] <= '9')
         program = 10 * program + s[i++] - '0';
-      program |= 128;
+      /* Bit 8 keeps K0 distinct from no pending event. Only the low
+         byte is emitted, with bit 7 selecting a score-defined HVD. */
+      program |= c == 'X' ? 128 : 256;
     } else if (c == 'S' && n-i >= 3 && s[i+1] >= '0' && s[i+1] <= '9' &&
         s[i+2] >= '0' && s[i+2] <= '9') {
       speed = 10 * (s[i+1]-'0') + s[i+2]-'0';
-      if (speed < 20)
-        return 0;
       i += 3;
       /* S544 has the same timing as S54. */
       while (i < n && s[i] >= '0' && s[i] <= '9')
@@ -515,14 +520,6 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         return 0;
       total += delay;
       delay -= shape.last_control;
-      if (control) {
-        unsigned after = gap - control_gap;
-        if (!hv_range_event(out, cap, &used, delay - after, control))
-          return 0;
-        control = 0;
-        delay = after;
-      }
-      gap = 0;
       if (program) {
         if (delay > 127 || cap - used < 3)
           return 0;
@@ -534,6 +531,14 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         used += 3;
         program = delay = 0;
       }
+      if (control) {
+        unsigned after = gap - control_gap;
+        if (!hv_range_event(out, cap, &used, delay - after, control))
+          return 0;
+        control = 0;
+        delay = after;
+      }
+      gap = 0;
       shape.count = 1;
       shape.question = 0;
       if (accent) {

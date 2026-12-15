@@ -35,6 +35,14 @@ int main(void) {
     CHECK(ma5_hv_script(explicit_voice, sizeof explicit_voice - 1, b, sizeof b, NULL) == n);
     CHECK(!memcmp(a, b, n));
   }
+  {
+    const uint8_t script[] = "HV#JK2S15\x82\xa0K0W5S50\x82\xa4\x82\xa7";
+    uint8_t out[96];
+    size_t n = ma5_hv_script(script, sizeof script - 1, out, sizeof out, NULL);
+    CHECK(n == 55 && out[4] == 43);
+    CHECK(!memcmp(out + 22, "\x2b\xc0\x00\x00\xb0\x14\x3c", 7));
+    CHECK(out[33] == 8 && !memcmp(out + 37, "wo", 2));
+  }
   CHECK(ma5_hv_tick_ms(0) == 0 && ma5_hv_tick_ms(574) == 11480);
   CHECK(ma5_hv_tick_ms(575) == 11501 && ma5_hv_tick_ms(1150) == 23002);
   CHECK(ma5_hv_service_ms(0) && ma5_hv_service_ms(11480));
