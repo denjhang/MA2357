@@ -144,13 +144,20 @@ static int hv_output(player *p) {
 static uint8_t hv_banks[37148 + 37798];
 static int16_t hv_variation[128];
 
+static uint8_t hv_presets[16][46];
+static int hv_have_presets;
+
 static int hv_resources(const char *path) {
   FILE *fp = fopen(path, "rb");
   if (!fp)
     return 0;
-  uint8_t tail[257];
-  int ok = fread(hv_banks, 1, sizeof hv_banks, fp) == sizeof hv_banks &&
-           fread(tail, 1, sizeof tail, fp) == 256 && !ferror(fp);
+  uint8_t tail[256 + sizeof hv_presets + 1];
+  int ok = fread(hv_banks, 1, sizeof hv_banks, fp) == sizeof hv_banks;
+  size_t n = fread(tail, 1, sizeof tail, fp);
+  hv_have_presets = n == 256 + sizeof hv_presets;
+  ok = ok && (n == 256 || hv_have_presets) && !ferror(fp);
+  if (hv_have_presets)
+    memcpy(hv_presets, tail + 256, sizeof hv_presets);
   fclose(fp);
   if (!ok || memcmp(hv_banks, "HVTD", 4) || memcmp(hv_banks+37148, "HVTD", 4))
     return 0;
@@ -182,15 +189,24 @@ static void hv_trigger(player *p, unsigned id) {
     return;
   }
   size_t n = ma5_hv_script(p->script[id], p->script_len[id], NULL, 0, NULL);
-  /* No X selector means neutral even if HVD slot zero is populated. */
-  unsigned voice = 128;
-  if (n && (p->script[id][4] == 'X' || p->script[id][4] == 'x')) {
-    const uint8_t *text = p->script[id];
-    voice = text[5] - '0';
+  /* K selects a factory body independently of user HVD slots. */
+  const uint8_t *text = p->script[id];
+  const uint8_t *profile = hv_profile(p, 128);
+  if (n && (text[4] == 'X' || text[4] == 'x' || text[4] == 'K')) {
+    unsigned voice = text[5] - '0';
     if (text[6] >= '0' && text[6] <= '9')
       voice = 10 * voice + text[6] - '0';
+    if (text[4] != 'K') {
+      profile = hv_profile(p, voice);
+    } else if (voice < 16) {
+      if (!hv_have_presets && voice) {
+        ++p->hv_missing;
+        return;
+      }
+      if (hv_have_presets)
+        profile = hv_presets[voice];
+    }
   }
-  const uint8_t *profile = hv_profile(p, voice);
   if (!n || profile[0] > 1) {
     ++p->hv_missing;
     return;

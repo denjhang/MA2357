@@ -332,7 +332,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   if (!out)
     cap = SIZE_MAX;
   size_t first = 4;
-  if (s[4] == 'X' || s[4] == 'x') {
+  if (s[4] == 'K' || s[4] == 'X' || s[4] == 'x') {
     if (n < 7 || s[5] < '0' || s[5] > '9')
       return 0;
     first = 6;
