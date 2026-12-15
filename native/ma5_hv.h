@@ -10,6 +10,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
 
 /* Elapsed milliseconds on the MA5 Japanese speech timer. */
 uint64_t ma5_hv_tick_ms(uint32_t tick);
+int ma5_hv_service_ms(uint32_t elapsed);
 
 /* Update eight formant pairs and the fundamental pair of a full register
    image. Wave selectors, levels and gate bits remain caller-owned. */

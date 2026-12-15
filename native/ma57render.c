@@ -394,14 +394,16 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   return 1;
 }
 
-/* Mthv contains a channel assignment and numbered scripts. Only the
-   sustained HV#J control clock is modeled here, not speech synthesis. */
-/* Shift-JIS HV#J timing in 20 ms control steps. This clocks stream
-   service only. It does not assign phoneme patches. */
+/* The stream service clock also runs without external speech banks. */
+static unsigned hv_service_duration(unsigned ticks) {
+  uint64_t ms = ma5_hv_tick_ms(ticks > UINT32_MAX - 2 ? UINT32_MAX : ticks + 2);
+  return ms > UINT32_MAX ? UINT32_MAX : (unsigned)ms;
+}
+
 static unsigned hv_script_ms(const uint8_t *s, size_t n) {
   unsigned ticks;
-  if (ma5_hv_script(s, n, NULL, 0, &ticks) && ticks <= UINT32_MAX / 20 - 2)
-    return (ticks + 2) * 20;
+  if (ma5_hv_script(s, n, NULL, 0, &ticks))
+    return hv_service_duration(ticks);
   /* Scripts with unimplemented controls retain the older estimate. */
   unsigned speed = 50, steps = 0;
   int join = 0;
@@ -436,7 +438,7 @@ static unsigned hv_script_ms(const uint8_t *s, size_t n) {
         steps += 2 * (60 - speed);
     }
   }
-  return steps ? (steps + 2) * 20 : 0;
+  return steps ? hv_service_duration(steps) : 0;
 }
 
 static void hv_scripts(player *p, const uint8_t *data, size_t size) {
@@ -534,7 +536,7 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
     if (p->hv_ms && s->channels == 1 && s->payload_ms &&
         p->frame >= v->begin + (s->payload_ms + 1) * 48 &&
         p->frame >= p->hv_tick && p->frame - p->hv_tick < p->hv_ms * 48ull &&
-        (p->frame - p->hv_tick) % (20 * 48) == 0) {
+        !(p->frame % 48) && ma5_hv_service_ms((uint32_t)((p->frame - p->hv_tick) / 48))) {
       v->end = p->frame;
       continue;
     }

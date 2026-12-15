@@ -4,9 +4,16 @@
 
 /* M5_EmuHw 5ff0, registers 2e=77 and 33=7. Quantize the period
    before multiplying by the tick count, including across rests. */
+static const uint64_t hv_period = (UINT64_C(0x90f5) * 77 * 7 << 16) / 1000000;
+
 uint64_t ma5_hv_tick_ms(uint32_t tick) {
-  const uint64_t period = (UINT64_C(0x90f5) * 77 * 7 << 16) / 1000000;
-  return (period * tick) >> 16;
+  return (hv_period * tick) >> 16;
+}
+
+int ma5_hv_service_ms(uint32_t elapsed) {
+  /* The first tick at or after the requested millisecond. */
+  uint32_t tick = (uint32_t)((((uint64_t)elapsed << 16) + hv_period - 1) / hv_period);
+  return ma5_hv_tick_ms(tick) == elapsed;
 }
 
 /* Shift-JIS HV#J. Timings are measured in 20 ms ticks at S50.
@@ -381,6 +388,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     } else if (c >= 'A' && c <= 'G' && n-i >= 2) {
       unsigned sharp = s[i+1] == '#';
       i += 1 + sharp;
+      /* An unfinished pitch can be superseded before the syllable. */
+      if (!sharp && i < n && s[i] >= 'A' && s[i] <= 'G')
+        continue;
       if (i == n || s[i] < '1' || s[i] > '3')
         return 0;
       pitch = 176 + note[c-'A'] + sharp + 12 * (s[i++]-'1');
