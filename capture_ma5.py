@@ -97,6 +97,33 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             r"""
     static uint32_t captured[2];
 #ifdef MA5_HV_PITCH
+    if(a==0x100affb2 || a==0x100b0192){
+        static FILE *r;
+        uint32_t state[4],length,base,sp,other,offset[2],voice,bank,selected;
+        uint8_t entries,header[10]={0},next[10]={0};
+        if(!r) r=fopen("rows.txt","w");
+        if(!r || uc_mem_read(uc,0x101c7ccc,state,sizeof state) ||
+           uc_mem_read(uc,0x101c870c,&length,4) ||
+           uc_mem_read(uc,0x101c8710,&entries,1) ||
+           uc_mem_read(uc,0x101c8714,offset,sizeof offset) ||
+           uc_mem_read(uc,0x101c8804,&voice,4) ||
+           uc_mem_read(uc,voice,&bank,4) ||
+           uc_mem_read(uc,0x101c8814,&base,4)) abort();
+        if(base && uc_mem_read(uc,base-10,header,10)) abort();
+        if(entries==2 && offset[1] && uc_mem_read(uc,bank+offset[1],next,10)) abort();
+        if(a==0x100affb2){
+            fprintf(r,"%u %u %u %u %u %u %u %u %u ",captured[1],state[0],state[1],
+                    state[2],state[3],length,entries,offset[0],offset[1]);
+            for(unsigned i=0;i<10;i++) fprintf(r,"%02x",header[i]);
+            fputc(' ',r);
+            for(unsigned i=0;i<10;i++) fprintf(r,"%02x",next[i]);
+        } else {
+            if(uc_reg_read(uc,UC_X86_REG_ESP,&sp) ||
+               uc_reg_read(uc,UC_X86_REG_EDI,&selected) ||
+               uc_mem_read(uc,sp+0x20,&other,4)) abort();
+            fprintf(r," %u %u %u\n",selected,other?other-bank:0,base?base-bank:0);
+        }
+    }
     if(a==0x100b0192 || a==0x100b0435 || a==0x100b0695 || a==0x100c946e ||
        a==0x100b05a1 || a==0x100b060e){
         static FILE *f;
@@ -303,11 +330,11 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             s,
             anchor,
             """
-    { uc_hook taps[14];
+    { uc_hook taps[15];
 #ifdef MA5_HV_PITCH
-      static const uint32_t pitch_pc[]={0x100b0192,0x100b0435,0x100b0695,0x100c946e,
+      static const uint32_t pitch_pc[]={0x100affb2,0x100b0192,0x100b0435,0x100b0695,0x100c946e,
                                         0x100b05a1,0x100b060e};
-      for(unsigned i=0;i<6;i++)
+      for(unsigned i=0;i<7;i++)
           if(uc_hook_add(c->uc,&taps[8+i],UC_HOOK_CODE,hook_code,c,
                          pitch_pc[i],pitch_pc[i])) abort();
 #endif

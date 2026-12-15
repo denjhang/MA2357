@@ -27,6 +27,24 @@ typedef struct {
    0 for a single row, 4 for a 3:1 mix or 8 for a 7:1 mix. */
 int ma5_hv_frame(uint8_t frame[36], const ma5_hv_formants *f);
 
+typedef struct {
+  uint32_t tick, row, stride, duration;
+} ma5_hv_cursor;
+
+typedef struct {
+  uint32_t row, adjacent, blend;
+} ma5_hv_selection;
+
+/* Set row to the initial source position, stride to the source increment
+   and duration to the number of active control ticks. next may be NULL. */
+int ma5_hv_begin(ma5_hv_cursor *c, const uint8_t header[10],
+                 unsigned duration, unsigned stride, int linked);
+int ma5_hv_schedule(ma5_hv_cursor *c, const uint8_t header[10],
+                    const uint8_t next[10], ma5_hv_selection *out);
+int ma5_hv_next_frame(ma5_hv_cursor *cursor, ma5_hv_formants *controls,
+                       const uint8_t *record, size_t bytes,
+                       const uint8_t *next, size_t next_bytes, uint8_t frame[36]);
+
 /* Each active oscillator references a caller-owned 1024-sample cycle. */
 typedef struct {
   const int16_t *wave;

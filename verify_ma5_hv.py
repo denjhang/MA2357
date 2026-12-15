@@ -616,9 +616,128 @@ def check_formants(lib, cpu):
     print('1024 eight-formant register frames match SMW5')
 
 
+def check_schedule(lib, cpu):
+    cursor_type = C.c_uint32 * 4
+    selection_type = C.c_uint32 * 3
+    rng = Random(585)
+    w = cpu.mem_write
+    def pair(value):
+        return bytes((value >> 7, value & 127))
+
+    for i in range(1024):
+        duration = rng.choice([1, 4, 5, 6, 7, 8, 128, 129, 256, rng.randrange(1, 400)])
+        tick = rng.randrange(duration)
+        count = rng.randrange(1, 512)
+        stride = rng.randint(1, 4)
+        row = rng.randrange(count+stride)
+        record = bytes(2) + pair(count) + bytes(6)
+        other = pair(i % 2) + pair(10) + pair(i % 10) + bytes(4)
+        cursor = cursor_type(tick, row, stride, duration)
+        result = selection_type()
+        if not lib.ma5_hv_schedule(cursor, record, other, result):
+            raise AssertionError('valid schedule rejected')
+        w(f.SP, bytes(96))
+        w(0x101c7ccc, pack('<4I', tick, tick, row, stride))
+        w(0x101c870c, pack('<4I', duration, 2, 10, 256))
+        w(0x101c8804, pack('<I', f.S))
+        w(0x101c880a, pack('<H', count))
+        w(0x101c8814, pack('<I', f.W))
+        w(f.S, pack('<I', f.W))
+        w(f.W+256, other)
+        for key, value in [('ESP', f.SP), ('EAX', tick), ('ECX', 0), ('EDI', 0)]:
+            cpu.reg_write(getattr(reg, 'UC_X86_REG_'+key), value)
+        cpu.emu_start(0x100affb2, 0x100b00b6, count=256)
+        index = cpu.reg_read(reg.UC_X86_REG_EDI)
+        adjacent, = unpack('<I', cpu.mem_read(f.SP - 8 + 0x20, 4))
+        predicted = f.W + 256 + 10 + 26*result[1] if result[2] else 0
+        if (cpu.reg_read(reg.UC_X86_REG_EIP) != 0x100b00b6 or index != result[0]
+                or predicted != adjacent or cursor[1] != index + stride):
+            raise AssertionError((i, duration, tick, count, row, stride, index, list(result), adjacent))
+    print('1024 SMW5 row and transition selections match')
+
+    # Exercise scheduling and register generation together on bounded records.
+    frame = (C.c_uint8 * 36)()
+    reference = (C.c_uint8 * 36)()
+    controls = Formants()
+    controls.fundamental = 4900
+    for length in (1, 4, 5, 6, 8, 14):
+        cursor = cursor_type(0, 0, 1, length)
+        record = pair(1) + pair(8) + bytes(6) + rng.randbytes(8*26)
+        other = pair(0) + pair(6) + pair(3) + bytes(4) + rng.randbytes(6*26)
+        for step in range(length):
+            before = cursor_type(*cursor)
+            selection = selection_type()
+            if not lib.ma5_hv_schedule(before, record, other, selection):
+                raise AssertionError('single step rejected')
+            start = 10 + 26*selection[0]
+            controls.row[:] = record[start:start+26]
+            controls.blend = selection[2]
+            controls.adjacent[:] = other[88:114]
+            if not lib.ma5_hv_frame(reference, C.byref(controls)):
+                raise AssertionError('reference frame rejected')
+            saved = list(cursor)
+            if lib.ma5_hv_next_frame(cursor, C.byref(controls), record, start+25,
+                                     other, len(other), frame) or list(cursor) != saved:
+                raise AssertionError('truncated row consumed')
+            if selection[2] and lib.ma5_hv_next_frame(cursor, C.byref(controls), record,
+                                                      len(record), other, 113, frame):
+                raise AssertionError('truncated adjacent row accepted')
+            controls.row[:] = controls.adjacent[:] = bytes(26)
+            if not lib.ma5_hv_next_frame(cursor, C.byref(controls), record, len(record),
+                                         other, len(other), frame):
+                raise AssertionError('complete frame rejected')
+            if list(cursor) != list(before) or bytes(frame) != bytes(reference):
+                raise AssertionError(('scheduled frame', length, step))
+        if lib.ma5_hv_next_frame(cursor, C.byref(controls), record, len(record),
+                                 other, len(other), frame):
+            raise AssertionError('expired schedule accepted')
+
+    path = os.environ.get('MA5_HV_PITCH_TRACE')
+    if not path or not Path(path).with_name('rows.txt').exists():
+        return
+    events = iter(line.split() for line in Path(path).read_text().splitlines()
+                  if ' 100b0192 ' in line)
+    cursor = None
+    linked_offset = None
+    checked = 0
+    for line in Path(path).with_name('rows.txt').read_text().splitlines():
+        fields = line.split()
+        time, _, tick, source, stride, length, entries, current, following = map(int, fields[:9])
+        header, next_header = map(bytes.fromhex, fields[9:11])
+        index, adjacent, base = map(int, fields[11:])
+        stamp, _, data = next(events)
+        if int(stamp) != time:
+            raise AssertionError('row and pitch timestamps differ')
+        if not base:
+            cursor = None
+            linked_offset = None
+            continue
+        if not tick:
+            cursor = cursor_type()
+            if not lib.ma5_hv_begin(cursor, header, length, stride, current == linked_offset):
+                raise AssertionError(('initial row', time))
+        if cursor is None:
+            raise AssertionError('missing initial speech frame')
+        if list(cursor) != [tick, source, stride, length]:
+            raise AssertionError(('cursor', time, list(cursor), fields))
+        other = next_header if entries == 2 and current and following else None
+        result = selection_type()
+        if not lib.ma5_hv_schedule(cursor, header, other, result):
+            raise AssertionError(('row selection', time))
+        offset = following + 10 + 26*result[1] if result[2] else 0
+        if (index, adjacent, bytes.fromhex(data)[116]) != (result[0], offset, result[2]):
+            raise AssertionError(('row index or blend', time, list(result)))
+        linked_offset = following if other else None
+        checked += 1
+    if not checked or next(events, None) is not None:
+        raise AssertionError('incomplete row trace')
+    print(checked, 'consecutive row positions and blend weights match')
+
+
 def check_commands(lib):
     f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
     cpu = f.cpu
+    check_schedule(lib, cpu)
     check_formants(lib, cpu)
     check_frequencies(lib, cpu)
     cpu.mem_write(0x103820f8, pack('<I', f.S))

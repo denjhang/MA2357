@@ -495,6 +495,78 @@ int ma5_hv_frame(uint8_t frame[36], const ma5_hv_formants *f) {
   return 1;
 }
 
+/* The source record begins with five 14-bit pairs, followed by 26-byte
+   rows. Keep the unbounded cursor separate from the clamped read index. */
+int ma5_hv_begin(ma5_hv_cursor *c, const uint8_t header[10],
+                 unsigned duration, unsigned stride, int linked) {
+  unsigned count = hv_pair(header + 2);
+  if (!count || !duration || !stride || stride > 65535)
+    return 0;
+  unsigned row = 0;
+  if (linked && !hv_pair(header)) {
+    unsigned limit = hv_pair(header + 6);
+    row = hv_pair(header + 4);
+    if (row >= limit)
+      row = limit ? limit - 1 : 0;
+  }
+  *c = (ma5_hv_cursor){0, row, stride, duration};
+  return 1;
+}
+
+int ma5_hv_schedule(ma5_hv_cursor *c, const uint8_t header[10],
+                    const uint8_t next[10], ma5_hv_selection *out) {
+  unsigned count = hv_pair(header + 2);
+  if (!count || !c->duration || c->tick >= c->duration || !c->stride ||
+      c->stride > 65535 || c->row > 65535 + count)
+    return 0;
+  unsigned row = c->row;
+  if (c->duration == 1) {
+    row = count - 1;
+  } else if (row && row < count && c->duration < count) {
+    unsigned left = c->duration - c->tick;
+    unsigned remaining = count - row;
+    /* SMW5 aef20 truncates the Q15 reciprocal before multiplication. */
+    unsigned advance = left <= 128 ? (remaining * (32768u / left)) >> 15
+                                   : remaining / left;
+    if (advance > c->stride)
+      row += advance - c->stride;
+  }
+  out->row = row < count ? row : count - 1;
+  out->blend = 0;
+  out->adjacent = 0;
+  if (next && ((c->duration >= 6 && c->tick >= c->duration - 2) ||
+               (c->duration == 5 && c->tick == 4))) {
+    unsigned index = hv_pair(next) ? 0 : hv_pair(next + 4);
+    if (index >= hv_pair(next + 2))
+      return 0;
+    out->adjacent = index;
+    out->blend = c->duration == 5 || c->tick == c->duration - 2 ? 8 : 4;
+  }
+  c->row = out->row + c->stride;
+  ++c->tick;
+  return 1;
+}
+
+int ma5_hv_next_frame(ma5_hv_cursor *cursor, ma5_hv_formants *controls,
+                       const uint8_t *record, size_t bytes,
+                       const uint8_t *next, size_t next_bytes, uint8_t frame[36]) {
+  ma5_hv_selection selection;
+  ma5_hv_cursor c = *cursor;
+  if (bytes < 10 || (next && next_bytes < 10) ||
+      !ma5_hv_schedule(&c, record, next, &selection) ||
+      selection.row >= (bytes - 10) / 26 ||
+      (selection.blend && selection.adjacent >= (next_bytes - 10) / 26))
+    return 0;
+  controls->blend = (uint8_t)selection.blend;
+  memcpy(controls->row, record + 10 + 26 * selection.row, 26);
+  if (selection.blend)
+    memcpy(controls->adjacent, next + 10 + 26 * selection.adjacent, 26);
+  if (!ma5_hv_frame(frame, controls))
+    return 0;
+  *cursor = c;
+  return 1;
+}
+
 /* SMW5 c946e. A partial update retains the previous waveform selectors. */
 unsigned ma5_hv_command(uint8_t out[39], const uint8_t *frame, unsigned size,
                         uint8_t indicators, uint8_t channel) {
