@@ -18,7 +18,7 @@ typedef struct {
 typedef struct {
   u32 time, index;
   u32 previous;
-  int wt;
+  int wt; /* positive slot index, zero for ordinary FM, -1 for velocity zero */
 } pending_gate;
 typedef struct {
   u8 bank, pc, volume, expression, pan, mod;
@@ -40,6 +40,7 @@ typedef struct {
     size_t n;
   } samples[128];
   u8 lsb[16], pending_msb[16], pending_lsb[16], master;
+  u8 clip_pan[32];
   u32 bend[16], seek, stop_at;
   u32 stamp[40], gate_order[40], serial;
   pending_gate *gates;
@@ -456,6 +457,10 @@ static int mobile_sequence(player *p, span s, int tick, int gate) {
           v[4] == 0 && v[6] == 247) {
         e.cmd = 61;
         e.value = v[5] & 127;
+      } else if (p->rate == MA3_RATE && n == 9 && !memcmp(v, "\x43\x79\x06\x7f\x0b", 5) &&
+                 v[5] && v[5] <= 32 && v[6] == 0 && v[7] < 128 && v[8] == 247) {
+        e.cmd = 74;
+        e.value = (v[5] - 1) * 256 + v[7];
       } else
         p->skipped++;
     } else {
@@ -647,17 +652,22 @@ static int mobile_track(player *p, span body) {
           return 0;
         unsigned i = tag[3];
         if (memcmp(tag, "Mwa", 3) || i >= 64 || sample.n <= 3 ||
-            sample.n > 0x80002 || sample.p[0] != 32) {
+            sample.n > 0x80002 ||
+            (sample.p[0] != 0x20 && sample.p[0] != 0x01 && sample.p[0] != 0x11 &&
+             !(p->rate == MA3_RATE && sample.p[0] == 0xa0))) {
           p->skipped++;
           continue;
         }
         if (p->clips[i].pcm)
           return 0;
         p->clips[i].rate = sample.p[1] * 256u + sample.p[2];
-        size_t n = (sample.n - 3) * 2;
+        /* Mono Yamaha ADPCM, signed 8-bit and offset-binary 8-bit.
+           The MA3 loader plays the 0xa0 error probe as mono ADPCM. */
+        unsigned fmt = (sample.p[0] & 127) == 0x20 ? 0 : sample.p[0] == 0x01 ? 3 : 2;
+        size_t n = (sample.n - 3) * (fmt ? 1 : 2);
         p->clips[i].pcm = malloc(n * sizeof(int16_t));
         if (!p->clips[i].pcm ||
-            ma2_decode(0, sample.p + 3, sample.n - 3, p->clips[i].pcm, n) != n)
+            ma2_decode(fmt, sample.p + 3, sample.n - 3, p->clips[i].pcm, n) != n)
           return 0;
         p->clips[i].n = n;
       }
@@ -936,6 +946,23 @@ static void wt_release_note(player *p, int ch, int note) {
   p->stamp[j] = ++p->serial;
   --p->wt_active;
 }
+/* Mobile velocity is quantized before dispatch. A zero value issues
+   a key-off now, but the score also retains its timed key-off. */
+static void zero_velocity_off(player *p, int ch, int note) {
+  if (p->wt_head[ch][note]) {
+    wt_release_note(p, ch, note);
+    return;
+  }
+  int target = -1;
+  for (int j = 0; j < p->fm_count; ++j) {
+    const slot *v = p->slots + j;
+    if (v->off && v->ch == ch && v->note == note &&
+        (target < 0 || p->stamp[j] > p->stamp[target]))
+      target = j;
+  }
+  if (target >= 0)
+    release_mobile(p, target);
+}
 static int pick_slot(player *p, int wt) {
   int lo = wt ? p->fm_count : 0, hi = p->fm_count + (wt ? p->wt_count : 0);
   int best = lo;
@@ -1005,6 +1032,9 @@ static void mobile_event(player *p, const event *e) {
   if (e->cmd != NOTE) {
     int op = 2;
     switch (e->cmd) {
+    case 74:
+      p->clip_pan[val >> 8] = (u8)val;
+      return;
     case 73:
       p->mono[ch] = val;
       return;
@@ -1075,8 +1105,15 @@ static void mobile_event(player *p, const event *e) {
   unsigned note = val & 127, kind = 0, base = note;
   u8 vel = velocity_map[val >> 8];
   /* Repeated notes may overlap. Keep the old voice until its gate expires. */
-  if (!vel || !e->gate)
+  if (!e->gate)
     return;
+  if (!vel) {
+    if (p->rate == MA3_RATE) {
+      p->gates[e->order].wt = -1;
+      zero_velocity_off(p, ch, note);
+    }
+    return;
+  }
   if ((s->bank == 125 || ch == 9) && note < 63 && p->clips[note + 1].pcm) {
     unsigned i = note + 1;
     int j = p->stop[0] && p->stop[0] > p->stop[1];
@@ -1086,9 +1123,13 @@ static void mobile_event(player *p, const event *e) {
       p->skipped++;
       return;
     }
+    /* MA3 Mwa starts with full channel volume/expression (1ad81).
+       Keep the existing MA2 channel path. */
     int att =
-        attenuation(s) + ma2_attenuation(vel) + ma2_attenuation(p->master) - 30;
-    ma2_pcm_gain(pcm, limit(att, 0, 192), s->pan);
+        ma2_attenuation(vel) + ma2_attenuation(p->master) +
+        (p->rate == MA3_RATE ? -24 : attenuation(s) - 30);
+    unsigned pan = note < 32 ? p->clip_pan[note] : 255;
+    ma2_pcm_gain(pcm, limit(att, 0, 192), pan == 255 ? s->pan : (u8)pan);
     if (pcm->left > 32767)
       pcm->left = 32767;
     if (pcm->right > 32767)
@@ -1377,6 +1418,7 @@ static void le(FILE *f, u32 v, int bytes) {
 static int render(player *p, FILE *f) {
   ma2_init(&p->engine);
   p->master = 45;
+  memset(p->clip_pan, 255, sizeof p->clip_pan);
   for (int i = 0; i < 16; i++)
     p->bend[i] = 65536;
   memset(p->sensitivity, 2, 16);
@@ -1420,7 +1462,10 @@ static int render(player *p, FILE *f) {
         if (!g->wt)
           continue;
         const event *e = p->events + g->index;
-        wt_release_note(p, e->ch, e->value & 127);
+        if (g->wt < 0)
+          zero_velocity_off(p, e->ch, e->value & 127);
+        else
+          wt_release_note(p, e->ch, e->value & 127);
       }
       /* Pending releases with equal times retain their insertion order. */
       for (;;) {
