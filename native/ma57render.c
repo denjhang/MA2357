@@ -91,9 +91,16 @@ typedef struct {
   FILE *bus_out;
   FILE *hv_commands;
   uint32_t hv_next[3], hv_control[6];
+#endif
+  int hv_enabled, hv_mix;
   ma5_hv_port hv_port;
   int32_t aux[2][48];
-#endif
+  const uint8_t *script[128], *hv_profiles[128], *hv_body, *hv_note, *hv_payload;
+  size_t script_len[128], hv_bytes, hv_pos;
+  uint8_t *hv_events;
+  unsigned hv_remaining, hv_duration, hv_age, hv_stop, hv_missing;
+  uint64_t hv_due, hv_start;
+  ma5_hv_speech hv_speech;
 } player;
 
 #ifdef MA5_TRACE_BUSES
@@ -130,6 +137,142 @@ static int hv_output(player *p) {
                       p->hv_control[4], p->aux[0], p->aux[1], 48);
 }
 #endif
+
+/* Optional local HVTD resources: two Japanese banks followed by 128
+   little-endian pitch offsets. No runtime DLL or captured commands. */
+static uint8_t hv_banks[37148 + 37798];
+static int16_t hv_variation[128];
+
+static int hv_resources(const char *path) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp)
+    return 0;
+  uint8_t tail[257];
+  int ok = fread(hv_banks, 1, sizeof hv_banks, fp) == sizeof hv_banks &&
+           fread(tail, 1, sizeof tail, fp) == 256 && !ferror(fp);
+  fclose(fp);
+  if (!ok || memcmp(hv_banks, "HVTD", 4) || memcmp(hv_banks+37148, "HVTD", 4))
+    return 0;
+  for (unsigned i = 0; i < 128; ++i) {
+    int v = tail[2*i] + 256*tail[2*i+1];
+    hv_variation[i] = (int16_t)(v >= 32768 ? v-65536 : v);
+  }
+  return 1;
+}
+
+static void hv_trigger(player *p, unsigned id) {
+  size_t n = ma5_hv_script(p->script[id], p->script_len[id], NULL, 0, NULL);
+  unsigned voice = 0;
+  if (n) {
+    const uint8_t *text = p->script[id];
+    voice = text[5] - '0';
+    if (text[6] >= '0' && text[6] <= '9')
+      voice = 10 * voice + text[6] - '0';
+  }
+  if (!n || !p->hv_profiles[voice] || p->hv_profiles[voice][0] > 1) {
+    ++p->hv_missing;
+    return;
+  }
+  uint8_t *events = malloc(n);
+  if (!events || ma5_hv_script(p->script[id], p->script_len[id], events, n, NULL) != n) {
+    free(events);
+    ++p->hv_missing;
+    return;
+  }
+  p->hv_body = p->hv_profiles[voice];
+  free(p->hv_events);
+  p->hv_events = events;
+  p->hv_bytes = n;
+  p->hv_pos = p->hv_age = p->hv_stop = p->hv_remaining = 0;
+  if (!p->hv_start)
+    p->hv_start = p->hv_tick - 48;
+  p->hv_due = p->hv_tick + 960;
+  p->hv_speech = (ma5_hv_speech){0};
+}
+
+static int hv_step(player *p) {
+  if (p->hv_stop) {
+    if (p->hv_stop == 1) {
+      p->hv_stop = 2;
+      return ma5_hv_write(&p->hv_port, 536, 128 | p->hv_channel);
+    }
+    p->hv_due = 0;
+    return ma5_hv_write(&p->hv_port, 536, 0xb0 | p->hv_channel) &&
+           ma5_hv_write(&p->hv_port, 536, 0xa0);
+  }
+  while (p->hv_pos < p->hv_bytes) {
+    const uint8_t *e = p->hv_events + p->hv_pos;
+    unsigned delta = *e++;
+    if (delta >= 128)
+      delta = (delta-128)*128 + *e++;
+    if (p->hv_age < delta)
+      break;
+    p->hv_age -= delta;
+    if (*e == 0xff) {
+      e += 2;
+      if ((size_t)(e - p->hv_events) == p->hv_bytes) {
+        p->hv_stop = 1;
+        return hv_step(p);
+      }
+      p->hv_remaining = 0;
+    } else if (*e == 0xb0) {
+      e += 3;
+    } else if (*e == 0x90) {
+      p->hv_note = e;
+      e += 3;
+      unsigned duration = *e++;
+      if (duration >= 128)
+        duration = (duration-128)*128 + *e++;
+      p->hv_remaining = p->hv_duration = duration;
+      p->hv_payload = e;
+      e += 1 + *e;
+    } else {
+      return 0;
+    }
+    p->hv_pos = (size_t)(e - p->hv_events);
+  }
+  ++p->hv_age;
+  if (!p->hv_remaining)
+    return ma5_hv_write(&p->hv_port, 536, 128 | p->hv_channel);
+  const uint8_t *q = p->hv_payload;
+  unsigned tick = p->hv_duration - p->hv_remaining;
+  unsigned second = p->hv_body[0];
+  uint8_t image[37], cmd[39];
+  if (!ma5_hv_speak(&p->hv_speech, hv_banks + (second ? 37148 : 0),
+                    second ? 37798 : 37148, p->hv_body, hv_variation,
+                    q+3, q[2], q+3+q[2], q[0]-2-q[2], tick, p->hv_duration,
+                    p->hv_note[1], p->hv_note[2], image))
+    return 0;
+  --p->hv_remaining;
+  image[36] = 64;
+  unsigned start = tick ? 508 : 500;
+  unsigned n = ma5_hv_command(cmd, image + (start - 500), tick ? 28 : 37, 0, p->hv_channel);
+  for (unsigned i = 2; i < n; ++i)
+    if (!ma5_hv_write(&p->hv_port, start+i-2, cmd[i]))
+      return 0;
+  return n != 0;
+}
+
+static int hv_live(player *p) {
+  memset(p->aux, 0, sizeof p->aux);
+  if (!p->hv_start || p->frame < p->hv_start)
+    return 1;
+  if (p->hv_due && p->frame >= p->hv_due) {
+    p->hv_due += 960;
+    if (!hv_step(p))
+      return 0;
+  }
+  const int16_t *waves[32];
+  for (int i = 0; i < 32; ++i)
+    waves[i] = p->waves.wave[i];
+  channel *c = p->ch + p->hv_channel;
+  const unsigned *pan = c->pan_pos;
+  unsigned gain = c->gain_pos;
+  return ma5_hv_block(&p->hv_port, waves, p->bus_gain * 8, ma5_gain_scale(gain),
+                      ma5_gain_scale(pan[0]), ma5_gain_scale(pan[1]),
+                      64 * ma5_bend_code(c->bend >> 7, c->bend_range),
+                      p->aux[0], p->aux[1], 48);
+}
 
 /* The x86 emulator can read an uninitialized RAM waveform. A private
    initial state may be supplied without loading the emulator or its heap. */
@@ -285,6 +428,20 @@ static void hv_scripts(player *p, const uint8_t *data, size_t size) {
     if (!memcmp(tag, "Mhvs", 4) && n >= 5 && !memcmp(v, "CH\0\1", 4) &&
         v[4] < 16)
       p->hv_channel = v[4];
+    if (!memcmp(tag, "HVP", 3)) {
+      for (size_t j = 0; j + 8 <= n;) {
+        size_t bytes = be32(v + j + 4);
+        if (bytes > n - j - 8)
+          return;
+        if (!memcmp(v+j, "HVD", 3) && bytes >= 48)
+          for (size_t k = 0; k + 48 <= bytes; k += 48) {
+            const uint8_t *entry = v+j+8+k;
+            if (entry[0] < 128 && !entry[1])
+              p->hv_profiles[entry[0]] = entry+2;
+          }
+        j += bytes + 8;
+      }
+    }
     if (!memcmp(tag, "Mhsc", 4)) {
       for (size_t j = 0; j + 8 <= n;) {
         const uint8_t *script = v + j, *text = script + 8;
@@ -293,6 +450,8 @@ static void hv_scripts(player *p, const uint8_t *data, size_t size) {
           return;
         if (!memcmp(script, "Msc", 3) && script[3] < 128 && len >= 4 &&
             !memcmp(text, "HV#J", 4)) {
+          p->script[script[3]] = text;
+          p->script_len[script[3]] = len;
           p->hv_sustain[script[3]] = hv_script_ms(text, len);
         }
         j += 8 + len;
@@ -533,10 +692,8 @@ static int run(player *p, uint64_t until) {
     /* The host requests one millisecond, split into 32 + 16 frames. */
     if (p->reference_mode && p->frame % 48 == 32)
       block = 16;
-#ifdef MA5_TRACE_BUSES
-    if (p->hv_commands && block > 48 - p->frame % 48)
+    if (p->hv_mix && block > 48 - p->frame % 48)
       block = (unsigned)(48 - p->frame % 48);
-#endif
     if (n > block)
       n = block;
     for (int j = 0; j < VOICES; j++) {
@@ -652,13 +809,13 @@ static int run(player *p, uint64_t until) {
     if (p->hv_commands && !(p->frame % 48) && !hv_output(p))
       return 1;
 #endif
+    if (p->hv_enabled && !(p->frame % 48) && !hv_live(p))
+      return 1;
     for (unsigned j = 2 * begin; j < 2 * end; j++) {
       int x = ((j & 1) ? r : l)[j / 2];
       int32_t aux = 0;
-#ifdef MA5_TRACE_BUSES
-      if (p->hv_commands)
+      if (p->hv_mix)
         aux = p->aux[j & 1][p->frame % 48 + j / 2];
-#endif
       if (!p->reference_mode)
         x /= 4;
       int64_t mixed = (int64_t)x + aux;
@@ -1329,6 +1486,8 @@ static int event(void *ctx, const ma_event *e) {
     if (p->reference_mode && ch == p->hv_channel && e->a < 128) {
       p->hv_tick = p->frame + 96;
       p->hv_ms = p->hv_sustain[e->a];
+      if (p->hv_enabled)
+        hv_trigger(p, e->a);
     }
     if (p->model != 5)
       p->unknown++;
@@ -1581,6 +1740,20 @@ static int render(int argc, char **argv, int check) {
   if (p.reference_mode)
     memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
   streams(&p, data, size);
+  const char *banks = getenv("MA5_HV_BANKS");
+  if (banks && p.reference_mode && p.hv_channel < 16) {
+    if (!hv_resources(banks)) {
+      fprintf(stderr, "Invalid MA5_HV_BANKS file\n");
+      if (p.out) {
+        fclose(p.out);
+        remove(argv[2]);
+      }
+      free(data);
+      return 2;
+    }
+    p.hv_enabled = p.hv_mix = 1;
+    ma5_hv_port_init(&p.hv_port);
+  }
   uint64_t first = 0, limit = info.ms;
   if (p.model == 5 && measured)
     ma5_score_window(data, size, info.ms, &first, &limit);
@@ -1602,6 +1775,8 @@ static int render(int argc, char **argv, int check) {
   int hv_error = 0;
   if (hv && !check && p.reference_mode) {
     ma5_hv_port_init(&p.hv_port);
+    p.hv_enabled = 0;
+    p.hv_mix = 1;
     p.hv_commands = fopen(hv, "rb");
     hv_error = !p.hv_commands ||
                fread(p.hv_control, sizeof p.hv_control, 1, p.hv_commands) != 1 ||
@@ -1620,6 +1795,9 @@ static int render(int argc, char **argv, int check) {
   if (p.hv_commands && fclose(p.hv_commands))
     rc = 1;
 #endif
+  free(p.hv_events);
+  if (p.hv_missing)
+    fprintf(stderr, "MA5 unsupported speech triggers: %u\n", p.hv_missing);
   free(p.delays);
   if (p.out && ferror(p.out))
     rc = 1;

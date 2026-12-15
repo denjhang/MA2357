@@ -833,15 +833,6 @@ int ma5_hv_write(ma5_hv_port *h, unsigned address, uint8_t value) {
   return 1;
 }
 
-int ma5_hv_block(ma5_hv_port *h, const int16_t *const waves[32], uint32_t bus,
-                 uint32_t level, uint32_t left_pan, uint32_t right_pan,
-                 uint32_t pitch, int32_t *left, int32_t *right, unsigned frames) {
-  h->patch.pitch = pitch;
-  ma5_hv_channel(&h->voice, level, left_pan, right_pan, h->mute, h->center);
-  return ma5_hv_render(&h->voice, &h->patch, waves, bus, h->release, 10,
-                       left, right, frames);
-}
-
 void ma5_hv_init48(ma5_hv_patch *p, uint32_t release[10]) {
   p->rate = 48000;
   p->decay[0] = 1067870819u; /* t_decay3[44], Q30 */
@@ -872,14 +863,10 @@ void ma5_hv_decode(ma5_hv_patch *p, const uint8_t regs[36]) {
   p->bypass = regs[35] & 1;
 }
 
-int ma5_hv_render(ma5_hv *v, const ma5_hv_patch *p,
+static int hv_samples(ma5_hv *v, const ma5_hv_patch *p,
                   const int16_t *const waves[32], uint32_t bus,
                   const uint32_t *release, uint32_t count,
                   int32_t *left, int32_t *right, unsigned frames) {
-  if (!frames || frames > 64 || !p->rate || (count && !release))
-    return 0;
-  if (ma5_hv_refresh(v, p->noisy))
-    ma5_hv_setup(v, p, waves);
   /* 6ddc takes both output gains before gate transitions. A new latch
      therefore affects the next block, even on mid-block restarts. */
   ma5_hv_gain(v, bus, p->bypass);
@@ -902,6 +889,32 @@ int ma5_hv_render(ma5_hv *v, const ma5_hv_patch *p,
     ma5_hv_mix(v, left + i, right + i);
   }
   return 1;
+}
+
+int ma5_hv_render(ma5_hv *v, const ma5_hv_patch *p,
+                  const int16_t *const waves[32], uint32_t bus,
+                  const uint32_t *release, uint32_t count,
+                  int32_t *left, int32_t *right, unsigned frames) {
+  if (!frames || frames > 64 || !p->rate || (count && !release))
+    return 0;
+  if (ma5_hv_refresh(v, p->noisy))
+    ma5_hv_setup(v, p, waves);
+  return hv_samples(v, p, waves, bus, release, count, left, right, frames);
+}
+
+int ma5_hv_block(ma5_hv_port *h, const int16_t *const waves[32], uint32_t bus,
+                 uint32_t level, uint32_t left_pan, uint32_t right_pan,
+                 uint32_t pitch, int32_t *left, int32_t *right, unsigned frames) {
+  if (!frames || frames > 64 || !h->patch.rate)
+    return 0;
+  h->patch.pitch = pitch;
+  /* Live noise refresh samples the previous channel. Envelope restarts
+     inside this block will instead see the incoming pan and level. */
+  if (ma5_hv_refresh(&h->voice, h->patch.noisy))
+    ma5_hv_setup(&h->voice, &h->patch, waves);
+  ma5_hv_channel(&h->voice, level, left_pan, right_pan, h->mute, h->center);
+  return hv_samples(&h->voice, &h->patch, waves, bus, h->release, 10,
+                       left, right, frames);
 }
 
 /* 6b48. Switching out of noise first releases the old bank. */

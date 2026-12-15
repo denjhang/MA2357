@@ -1,0 +1,52 @@
+"""Compare independent MA5 speech synthesis with a private capture."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import wave
+
+
+def pcm(path):
+    with wave.open(str(path), 'rb') as w:
+        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (48000, 2, 2):
+            raise ValueError(f'{path}: expected stereo PCM16 at 48 kHz')
+        data = w.readframes(w.getnframes())
+        if not data or len(data) != 4 * w.getnframes():
+            raise ValueError(f'{path}: empty or truncated audio')
+        return data
+
+
+def verify(renderer, banks, directory, prefix):
+    env = dict(os.environ, MA5_HV_BANKS=str(banks.resolve()))
+    env.pop('MA5_HV_COMMANDS', None)
+    env.pop('MA5_BUS_TRACE', None)
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / 'live.wav'
+        subprocess.run([renderer.resolve(), '--ma5-mix=x86',
+                        directory / 'input.mmf', dest], env=env, check=True)
+        model = pcm(dest)
+    post = (directory / 'post.s16').read_bytes()
+    host = pcm(directory / 'ma5u_test.wav')
+    if len(post) != len(host):
+        raise ValueError('host and mixer capture lengths differ')
+    size = len(host) if prefix else len(model)
+    if min(len(host), len(model)) < size:
+        raise ValueError('capture or model shorter than requested comparison')
+    for label, expected in [('mixer', post), ('host', host)]:
+        if model[:size] != expected[:size]:
+            first = next(i for i in range(size) if model[i] != expected[i])
+            raise AssertionError(f'{directory}: {label} differs at frame {first//4}')
+    print(directory, 'prefix' if prefix else 'whole model', size//4,
+          'frames match mixer and host, model frames', len(model)//4)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('renderer', type=Path)
+    parser.add_argument('banks', type=Path)
+    parser.add_argument('directory', type=Path)
+    parser.add_argument('--prefix', action='store_true',
+                        help='compare only the captured prefix of a longer score')
+    args = parser.parse_args()
+    verify(args.renderer, args.banks, args.directory, args.prefix)
