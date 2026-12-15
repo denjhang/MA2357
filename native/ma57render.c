@@ -770,9 +770,9 @@ static int run(player *p, uint64_t until) {
       if (!s->active || s->released)
         continue;
       if (s->off <= p->frame) {
-        /* MA5 sends FM key-off on time even with CC64 down. Sustain
-           selects the operator's release rate inside the voice. */
-        if ((p->reference_mode && j < FM) || !p->ch[s->channel].pedal)
+        /* MA5 dispatches both FM and WT gates even with CC64 down.
+           The voice receives sustain separately from key-off. */
+        if (p->reference_mode || !p->ch[s->channel].pedal)
           release(p, j);
       } else if (s->off - p->frame < n)
         n = (unsigned)(s->off - p->frame);
@@ -967,10 +967,6 @@ static int allocate(player *p, int wave, int filter) {
       if (!p->issued[j])
         return j;
       uint64_t at = s->off, bt = b->off;
-      if (wave && !s->released && p->ch[s->channel].pedal)
-        at = UINT64_MAX;
-      if (wave && !b->released && p->ch[b->channel].pedal)
-        bt = UINT64_MAX;
       /* When all slots are held, steal in issue order. */
       if (at > p->frame)
         at = UINT64_MAX;
