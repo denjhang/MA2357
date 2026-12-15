@@ -37,7 +37,7 @@ def commands(rows, dispatch=None):
                 if value & 128:
                     return result
 
-        tick += 4 * sum(field(first))
+        tick += 4 * sum(v << (7 * i) for i, v in enumerate(field(first)))
         address = field()
         values = field()
         if len(address) > 3:

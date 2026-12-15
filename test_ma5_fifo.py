@@ -18,8 +18,13 @@ class BoundaryTests(unittest.TestCase):
         data = [1, 130, 0, 0, 129, 130, 255, 0, 129, 1, 128, 129]
         rows = [(i // 7, 1, v) for i, v in enumerate(data)]
         self.assertEqual(list(boundaries(rows)), [
-            (12, 8, [(0, 0, 0, 16384, False), (1, 0, 7, 16384, True)]),
-            (16, 4, [(1, 0, 0, 1, False)])])
+            (1028, 8, [(0, 0, 0, 16384, False), (1, 0, 7, 16384, True)]),
+            (1032, 4, [(1, 0, 0, 1, False)])])
+
+    def test_long_delay(self):
+        # Two time bytes with the high group last, 4 ms per tick.
+        rows = [(0, 1, x) for x in [130, 1, 128, 128, 94, 131, 5, 128, 128]]
+        self.assertEqual([t for t, _, _ in boundaries(rows)], [8, 1920])
 
     def test_dispatch_split(self):
         rows = [(0, 1, x) for x in [129, 39, 129, 9, 130, 128, 5, 128, 128]]

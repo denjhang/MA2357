@@ -867,11 +867,12 @@ static int note(player *p, const ma_event *e) {
     if (drum)
       key = t->base & 127;
   }
-  /* FM hats cannot reuse the WT slot. Silence the held open hat. */
-  if (p->reference_mode && drum && !kind && (note == 42 || note == 44)) {
-    for (int i = FM; i < FM + 16; i++) {
+  /* A hat on the other engine must be choked explicitly. */
+  if (p->reference_mode && drum && (note == 42 || note == 44 || note == 46)) {
+    for (int i = kind ? 0 : FM; i < (kind ? 32 : FM + 16); i++) {
       slot *s = p->slots + i;
-      if (s->active && s->channel == ch && s->note == 46 && s->off > p->frame) {
+      if (s->active && s->channel == ch && s->off > p->frame &&
+          (s->note == 42 || s->note == 44 || s->note == 46)) {
         s->active = 0;
         s->off = p->frame;
       }
@@ -914,19 +915,29 @@ static int note(player *p, const ma_event *e) {
       return 1;
     }
   }
-  if (!kind && c->mono) {
-    for (int i = 0; i < 32; i++) {
+  /* In mono mode a melodic WT voice retunes in place, preserving
+     sample cursor and envelope just as FM retains oscillator phase. */
+  if (c->mono && (!kind || (p->reference_mode && !drum))) {
+    for (int i = kind ? FM : 0; i < (kind ? FM + 16 : 32); i++) {
       slot *old = p->slots + i;
       if (old->active && !old->released && old->channel == ch &&
           (!p->reference_mode || old->off > p->frame)) {
         uint64_t end = event_frame(p, e->ms + e->gate);
-        if (old->off < end)
+        /* Legato extends the gate without reallocating the oscillator.
+           Equal deadlines follow the order of the replacement gates. */
+        if (old->off <= end) {
           old->off = end;
+          if (p->reference_mode)
+            p->issued[i] = ++p->serial;
+        }
         old->note = note;
         old->key = key;
         old->velocity = e->b;
         controls(p, i);
-        p->fm_notes++;
+        if (kind)
+          p->wt_notes++;
+        else
+          p->fm_notes++;
         return 1;
       }
     }
