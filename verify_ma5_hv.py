@@ -1,8 +1,8 @@
-"""Compare the MA5 HV signal path with local M5_EmuHw using synthetic cycles."""
+"""Compare the MA5 HV signal path with local M5_EmuHw using local wave slots."""
 import ctypes as C
 from pathlib import Path
 from random import Random
-from struct import pack, unpack
+from struct import pack, unpack, iter_unpack, pack_into
 import sys
 
 from unicorn import x86_const as reg
@@ -12,30 +12,105 @@ U, I = C.c_uint32, C.c_int32
 
 
 class Osc(C.Structure):
-    _fields_ = [('wave', C.POINTER(C.c_int16)), ('step', U), ('phase', U), ('gain', U)]
+    _fields_ = [('wave', C.POINTER(C.c_int16)), ('step', U), ('phase', U), ('gain', I)]
 
 
 class Voice(C.Structure):
     _fields_ = [('osc', Osc * 8), ('history', I * 4), ('excitation', I),
                 ('gain', U * 2), ('level', U), ('noisy', C.c_uint8),
                 ('reset', C.c_uint8), ('pending', C.c_uint8), ('stage', U),
-                ('age', U), ('duration', U), ('decay', U)]
+                ('age', U), ('duration', U), ('decay', U), ('channel', U * 2), ('latched', U * 2)]
+
+
+class Patch(C.Structure):
+    _fields_ = [('data', C.c_uint8 * 48), ('pending', C.c_uint8), ('noisy', C.c_uint8),
+                ('shift', C.c_uint8), ('bypass', C.c_uint8), ('frequency', C.c_uint16),
+                ('pitch', U), ('rate', U), ('decay', U * 2)]
+
+
+def replay(directory, lib, waves, addresses):
+    """Drive the kernel from the sample boundary, checking phase continuity."""
+    ref = (directory / 'aux.s32').read_bytes()
+    result = bytearray(len(ref))
+    v = Voice()
+    patch = Patch(rate=48000)
+    previous = None
+    changes = 0
+    last = -1
+    count = 0
+    for row in iter_unpack('<75I', (directory / 'hv.bin').read_bytes()):
+        block, index, left, right, base = row[:5]
+        frame = block + index
+        assert last < frame < len(ref) // 8, (last, frame)
+        v.gain[:] = left, right
+        v.level = row[66]
+        restart = all(row[19 + i*4] == 0 for i in range(8))
+        key = row[5:17] + (row[53] >> 16 & 255,)
+        refresh = not index and lib.ma5_hv_refresh(C.byref(v), key[-1])
+        if restart or previous is None or (refresh and key != previous):
+            patch.data[:] = pack('<12I', *row[5:17])
+            patch.noisy = key[-1]
+            assert lib.ma5_hv_setup(C.byref(v), C.byref(patch), waves)
+            previous = key
+            changes += 1
+        v.excitation = row[74]
+        assert v.noisy == row[53] >> 24
+        v.stage, v.age = row[62:64]
+        for i, o in enumerate(v.osc):
+            j = 17 + 4*i
+            addr, step, phase, gain = row[j:j+4]
+            assert (step, I(gain).value) == (o.step, o.gain), (frame, i, step, gain)
+            if o.gain:
+                # Only immutable cycles can be recovered from the local image.
+                image = addr - 0x2b00000 + 0x10000000
+                assert image in addresses and image >= 0x10000000, (frame, base, addr)
+                assert C.addressof(o.wave.contents) == C.addressof(waves[addresses.index(image)].contents)
+            if last + 1 == frame and not restart:
+                assert o.phase == phase, (frame, i, o.phase, phase)
+            else:
+                o.phase = phase
+        l, r = I(), I()
+        lib.ma5_hv_mix(C.byref(v), C.byref(l), C.byref(r))
+        pack_into('<ii', result, frame*8, l.value, r.value)
+        count += 1
+        last = frame
+    assert count and any(ref)
+    if result != ref:
+        raise AssertionError(('first differing frame', next(
+            i // 8 for i, (a, b) in enumerate(zip(result, ref)) if a != b)))
+    print(f'{changes} patch loads, {count} active HV states reproduce {len(ref)//8} auxiliary frames')
 
 
 def main(path):
     lib = C.CDLL(str(Path(path).resolve()))
-    for name in ('gain', 'excitation', 'mix'):
+    for name in ('channel', 'gain', 'excitation', 'mix'):
         getattr(lib, 'ma5_hv_' + name).restype = None
     f.load('dll/f2702720d017/M5_EmuHw.dll')
     cpu = f.cpu
     write = cpu.mem_write
-    s, sp, slot, out = f.S, f.SP, f.S + 0x17e8, f.W + 0x5000
+    s, sp, slot, out = f.S, f.SP, f.S + 0x1804, f.W + 0x5000
     v = Voice()
     rng = Random(572)
-    for i, osc in enumerate(v.osc):
-        data = rng.randbytes(2048)
-        write(f.W + i * 2048, data)
-        osc.wave = (C.c_int16 * 1024).from_buffer_copy(data)
+    waves = (C.POINTER(C.c_int16) * 32)()
+    addresses = list(unpack('<32I', cpu.mem_read(0x10038500, 128)))
+    for i, addr in enumerate(addresses):
+        if not addr:
+            addr = addresses[i] = s + (i - 15) * 256
+            write(addr, rng.randbytes(2048))
+        waves[i] = (C.c_int16 * 1024).from_buffer_copy(cpu.mem_read(addr, 2048))
+    p = Patch()
+    for directory in sys.argv[2:]:
+        replay(Path(directory), lib, waves, addresses)
+
+    def check_setup():
+        assert lib.ma5_hv_setup(C.byref(v), C.byref(p), waves)
+        assert (v.duration, v.decay) == (read(slot + 0xec), read(slot + 0xc8))
+        assert (v.pending, v.noisy) == tuple(cpu.mem_read(slot + k, 1)[0] for k in (0xbd, 0xc3))
+        assert list(v.latched) == [read(slot + 0xf8), read(slot + 0xfc)]
+        for i, o in enumerate(v.osc):
+            addr, step, phase, gain = unpack('<IIIi', cpu.mem_read(slot + 48 + i*16, 16))
+            assert C.addressof(o.wave.contents) == C.addressof(waves[addresses.index(addr)].contents)
+            assert (step, phase, gain) == (o.step, o.phase, o.gain), (i, step, phase, gain)
 
     def run(start, end):
         stop = f.STOP if end == f.STOP else 0x10000000 + end
@@ -58,8 +133,27 @@ def main(path):
         write(sp, pack('<5I', f.STOP, 0, level, left, right))
         run(0x6ccc, f.STOP)
         write(sp + 4, pack('<I', slot))
+        lib.ma5_hv_channel(C.byref(v), level, left, right, mute, center)
+        p.data[:] = rng.randbytes(48)
+        for i in range(8):
+            p.data[2*i+1] = rng.randrange(2)
+            p.data[16+4*i] = (n + i) % 128
+            p.data[17+4*i] &= 7
+        p.pending, p.noisy, p.bypass = rng.randrange(2), (n >> 3) & 1, bypass
+        p.frequency, p.shift = rng.randrange(65536), rng.randrange(12)
+        p.pitch, p.rate = rng.randrange(131073), rng.choice([44100, 48000, 24000])
+        p.decay[:] = [rng.randrange(2**30 + 1) for _ in range(2)]
+        write(slot, bytes(p.data))
+        write(slot + 0xbc, pack('<BxBxHB', p.pending, p.shift, p.frequency, p.noisy))
+        write(slot + 0xd8, pack('<I', p.pitch))
+        write(s + 0x1928, pack('<I', p.rate))
+        write(s + 0x1934, pack('<I', out + 256))
+        write(out + 256, pack('<I', p.decay[1]))
+        write(out + 432, pack('<I', p.decay[0]))
+        run(0x63d0, f.STOP)
+        check_setup()
         run(0x6ddc, 0x6e28)
-        lib.ma5_hv_gain(C.byref(v), bus, level, left, right, mute, center, bypass)
+        lib.ma5_hv_gain(C.byref(v), bus, bypass)
         assert list(v.gain) == [read(sp - 28), cpu.reg_read(reg.UC_X86_REG_ESI)], n
 
         sample = rng.randrange(-32768, 32768)
@@ -72,10 +166,6 @@ def main(path):
         v.level = rng.choice([0, 1, 32768, rng.randrange(32769)])
         write(slot + 0xc3, bytes([v.noisy]))
         write(slot + 0xf4, pack('<I', v.level))
-        for i, osc in enumerate(v.osc):
-            osc.step, osc.phase = rng.getrandbits(32), rng.getrandbits(32)
-            osc.gain = rng.choice([0, 32768, rng.randrange(32769)])
-            write(slot + 48 + 16*i, pack('<4I', f.W + i*2048, osc.step, osc.phase, osc.gain))
         l, r = I(rng.getrandbits(32)), I(rng.getrandbits(32))
         write(out, pack('<ii', l.value, r.value))
         write(sp, pack('<I8xI', v.gain[1], v.gain[0]))
@@ -99,17 +189,24 @@ def main(path):
         write(slot + 0xe4, pack('<3I', v.stage, v.age, v.duration))
         write(sp, pack('<II', f.STOP, slot))
         setup = v.stage in (2, 3) and not v.reset
-        run(0x7240, 0x7363 if setup else f.STOP)
-        if setup:
-            # Skip only the table-dependent setup call, keep phase resets.
-            cpu.emu_start(0x10007369, f.STOP, count=100)
-            assert cpu.reg_read(reg.UC_X86_REG_EIP) == f.STOP
+        run(0x7240, f.STOP)
         assert lib.ma5_hv_envelope(C.byref(v), release, 8) == setup
+        if setup:
+            check_setup()
         assert (v.stage, v.age, v.level) == tuple(read(slot + k) for k in (0xe4, 0xe8, 0xf4)), n
         assert v.reset == cpu.mem_read(slot + 0xb6, 1)[0]
         assert all(o.phase == read(slot + 56 + 16*i) for i, o in enumerate(v.osc)), n
+        next_noise = rng.randrange(2)
+        write(slot + 0xc2, bytes([next_noise]))
+        write(sp, pack('<4I', f.STOP, out, out+4, 0))
+        refresh = lib.ma5_hv_refresh(C.byref(v), next_noise)
+        run(0x6b48, 0x6b83)
+        assert refresh == (next_noise == v.noisy == 1)
+        assert (v.stage, v.age) == (read(slot + 0xe4), read(slot + 0xe8))
     print('4096 HV gain, excitation, stereo, phase and envelope checks passed')
 
 
 if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('Run with assertions enabled')
     main(sys.argv[1])

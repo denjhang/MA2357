@@ -26,13 +26,20 @@ int main(void) {
     const uint32_t release[] = {0, 16384};
     v.osc[0] = (ma5_hv_osc){cycle, 1, 42, 32768};
     v.stage = 2;
-    v.duration = 1;
-    v.decay = 1u << 29;
     CHECK(ma5_hv_envelope(&v, release, 2) && !v.osc[0].phase);
-    ma5_hv_gain(&v, 32768, 32768, 32768, 16384, 0, 0, 0);
+    ma5_hv_channel(&v, 32768, 32768, 16384, 0, 0);
+    ma5_hv_patch patch = {.rate = 48000, .frequency = 1024, .shift = 10,
+                          .bypass = 1, .decay = {1u << 29, 0}};
+    const int16_t *waves[32] = {cycle};
+    for (unsigned i = 1; i < 8; ++i)
+      patch.data[16 + i * 4] = 127;
+    patch.data[18] = 1;
+    CHECK(ma5_hv_setup(&v, &patch, waves));
+    ma5_hv_channel(&v, 0, 0, 0, 1, 0);
+    ma5_hv_gain(&v, 32768, 0);
     int32_t l = 1, r = 1;
     ma5_hv_mix(&v, &l, &r);
-    CHECK(l == -1000 && r == -500 && v.osc[0].phase == 1);
+    CHECK(l == -1000 && r == -500 && v.osc[0].phase == 4096);
     ma5_hv_excitation(&v, -17);
     CHECK(v.excitation == -2 && v.history[3] == -3);
     CHECK(!ma5_hv_envelope(&v, release, 2) && v.stage == 1);

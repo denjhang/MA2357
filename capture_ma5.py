@@ -43,7 +43,7 @@ def export_wave15(snapshot, dest):
 
 
 def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispatch=False,
-          aux=False):
+          aux=False, hv_state=False):
     buses = buses or aux
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
@@ -87,6 +87,22 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             entry,
             r"""
     static uint32_t captured[2];
+#ifdef MA5_HV_STATE
+    if(a==0x2b06ee8u){
+        static FILE *trace;
+        uint32_t sp,z[4],h[5],v[70];
+        if(!trace) trace=fopen("hv.bin","wb");
+        if(!trace || uc_reg_read(uc,UC_X86_REG_ESP,&sp) ||
+           uc_reg_read(uc,UC_X86_REG_EBP,&h[4]) ||
+           uc_reg_read(uc,UC_X86_REG_EBX,&h[1]) ||
+           uc_mem_read(uc,h[4],v,sizeof v) || uc_mem_read(uc,sp,z,sizeof z)) abort();
+        if(v[61]){
+            h[0]=captured[1]; h[2]=z[3]; h[3]=z[0];
+            if(fwrite(h,sizeof h,1,trace)!=1 || fwrite(v,sizeof v,1,trace)!=1) abort();
+        }
+        return;
+    }
+#endif
 #ifdef MA5_DISPATCH
     if (a==0x2b01ff7u) {
         static FILE *events;
@@ -150,7 +166,10 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             s,
             anchor,
             """
-    { uc_hook taps[3];
+    { uc_hook taps[4];
+#ifdef MA5_HV_STATE
+      if(uc_hook_add(c->uc,&taps[3],UC_HOOK_CODE,hook_code,c,0x2b06ee8,0x2b06ee8)) abort();
+#endif
 #ifdef MA5_DISPATCH
       if(uc_hook_add(c->uc,&taps[2],UC_HOOK_CODE,hook_code,c,0x2b01ff7,0x2b01ff7)) abort();
 #endif
@@ -162,6 +181,8 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
         s = f"#define MA5_BUS_FRAMES {bus_frames}u\n" + s
     if dispatch:
         s = "#define MA5_DISPATCH 1\n" + s
+    if hv_state:
+        s = "#define MA5_HV_STATE\n" + s
     if aux:
         s = "#define MA5_AUX 1\n" + s
     (dest / "capture.c").write_text(s, encoding="utf8")
@@ -228,7 +249,10 @@ def main():
                    help="Also capture the stereo auxiliary pair at the output mixer")
     lengths.add_argument("--bus-frames", type=int,
                          help="Stop at exactly N internal bus frames, without a host WAV")
+    p.add_argument("--hv-state", action="store_true",
+                   help="Capture private active HV sample states and auxiliary stereo")
     args = p.parse_args()
+    args.aux |= args.hv_state
     target = args.match or args.cover
     if sum(x is not None for x in (args.seconds, target, args.bus_frames)) != 1:
         p.error("Specify seconds, --match WAV, --cover WAV or --bus-frames N")
@@ -248,7 +272,7 @@ def main():
     dest = args.output.resolve()
     build(args.source.resolve(), dest, args.unicorn.resolve(),
           args.buses or args.dispatch or bool(args.bus_frames), args.bus_frames or 0,
-          dispatch=args.dispatch, aux=args.aux)
+          dispatch=args.dispatch, aux=args.aux, hv_state=args.hv_state)
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(

@@ -1,4 +1,43 @@
 #include "ma5_hv.h"
+#include <math.h>
+
+/* 6b48. Switching out of noise first releases the old bank. */
+int ma5_hv_refresh(ma5_hv *v, uint8_t next_noisy) {
+  if (next_noisy == 1)
+    return v->noisy == 1;
+  if (v->noisy == 1 && v->stage > 1) {
+    v->age = 0;
+    v->stage = 1;
+  }
+  return 0;
+}
+
+/* 63d0. Parameter writes and the active oscillator bank are separate. */
+int ma5_hv_setup(ma5_hv *v, const ma5_hv_patch *p,
+                 const int16_t *const waves[32]) {
+  if (!p->rate)
+    return 0;
+  uint64_t f = p->shift < 64 ? (uint64_t)p->frequency << p->shift : 0;
+  uint32_t hz = (uint32_t)((f * 48000) >> 20);
+  if (!p->bypass)
+    hz = (uint32_t)(((uint64_t)hz * p->pitch + 32768) >> 16);
+  v->duration = p->rate / (hz ? hz : 1);
+  v->noisy = p->noisy;
+  v->pending = p->pending;
+  v->decay = p->decay[!!p->noisy];
+  for (unsigned i = 0; i < 2; ++i)
+    v->latched[i] = v->channel[i];
+  for (unsigned i = 0; i < 8; ++i) {
+    const uint8_t *d = p->data + 16 + 4 * i;
+    uint32_t n = d[2] | (uint32_t)d[3] << 8;
+    int32_t gain = (int32_t)(32768 * pow(10.0, -0.0425 * (d[0] & 127)) + 0.5);
+    ma5_hv_osc *o = &v->osc[i];
+    o->wave = waves[p->noisy ? 0 : p->data[2*i] & 31];
+    o->step = (196608000u / p->rate) * (n << (d[1] & 31));
+    o->gain = p->data[2*i+1] == 1 ? -gain : gain;
+  }
+  return 1;
+}
 
 /* 7240. Stage 3 keeps the age inherited from the preceding release. */
 int ma5_hv_envelope(ma5_hv *v, const uint32_t *release, uint32_t count) {
@@ -45,13 +84,17 @@ void ma5_hv_excitation(ma5_hv *v, int16_t sample) {
 }
 
 /* 6ccc and 6de3. Bypass overrides both the channel mute and the pan. */
-void ma5_hv_gain(ma5_hv *v, uint32_t bus, uint16_t level, uint16_t left,
-                 uint16_t right, int mute, int center, int bypass) {
+void ma5_hv_channel(ma5_hv *v, uint32_t level, uint32_t left,
+                    uint32_t right, int mute, int center) {
   for (unsigned i = 0; i < 2; ++i) {
     uint32_t pan = i ? right : left;
-    uint32_t channel = mute ? 0 : center ? level : (level * pan) >> 15;
-    v->gain[i] = bypass ? bus : (uint32_t)(((uint64_t)bus * channel) >> 15);
+    v->channel[i] = mute ? 0 : center ? level : (level * pan) >> 15;
   }
+}
+
+void ma5_hv_gain(ma5_hv *v, uint32_t bus, int bypass) {
+  for (unsigned i = 0; i < 2; ++i)
+    v->gain[i] = bypass ? bus : (uint32_t)(((uint64_t)bus * v->latched[i]) >> 15);
 }
 
 /* 6ee8..7224. The oscillator phase wraps modulo 2^32. A silent
