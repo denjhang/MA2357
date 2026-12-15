@@ -171,7 +171,7 @@ static const uint8_t *hv_profile(const player *p, unsigned voice) {
   static const uint8_t neutral[46] = {
       0, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64,
       64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 127, 127, 1};
-  return p->hv_profiles[voice] ? p->hv_profiles[voice] : neutral;
+  return voice < 128 && p->hv_profiles[voice] ? p->hv_profiles[voice] : neutral;
 }
 
 static void hv_trigger(player *p, unsigned id) {
@@ -182,8 +182,9 @@ static void hv_trigger(player *p, unsigned id) {
     return;
   }
   size_t n = ma5_hv_script(p->script[id], p->script_len[id], NULL, 0, NULL);
-  unsigned voice = 0;
-  if (n) {
+  /* No X selector means neutral even if HVD slot zero is populated. */
+  unsigned voice = 128;
+  if (n && (p->script[id][4] == 'X' || p->script[id][4] == 'x')) {
     const uint8_t *text = p->script[id];
     voice = text[5] - '0';
     if (text[6] >= '0' && text[6] <= '9')

@@ -120,6 +120,9 @@ static const hv_syllable syllables[] = {
   {0xe8, 0xe1, 11, "4'a"},
   {0xac, 0xe1, 10, "g'a"},
   {0xb6, 0xe1, 11, "dZa"},
+  {0xb6, 0xe3, 11, "dZM"},
+  {0xb6, 0xe5, 12, "dZo"},
+  {0xe8, 0xe5, 11, "4'o"},
   {0xb6, 0xa5, 12, "dZe"},
   {0xd1, 0xe1, 11, "b'a"},
   {0xd2, 0xe1, 11, "p'a"},
@@ -324,14 +327,18 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   hv_contour shape = {0};
   size_t used = 0;
   const char *prev = "";
-  if (!s || n < 7 || memcmp(s, "HV#J", 4) || (s[4] != 'X' && s[4] != 'x') ||
-      (s[5] < '0' || s[5] > '9'))
+  if (!s || n < 6 || memcmp(s, "HV#J", 4))
     return 0;
   if (!out)
     cap = SIZE_MAX;
-  size_t first = 6;
-  if (s[first] >= '0' && s[first] <= '9')
-    ++first;
+  size_t first = 4;
+  if (s[4] == 'X' || s[4] == 'x') {
+    if (n < 7 || s[5] < '0' || s[5] > '9')
+      return 0;
+    first = 6;
+    if (s[first] >= '0' && s[first] <= '9')
+      ++first;
+  }
   unsigned quick_bend = 0, reset = 0, control_gap = 0;
   unsigned fixed_length = 0;
   unsigned accent = 0;
@@ -377,6 +384,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       if (speed < 20)
         return 0;
       i += 3;
+      /* S544 has the same timing as S54. */
+      while (i < n && s[i] >= '0' && s[i] <= '9')
+        ++i;
     } else if (c == '^' || c == '_' || c == '$' || c == '\'') {
       quick_bend = c == '_' || c == '\'';
       unsigned count = 1;
@@ -461,6 +471,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       duration += base > speed ? base - speed : 1;
       shape.parts[shape.count++] = (hv_segment){duration, gain, control,
                                                 c == 0x81 && s[i+1] == 0x60, bend, quick_bend};
+      /* A decimal suffix does not repeat a continuation. */
+      while (c == '-' && i+1 < n && s[i+1] >= '0' && s[i+1] <= '9')
+        ++i;
       control = 0;
       to = bend;
       last_gain = gain;

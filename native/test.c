@@ -20,6 +20,17 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  {
+    /* A missing X selector leaves the event stream unchanged. */
+    const uint8_t implicit[] = "HV#JL0S544\x82\xb6\x82\xe3-10";
+    const uint8_t explicit_voice[] = "HV#JX0L0S54\x82\xb6\x82\xe3-";
+    uint8_t a[64], b[64];
+    unsigned ticks;
+    size_t n = ma5_hv_script(implicit, sizeof implicit - 1, a, sizeof a, &ticks);
+    CHECK(n >= 11 && ticks == 14 && !memcmp(a + 8, "dZM", 3));
+    CHECK(ma5_hv_script(explicit_voice, sizeof explicit_voice - 1, b, sizeof b, NULL) == n);
+    CHECK(!memcmp(a, b, n));
+  }
   CHECK(ma5_hv_tick_ms(0) == 0 && ma5_hv_tick_ms(574) == 11480);
   CHECK(ma5_hv_tick_ms(575) == 11501 && ma5_hv_tick_ms(1150) == 23002);
   CHECK(ma5_hv_service_ms(0) && ma5_hv_service_ms(11480));
