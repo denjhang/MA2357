@@ -43,7 +43,7 @@ def export_wave15(snapshot, dest):
 
 
 def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispatch=False,
-          aux=False, hv_state=False, mixer=False):
+          aux=False, hv_state=False, mixer=False, hv_pitch=False):
     buses = buses or aux
     dest.mkdir(parents=True, exist_ok=False)
     for name, prefix in [
@@ -96,6 +96,32 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             entry,
             r"""
     static uint32_t captured[2];
+#ifdef MA5_HV_PITCH
+    if(a==0x100b0435 || a==0x100b0695 || a==0x100c946e ||
+       a==0x100b05a1 || a==0x100b060e){
+        static FILE *f;
+        uint32_t x;
+        if(!f) f=fopen("pitch.txt","w");
+        if(!f || uc_reg_read(uc,a==0x100c946e?UC_X86_REG_EAX:UC_X86_REG_ECX,&x))
+            abort();
+        fprintf(f,"%u %x ",captured[1],(unsigned)a);
+        if(a==0x100c946e){
+            unsigned char b[40];
+            if(x>sizeof b || uc_mem_read(uc,0x10382306,b,x)) abort();
+            for(unsigned i=0;i<x;i++) fprintf(f,"%02x",b[i]);
+        } else if(a==0x100b05a1 || a==0x100b060e){
+            int32_t base,bend,offset;
+            int16_t range,shift;
+            if(uc_reg_read(uc,UC_X86_REG_EBX,&base) ||
+               uc_reg_read(uc,UC_X86_REG_EBP,&bend) ||
+               uc_mem_read(uc,0x101c87ac,&range,2) ||
+               uc_mem_read(uc,0x101c881a,&shift,2) ||
+               uc_mem_read(uc,0x101c87a8,&offset,4)) abort();
+            fprintf(f,"%d %d %d %d %d",base,bend,range,shift,offset);
+        } else fprintf(f,"%d",(int32_t)x);
+        fprintf(f,"\n");
+    }
+#endif
 #ifdef MA5_MIXER
     if(a==0x2b01e36u || a==0x2b01e4eu){
         static FILE *out[2], *meta;
@@ -230,7 +256,14 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
             s,
             anchor,
             """
-    { uc_hook taps[8];
+    { uc_hook taps[13];
+#ifdef MA5_HV_PITCH
+      static const uint32_t pitch_pc[]={0x100b0435,0x100b0695,0x100c946e,
+                                        0x100b05a1,0x100b060e};
+      for(unsigned i=0;i<5;i++)
+          if(uc_hook_add(c->uc,&taps[8+i],UC_HOOK_CODE,hook_code,c,
+                         pitch_pc[i],pitch_pc[i])) abort();
+#endif
 #ifdef MA5_MIXER
       if(uc_hook_add(c->uc,&taps[6],UC_HOOK_CODE,hook_code,c,0x2b01e36,0x2b01e36) ||
          uc_hook_add(c->uc,&taps[7],UC_HOOK_CODE,hook_code,c,0x2b01e4e,0x2b01e4e)) abort();
@@ -253,6 +286,8 @@ def build(src, dest, library, buses=False, bus_frames=0, load_only=False, dispat
         s = "#define MA5_DISPATCH 1\n" + s
     if mixer:
         s = "#define MA5_MIXER\n" + s
+    if hv_pitch:
+        s = "#define MA5_HV_PITCH\n" + s
     if hv_state:
         s = "#define MA5_HV_STATE\n" + s
     if aux:
@@ -321,6 +356,8 @@ def main():
                    help="Also capture the stereo auxiliary pair at the output mixer")
     lengths.add_argument("--bus-frames", type=int,
                          help="Stop at exactly N internal bus frames, without a host WAV")
+    p.add_argument("--hv-pitch", action="store_true",
+                   help="Capture private speech tuning inputs and packed register frames")
     p.add_argument("--hv-state", action="store_true",
                    help="Capture private active HV sample states and auxiliary stereo")
     p.add_argument("--mixer", action="store_true",
@@ -348,7 +385,8 @@ def main():
     dest = args.output.resolve()
     build(args.source.resolve(), dest, args.unicorn.resolve(),
           args.buses or args.dispatch or bool(args.bus_frames), args.bus_frames or 0,
-          dispatch=args.dispatch, aux=args.aux, hv_state=args.hv_state, mixer=args.mixer)
+          dispatch=args.dispatch, aux=args.aux, hv_state=args.hv_state, mixer=args.mixer,
+          hv_pitch=args.hv_pitch)
     shutil.copyfile(args.song, dest / "input.mmf")
     with (dest / "capture.log").open("wb") as log:
         subprocess.run(

@@ -463,9 +463,79 @@ def check_scripts(lib):
         print('Eight X10 and three X5 triggers match')
 
 
+def check_frequencies(lib, cpu):
+    lib.ma5_hv_frequencies.restype = None
+    lib.ma5_hv_bend.argtypes = [C.c_int32, C.c_int16]
+    cents = (C.c_int32 * 9)()
+    frame = (C.c_uint8 * 36)()
+    cpu.mem_write(f.SP, pack('<II', f.STOP, f.W + 4))
+    for value in range(16384):
+        cpu.reg_write(reg.UC_X86_REG_ESP, f.SP)
+        cpu.reg_write(reg.UC_X86_REG_ECX, value)
+        cpu.reg_write(reg.UC_X86_REG_EDI, f.W)
+        cpu.emu_start(0x100af020, f.STOP, count=200)
+        if cpu.reg_read(reg.UC_X86_REG_EIP) != f.STOP:
+            raise AssertionError('incomplete pitch conversion')
+        octave, number = unpack('<II', cpu.mem_read(f.W, 8))
+        cents[8] = value
+        cents[value % 8] = value
+        lib.ma5_hv_frequencies(frame, cents)
+        high = (octave << 3) | (number >> 7)
+        if frame[33:35] != [64 | high, number & 127]:
+            raise AssertionError((value, octave, number, frame[33:35]))
+        index = 9 + 3 * (value % 8)
+        if value <= 10199 and frame[index:index+2] != [high, number & 127]:
+            raise AssertionError(('formant', value))
+    rng = Random(583)
+    for _ in range(1024):
+        bend = rng.randrange(-32768, 32768)
+        depth = rng.randrange(-32768, 32768)
+        cpu.mem_write(0x101c87ac, pack('<h', depth))
+        cpu.reg_write(reg.UC_X86_REG_EBP, bend)
+        cpu.emu_start(0x100b05a1, 0x100b05f7, count=60)
+        result = C.c_int32(cpu.reg_read(reg.UC_X86_REG_EAX)).value
+        if cpu.reg_read(reg.UC_X86_REG_EIP) != 0x100b05f7 or lib.ma5_hv_bend(bend, depth) != result:
+            raise AssertionError(('bend', bend, depth, result))
+    print('16384 SMW5 pitch conversions and 1024 bend checks passed')
+    trace = os.environ.get('MA5_HV_PITCH_TRACE')
+    if not trace:
+        return
+    pitches = []
+    count = 0
+    for line in Path(trace).read_text().splitlines():
+        tick, pc, *data = line.split()
+        if pc == '100b0435' or pc == '100b0695':
+            pitches.append(int(data[0]))
+        elif pc == '100b05a1':
+            base, bend, depth, shift, offset = map(int, data)
+            adjusted = base + lib.ma5_hv_bend(bend, depth) + shift + offset
+        elif pc == '100b060e' and adjusted != int(data[0]):
+            raise AssertionError(('bend sum', tick))
+        elif pc == '100c946e':
+            raw = bytes.fromhex(data[0])
+            if len(raw) == 1 and not pitches:
+                continue
+            if len(pitches) != 9 or len(raw) not in (28, 36, 37):
+                raise AssertionError(('incomplete frame', tick, pitches))
+            start = 8 if len(raw) == 28 else 0
+            frame[start:] = raw[:36-start]
+            for i in range(9):
+                frame[9+3*i:11+3*i] = [255, 255]
+            cents[:] = pitches
+            lib.ma5_hv_frequencies(frame, cents)
+            if bytes(frame[start:]) != raw[:36-start]:
+                raise AssertionError(('pitch frame', tick, pitches, bytes(frame[start:]).hex(), raw.hex()))
+            pitches.clear()
+            count += 1
+    if not count or pitches:
+        raise AssertionError('empty or truncated pitch capture')
+    print(count, 'speech frames match all nine frequency pairs')
+
+
 def check_commands(lib):
     f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
     cpu = f.cpu
+    check_frequencies(lib, cpu)
     cpu.mem_write(0x103820f8, pack('<I', f.S))
     rng = Random(579)
     out = C.create_string_buffer(39)

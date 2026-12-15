@@ -401,6 +401,49 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   return used;
 }
 
+/* SMW5 af020, b0435 and b0695. The reciprocal multipliers and the
+   rounded anchors affect the low bits near semitone boundaries. */
+static void hv_frequency(uint8_t *out, unsigned cents, unsigned flags) {
+  static const int anchors[] = {
+    357,378,401,425,450,477,505,535,567,601,637,674,
+    714,757,802,850,900,954,1010
+  };
+  unsigned octave = ((cents >> 4) * 436) >> 15;
+  int residual = (int)cents - 1200 * (int)octave;
+  int step = residual * 328 / 32768;
+  int fine = residual - step * 100;
+  if (octave > 7) {
+    octave = 7;
+    step += 12;
+  }
+  if (step >= 18)
+    step -= 12;
+  int delta = (anchors[step+1] - anchors[step]) * fine * 328;
+  int f = anchors[step] + (delta >= 0 ? delta / 32768 : -((-delta + 32767) / 32768));
+  if (f > 1023)
+    f = 1023;
+  out[0] = (uint8_t)(flags | (octave << 3) | ((unsigned)f >> 7));
+  out[1] = f & 127;
+}
+
+/* Pitch bend is signed around centre and rounds toward zero. */
+int32_t ma5_hv_bend(int32_t position, int16_t range) {
+  if (position < 0)
+    position = 0;
+  if (position > 16383)
+    position = 16383;
+  int32_t delta = (position - 8192) * range / 8192;
+  return delta < -6000 ? -6000 : delta > 6000 ? 6000 : delta;
+}
+
+void ma5_hv_frequencies(uint8_t frame[36], const int32_t cents[9]) {
+  for (unsigned i = 0; i < 9; ++i) {
+    int32_t limit = i == 8 ? 16383 : 10199;
+    unsigned value = cents[i] < 0 ? 0 : cents[i] > limit ? (unsigned)limit : (unsigned)cents[i];
+    hv_frequency(frame + 9 + i * 3, value, i == 8 ? 64 : 0);
+  }
+}
+
 /* SMW5 c946e. A partial update retains the previous waveform selectors. */
 unsigned ma5_hv_command(uint8_t out[39], const uint8_t *frame, unsigned size,
                         uint8_t indicators, uint8_t channel) {

@@ -8,6 +8,11 @@
 size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
                      unsigned *ticks);
 
+/* Update eight formant pairs and the fundamental pair of a full register
+   image. Wave selectors, levels and gate bits remain caller-owned. */
+void ma5_hv_frequencies(uint8_t frame[36], const int32_t cents[9]);
+int32_t ma5_hv_bend(int32_t position, int16_t range);
+
 /* Each active oscillator references a caller-owned 1024-sample cycle. */
 typedef struct {
   const int16_t *wave;

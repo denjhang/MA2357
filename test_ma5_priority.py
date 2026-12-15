@@ -32,6 +32,9 @@ class PriorityTests(unittest.TestCase):
         self.assertEqual(len(keys), len(handoff.PRIORITY))
         self.assertFalse(keys - handoff.FULL_SCORES)
         self.assertFalse(keys - handoff.CAPTURES.keys())
+        self.assertEqual(keys, set(handoff.HOST_PCM))
+        for digest in handoff.HOST_PCM.values():
+            self.assertEqual(len(bytes.fromhex(digest)), 32)
 
 
 if __name__ == "__main__":

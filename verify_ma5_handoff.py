@@ -27,6 +27,21 @@ PRIORITY = {
 }
 
 
+# SHA-256 of the host stereo s16 payload through the exact score end.
+HOST_PCM = {
+    "e65832141baa78ce650195cd4100cd5fe3c62d1eedfc067e0cb35e542667fc37":
+        "0142e187e90caaef61c08aac2aca7d91936e7c8988cd0b3919781deb5c77339d",
+    "6113af688bb10db2765573f2fb5089be30c78cb1a70b472eca3cd336ab0867bc":
+        "1f89e44222382c502a805384f1f2193b31a549ee08add81f136bd1056e09f770",
+    "6f5523e0cc3f788d165c76a2954d68f4bb975c003958d6b4661544d6a4dd54a8":
+        "0a16b28a1333878a530114a627915ed5d77bc99082da3f1203d3dd320be08ecc",
+    "bf810fd76a2783d9879db5d040c9925d2c871dc86644c3b02be3f40bab11e37f":
+        "dd6e6d8b40e3d045a58c4523ca92f6cc0d5c2680cd3ba99a818ab8c706b80fff",
+    "049317182ccfac280a583daf6d51522faf94613e482490a926848d15e11ba94b":
+        "f7d9e8e210edf1460e507c2a068dc58e38dabe5e3dc2f9947b8df8ef009dae5b",
+}
+
+
 def priority_scores(root):
     scores = []
     for name, expected in PRIORITY.items():
@@ -638,6 +653,10 @@ def verify(renderer, score, normalize_cnti=False):
             pcm = w.readframes(frames)
             if len(pcm) != frames * 4:
                 raise ValueError("Short WAV")
+            if key in HOST_PCM:
+                if not full or hashlib.sha256(pcm).hexdigest() != HOST_PCM[key]:
+                    raise ValueError(f"{key[:8]} host PCM mismatch")
+                print(f"{key[:8]} original host PCM matches {frames} frames", flush=True)
             for i, ((x,), (sample,)) in enumerate(zip(
                 struct.iter_unpack("<i", pairs[1::2].tobytes()),
                 struct.iter_unpack("<h", pcm),
