@@ -21,6 +21,18 @@
   } while (0)
 int main(void) {
   {
+    /* W2 precedes the rest. A quick upward bend reaches its target
+       at position 20, and L1 gives the contracted syllable eight ticks. */
+    const uint8_t script[] = "HV#Jx8W2S53'\x81\x40S50L1\x82\xbf\x82\xa5";
+    const uint8_t expected[] = {
+        0, 0xb0, 20, 6, 7, 0x90, 128, 89, 8, 21, 0, 3, 't', 'S', 'e',
+        3, 0, 0, 64, 20, 60, 69, 127, 60, 69, 2, 0, 96, 127, 96, 0, 8, 255, 0};
+    uint8_t out[sizeof expected];
+    unsigned ticks = 0;
+    CHECK(ma5_hv_script(script, sizeof script - 1, out, sizeof out, &ticks) == sizeof out);
+    CHECK(ticks == 15 && !memcmp(out, expected, sizeof out));
+  }
+  {
     /* B3 at S57 occupies one tick for this vowel. */
     const uint8_t script[] = "HV#Jx0\r\ns57b3^5\x82\xa0";
     const uint8_t expected[] = {

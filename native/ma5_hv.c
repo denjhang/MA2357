@@ -97,6 +97,9 @@ static const hv_syllable syllables[] = {
   {0xbf, 0xe1, 13, "tSa"},
   {0xbf, 0xe3, 11, "tSM"},
   {0xbf, 0xe5, 13, "tSo"},
+  {0xbf, 0xa5, 11, "tSe"},
+  {0xa2, 0xa5,  8, "je"},
+  {0xc7, 0xa3,  8, "dM"},
   {0xc9, 0xe1, 11, "Ja"},
   {0xd0, 0xe1, 11, "Ca"},
   {0xdd, 0xe1, 10, "m'a"},
@@ -138,7 +141,7 @@ static const hv_syllable *hv_lookup(const uint8_t *s, size_t n) {
 typedef struct {
   unsigned end, gain, control, slur;
   int bend;
-  unsigned linear_down;
+  unsigned quick_bend;
 } hv_segment;
 
 typedef struct {
@@ -176,8 +179,10 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
   if (shape->reset) {
     bend = 8192;
     level = 96;
-    hv_point(pitch, 3, 0, bend);
-    hv_point(gain, 2, 0, level);
+    if (shape->initial_bend != bend)
+      hv_point(pitch, 3, 0, bend);
+    if (shape->initial_gain != level)
+      hv_point(gain, 2, 0, level);
   }
   for (unsigned i = 0; i < shape->count; ++i) {
     const hv_segment *part = shape->parts + i;
@@ -185,7 +190,7 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
     if (bend != part->bend) {
       if (start != last_pitch && !hv_point(pitch, 3, pos, bend))
         return 0;
-      unsigned fraction = part->bend < bend && !part->linear_down ? 20 : 127;
+      unsigned fraction = part->quick_bend ? 20 : 127;
       if (!hv_point(pitch, 3, (start * 127 + fraction * span) / duration, part->bend))
         return 0;
       last_pitch = fraction == 127 ? part->end : 0;
@@ -293,7 +298,8 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   size_t first = 6;
   if (s[first] >= '0' && s[first] <= '9')
     ++first;
-  unsigned linear_down = 0, reset = 0;
+  unsigned quick_bend = 0, reset = 0, control_gap = 0;
+  unsigned fixed_length = 0;
   int pitch_dir = 0, gain_dir = 0;
   for (size_t i = first; i < n;) {
     unsigned c = s[i];
@@ -317,8 +323,8 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       if (speed < 25 || speed > 70)
         return 0;
       i += 3;
-    } else if (c == '^' || c == '_' || c == '$') {
-      linear_down = c == '$';
+    } else if (c == '^' || c == '_' || c == '$' || c == '\'') {
+      quick_bend = c == '_' || c == '\'';
       unsigned count = 1;
       ++i;
       if (i < n && s[i] >= '1' && s[i] <= '9')
@@ -327,10 +333,11 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         count = 10 * count + s[i++] - '0';
       if (bend < -1000000 || bend > 1000000)
         return 0;
-      if (pitch_dir && pitch_dir != (int)c && (linear_down || pitch_dir == '$'))
-        bend = to;
+      if (pitch_dir && pitch_dir != (int)c &&
+          (c == '$' || pitch_dir == '$' || pitch_dir == '\''))
+        bend = reset ? 8192 : to;
       pitch_dir = (int)c;
-      bend += (c == '^' ? 700 : -700) * (int)count;
+      bend += (c == '^' || c == '\'' ? 700 : -700) * (int)count;
     } else if (c == '<' || c == '>') {
       ++i;
       unsigned count = 1;
@@ -346,12 +353,14 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       if (gain > 127)
         return 0;
     } else if (c == 'L' && n-i >= 2 && (s[i+1] == '0' || s[i+1] == '1')) {
+      fixed_length = s[i+1] == '1';
       i += 2;
     } else if (c == 'W' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
       static const unsigned levels[] = {2,6,12,24,60};
       if (control)
         return 0;
       control = levels[s[i+1]-'1'];
+      control_gap = gap;
       i += 2;
     } else if (c >= 'A' && c <= 'G' && n-i >= 2 &&
                (s[i+1] >= '1' && s[i+1] <= '3')) {
@@ -360,10 +369,16 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     } else if (c == 'V' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
       level = volume[s[i+1]-'1'];
       i += 2;
-    } else if (c == ' ' || (n-i >= 2 && c == 0x82 && s[i+1] == 0xc1)) {
-      gap += c == ' ' ? (speed < 60 ? 60 - speed : 1) : speed < 56 ? 56 - speed : 1;
+    } else if (c == ' ' || (n-i >= 2 && ((c == 0x82 && s[i+1] == 0xc1) ||
+                                         (c == 0x81 && s[i+1] == 0x40)))) {
+      gap += c != 0x82 ? (speed < 60 ? 60 - speed : 1) : speed < 56 ? 56 - speed : 1;
       if (gap > 127)
         return 0;
+      if (c == 0x82) {
+        last_gain = gain;
+        to = bend;
+        pitch_dir = gain_dir = 0;
+      }
       i += c == ' ' ? 1 : 2;
     } else if (duration && !gap && (c == '-' || (n-i >= 2 && c == 0x81 &&
                (s[i+1] == 0x5b || s[i+1] == 0x7c || s[i+1] == 0x60)))) {
@@ -373,7 +388,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         shape.last_control = duration;
       duration += base > speed ? base - speed : 1;
       shape.parts[shape.count++] = (hv_segment){duration, gain, control,
-                                                c == 0x81 && s[i+1] == 0x60, bend, linear_down};
+                                                c == 0x81 && s[i+1] == 0x60, bend, quick_bend};
       control = 0;
       to = bend;
       last_gain = gain;
@@ -406,19 +421,21 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         return 0;
       total += delay;
       delay -= shape.last_control;
-      gap = 0;
       if (control) {
-        if (delay > 127 || cap - used < 4)
+        unsigned after = gap - control_gap;
+        if (delay - after > 127 || cap - used < 4)
           return 0;
         if (out) {
-          out[used] = (uint8_t)delay;
+          out[used] = (uint8_t)(delay - after);
           out[used+1] = 0xb0;
           out[used+2] = 0x14;
           out[used+3] = (uint8_t)control;
         }
         used += 4;
-        control = delay = 0;
+        control = 0;
+        delay = after;
       }
+      gap = 0;
       shape.count = 1;
       shape.reset = reset;
       reset = 0;
@@ -428,9 +445,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       to = bend;
       last_gain = gain;
       pitch_dir = gain_dir = 0;
-      base = v->ticks + 50;
+      base = fixed_length ? 58 : v->ticks + 50;
       duration = base > speed ? base - speed : 1;
-      shape.parts[0] = (hv_segment){duration, gain, 0, 0, bend, linear_down};
+      shape.parts[0] = (hv_segment){duration, gain, 0, 0, bend, quick_bend};
       prev = v->phones;
       prev_pitch = pitch;
       prev_level = level;

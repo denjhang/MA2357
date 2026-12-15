@@ -161,6 +161,11 @@ static int hv_resources(const char *path) {
 }
 
 static void hv_trigger(player *p, unsigned id) {
+  /* An unassigned Japanese voice uses bank zero and neutral tuning.
+     Keep explicit HVD entries (including slot zero) independent. */
+  static const uint8_t neutral[46] = {
+      0, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64,
+      64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 127, 127, 1};
   size_t n = ma5_hv_script(p->script[id], p->script_len[id], NULL, 0, NULL);
   unsigned voice = 0;
   if (n) {
@@ -169,7 +174,8 @@ static void hv_trigger(player *p, unsigned id) {
     if (text[6] >= '0' && text[6] <= '9')
       voice = 10 * voice + text[6] - '0';
   }
-  if (!n || !p->hv_profiles[voice] || p->hv_profiles[voice][0] > 1) {
+  const uint8_t *profile = p->hv_profiles[voice] ? p->hv_profiles[voice] : neutral;
+  if (!n || profile[0] > 1) {
     ++p->hv_missing;
     return;
   }
@@ -179,7 +185,7 @@ static void hv_trigger(player *p, unsigned id) {
     ++p->hv_missing;
     return;
   }
-  p->hv_body = p->hv_profiles[voice];
+  p->hv_body = profile;
   free(p->hv_events);
   p->hv_events = events;
   p->hv_bytes = n;
