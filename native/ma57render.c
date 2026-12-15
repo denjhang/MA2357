@@ -142,9 +142,10 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
     count = (unsigned)n * 2;
     if (reference) {
       s->duration = ma5_adpcm_ms((unsigned)n, s->step * s->channels) * 48;
-      uint64_t per_ms = (uint64_t)s->step * s->channels * 48;
-      if (per_ms)
-        s->payload_ms = (((uint64_t)n << 17) + per_ms - 1) / per_ms;
+      /* The HV service checks the nominal payload on a four-ms grid.
+         Interpolation and normal refill still use the quantized pitch. */
+      uint64_t rate = (uint64_t)s->rate * s->channels;
+      s->payload_ms = (((uint64_t)n * 500 + rate - 1) / rate) * 4;
       count = (unsigned)((s->duration * s->step + 65535) >> 16) * s->channels;
     }
     break;
@@ -192,6 +193,45 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
 
 /* Mthv contains a channel assignment and numbered scripts. Only the
    sustained HV#J control clock is modeled here, not speech synthesis. */
+/* Shift-JIS HV#J timing in 20 ms control steps. This clocks stream
+   service only. It does not assign phoneme patches. */
+static unsigned hv_script_ms(const uint8_t *s, size_t n) {
+  unsigned speed = 50, steps = 0;
+  int join = 0;
+  for (size_t k = 4; k < n; k++) {
+    unsigned c = s[k];
+    if ((c == 'S' || c == 's') && k + 2 < n && s[k+1] >= '0' && s[k+1] <= '9' &&
+        s[k+2] >= '0' && s[k+2] <= '9') {
+      unsigned value = 10 * (s[k+1] - '0') + s[k+2] - '0';
+      speed = value > 57 ? 57 : value;
+      k += 2;
+      continue;
+    }
+    if ((c >= 0x81 && c <= 0x9f) || (c >= 0xe0 && c <= 0xfc)) {
+      if (++k == n)
+        break;
+      c = (c << 8) | s[k];
+    }
+    unsigned unit = 58 - speed;
+    if (c >= 0x829f && c <= 0x82f1) {
+      int small = (c <= 0x82a7 && (c & 1)) ||
+                  c == 0x82e1 || c == 0x82e3 || c == 0x82e5;
+      if (!small || !join)
+        steps += unit;
+      join = !small;
+    } else {
+      join = 0;
+      if (c == 0x817c || c == 0x815b || c == 0x8160 || c == '-')
+        steps += unit;
+      else if (c == ' ' || c == 0x8140)
+        steps += 60 - speed;
+      else if (c == '.')
+        steps += 2 * (60 - speed);
+    }
+  }
+  return steps ? (steps + 2) * 20 : 0;
+}
+
 static void hv_scripts(player *p, const uint8_t *data, size_t size) {
   for (size_t i = 0; i + 8 <= size;) {
     const uint8_t *tag = data + i, *v = tag + 8;
@@ -209,18 +249,7 @@ static void hv_scripts(player *p, const uint8_t *data, size_t size) {
           return;
         if (!memcmp(script, "Msc", 3) && script[3] < 128 && len >= 4 &&
             !memcmp(text, "HV#J", 4)) {
-          unsigned holds = 0;
-          for (size_t k = 4; k + 1 < len; k++) {
-            if (text[k] == 0x81 && (text[k + 1] == 0x7c || text[k + 1] == 0x5b))
-              holds++;
-            if ((text[k] >= 0x81 && text[k] <= 0x9f) ||
-                (text[k] >= 0xe0 && text[k] <= 0xfc))
-              k++;
-          }
-          /* A sustained syllable and each extension occupy eight
-             20 ms steps in the measured default-speed scripts. */
-          if (holds)
-            p->hv_sustain[script[3]] = (holds + 1) * 160;
+          p->hv_sustain[script[3]] = hv_script_ms(text, len);
         }
         j += 8 + len;
       }
@@ -964,7 +993,11 @@ static int note(player *p, const ma_event *e) {
   /* A drum key selects the patch. The patch's base note supplies the
      filter tracking pitch, even when the WT playback key becomes 60. */
   const unsigned tracking_note = filter && drum ? t->base & 127 : note;
-  if (p->reference_mode && filter) {
+  /* A plain FM program on the designated AL channel still uses slot
+     zero. The engine switch silences the previous filtered WT tail. */
+  int plain_al_fm = p->reference_mode && !filter && !kind && !drum &&
+                    p->filter_ch == ch;
+  if (p->reference_mode && (filter || plain_al_fm)) {
     /* The two AL engines share the filter channel. A change of engine
        cuts the old tail. Overlapping keys on one patch retune the held
        slot without resetting its phase, sample cursor or envelopes. */
@@ -975,7 +1008,7 @@ static int note(player *p, const ma_event *e) {
     }
     slot *old = p->slots + i;
     uint8_t *patch = p->filter_patch[i];
-    if (old->active && !old->released && old->channel == ch &&
+    if (filter && old->active && !old->released && old->channel == ch &&
         old->off > p->frame && p->filtered[i] &&
         !memcmp(patch, filter, 25)) {
       unsigned offset = ma5_filter_tracking(tracking_note, filter[26]);
@@ -1004,9 +1037,11 @@ static int note(player *p, const ma_event *e) {
   }
   /* In mono mode a melodic WT voice retunes in place, preserving
      sample cursor and envelope just as FM retains oscillator phase. */
-  if (c->mono && (!kind || (p->reference_mode && !drum))) {
+  if ((c->mono || plain_al_fm) && (!kind || (p->reference_mode && !drum))) {
     for (int i = kind ? FM : 0; i < (kind ? FM + 16 : 32); i++) {
       slot *old = p->slots + i;
+      if (plain_al_fm && (i != 0 || p->filtered[i]))
+        continue;
       if (old->active && !old->released && old->channel == ch &&
           (!p->reference_mode || old->off > p->frame)) {
         uint64_t end = gate_frame(p, e);

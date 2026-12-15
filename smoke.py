@@ -48,6 +48,51 @@ def hv_stream_clock(renderer, folder):
         expected = [17376, 17184, 17952, 17760, 17568, 17376] if channel == 15 else [18144]*6
         assert ends == expected, (channel, ends)
 
+def hv_payload_boundary(renderer, folder, rate):
+    """Sweep six mono payload sizes across the 200 ms boundary."""
+    seq = bytearray.fromhex("00 f0 07 43 79 07 7f 00 69 f7 00 b9 00 7d "
+                            "00 b9 20 00 00 c9 00 00 ff 00")
+    audio = bytearray()
+    for i in range(6):
+        seq.extend((0x81, 22, 0xdf, 0, 0, 0x99, i+1, 100, 120))
+        data = b"\x20" + rate.to_bytes(2, "big") + b"\x77" + bytes([128]) * (rate//10-2+i)
+        audio.extend(chunk(b"Mwa" + bytes([i+2]), data))
+    seq.extend(bytes.fromhex("85 6e ff 2f 00"))
+    track = (bytes([2, 0, 2, 2]) + bytes(15) + b"\x80" +
+             chunk(b"Mtsq", seq) + chunk(b"Mtsp", audio))
+    for speed in (50, 57):
+        text = f"HV#JX0B1S{speed}とと".encode("cp932")
+        hv = chunk(b"Mhvs", b"CH\0\1\x0f") + chunk(b"Mhsc", chunk(b"Msc\0", text))
+        src = folder / f"payload{rate}-{speed}.mmf"
+        dst = src.with_suffix(".wav")
+        src.write_bytes(chunk(b"MMMD", chunk(b"MTR\6", track + chunk(b"Mthv", hv)) + bytes(2)))
+        run([renderer, "--ma5-mix=x86", src, dst], check=True)
+        with wave.open(str(dst)) as wav:
+            frames = memoryview(wav.readframes(wav.getnframes())).cast("I")
+        ends = [max(i for i in range(480*48) if frames[t*48+i]) + 1
+                for t in range(600, 3601, 600)]
+        late = 10656 if rate == 8000 else 9888
+        if speed == 50:
+            assert ends == [9696]*2 + [late]*4, ends
+        else:
+            assert min(ends) >= late, ends
+
+
+def al_plain_fm(renderer, folder):
+    """The AL channel also retunes overlapping ordinary FM notes in place."""
+    results = []
+    for name, setup in (("al", "00 f0 07 43 79 07 7f 0d 00 f7"),
+                        ("mono", "00 b0 7e 01"), ("poly", "")):
+        seq = bytes.fromhex(setup + " 00 90 5f 58 1d 11 90 5d 58 1d 40 ff 2f 00")
+        track = bytes([2, 0, 2, 2]) + bytes(16) + chunk(b"Mtsq", seq)
+        src = folder / f"{name}.mmf"
+        dst = src.with_suffix(".wav")
+        src.write_bytes(chunk(b"MMMD", chunk(b"MTR\6", track) + bytes(2)))
+        run([renderer, "--ma5-mix=x86", src, dst], check=True)
+        results.append(dst.read_bytes()[44:])
+    assert any(results[0]) and results[0] == results[1] != results[2]
+
+
 def main():
     root = Path(sys.argv[1] if len(sys.argv)>1 else "native").resolve()
     exe = ".exe" if os.name=="nt" else ""
@@ -58,6 +103,9 @@ def main():
         if ma57.exists():
             idle_master(ma57, p)
             hv_stream_clock(ma57, p)
+            for rate in (8000, 16000):
+                hv_payload_boundary(ma57, p, rate)
+            al_plain_fm(ma57, p)
         src = p/"tone.mmf"
         seq = bytes.fromhex("00 00 30 00 00 21 40 60 00 00 00")
         track = bytes([0,0,2,2,0,0])+chunk(b"Mtsq",seq)
