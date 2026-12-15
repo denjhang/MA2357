@@ -208,7 +208,7 @@ ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
         break;
       case NOTE:
       case GATE:
-        if (!assign(held[op->wave], !op->wave && extended ? 32 : 16, op))
+        if (!assign(held[op->wave], ma5_slot_count(extended, op->wave), op))
           writes = count == first;
         if (op->kind == NOTE) {
           bytes = 13;

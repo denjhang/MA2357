@@ -21,6 +21,12 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  CHECK(ma5_slot_count(ma5_extra_pages(0x35), 0) == 16);
+  CHECK(ma5_slot_count(ma5_extra_pages(0x36), 0) == 32);
+  CHECK(ma5_slot_count(ma5_extra_pages(0x37), 1) == 16);
+  CHECK(ma5_slot_count(ma5_extra_pages(0x38), 0) == 32);
+  CHECK(ma5_slot_count(ma5_extra_pages(0x38), 1) == 32);
+  CHECK(ma5_slot_count(ma5_extra_pages(0x45), 1) == 16);
   {
     ma1_bank bank = {0};
     ma1_event e;

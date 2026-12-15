@@ -84,7 +84,7 @@ typedef struct {
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
       unknown, filters, peak, clipped;
   uint64_t frame, first, limit;
-  int reference_mode, extended_fm;
+  int reference_mode, extra_pages;
   ma5_event_delay *delays;
   unsigned event_index, gate_delay;
 #ifdef MA5_TRACE_BUSES
@@ -533,10 +533,10 @@ static void streams(player *p, const uint8_t *data, size_t size) {
     size_t n = be32(data + i + 4);
     if (n > size - i - 8)
       return;
-    /* CNTI content type selects the extra FM page at FIFO 0x110.
+    /* CNTI content type selects the extra FIFO pages (FM 0x110, WT 0x170).
        SysEx 07 alone does not determine the slot count. */
     if (n >= 2 && !memcmp(data + i, "CNTI", 4))
-      p->extended_fm = data[i + 9] >= 0x36 && data[i + 9] <= 0x38;
+      p->extra_pages = ma5_extra_pages(data[i + 9]);
     if (!memcmp(data + i, "MTR", 3)) {
       const uint8_t *body = data + i + 8;
       for (size_t j = body[0] == 3 ? 36 : 20; j + 8 <= n;) {
@@ -932,7 +932,7 @@ static int run(player *p, uint64_t until) {
 static int allocate(player *p, int wave, int filter) {
   int first = wave ? FM : 0, last = wave ? VOICES : p->model == 7 ? FM : 32;
   if (p->reference_mode) {
-    last = first + (!wave && p->extended_fm ? 32 : 16);
+    last = first + ma5_slot_count(p->extra_pages, wave);
     if (filter) {
       if (p->slots[first].active && !p->slots[first].released &&
           p->slots[first].off > p->frame)
@@ -1176,7 +1176,7 @@ static int note(player *p, const ma_event *e) {
     const patch *v = &p->bank[i - 1];
     /* The extended FM page uses two operators per voice. Ignore a
        four-operator FM definition rather than shadowing the factory bank. */
-    if (p->reference_mode && p->extended_fm && v->format == 7 &&
+    if (p->reference_mode && (p->extra_pages & MA5_EXTRA_FM) && v->format == 7 &&
         v->type == 0 && v->size >= 3 && (v->payload[2] & 7) >= 2)
       continue;
     if (v->bank == c->bank && v->sub == c->sub && v->program == c->program &&
@@ -1259,7 +1259,7 @@ static int note(player *p, const ma_event *e) {
   }
   /* A hat on the other engine must be choked explicitly. */
   if (p->reference_mode && drum && (note == 42 || note == 44 || note == 46)) {
-    for (int i = kind ? 0 : FM; i < (kind ? 32 : FM + 16); i++) {
+    for (int i = kind ? 0 : FM; i < (kind ? 32 : FM + WT); i++) {
       slot *s = p->slots + i;
       if (s->active && s->channel == ch && s->off > p->frame &&
           (s->note == 42 || s->note == 44 || s->note == 46)) {
@@ -1319,7 +1319,7 @@ static int note(player *p, const ma_event *e) {
   /* In mono mode a melodic WT voice retunes in place, preserving
      sample cursor and envelope just as FM retains oscillator phase. */
   if ((c->mono || plain_al_fm) && (!kind || (p->reference_mode && !drum))) {
-    for (int i = kind ? FM : 0; i < (kind ? FM + 16 : 32); i++) {
+    for (int i = kind ? FM : 0; i < (kind ? FM + WT : 32); i++) {
       slot *old = p->slots + i;
       if (plain_al_fm && (i != 0 || p->filtered[i]))
         continue;
@@ -1350,7 +1350,7 @@ static int note(player *p, const ma_event *e) {
 
   /* A repeated key retriggers its held slot, even across FIFO ticks. */
   if (p->reference_mode) {
-    for (int i = kind ? FM : 0; i < (kind ? FM + 16 : 32); i++) {
+    for (int i = kind ? FM : 0; i < (kind ? FM + WT : 32); i++) {
       slot *s = p->slots + i;
       if (!s->active || s->off <= p->frame || s->channel != ch)
         continue;
@@ -1835,7 +1835,7 @@ static int render(int argc, char **argv, int check) {
       if (p.clips[i + 1].pcm)
         clips |= UINT32_C(1) << i;
     p.delays = ma5_score_delays(data, size, info.events, limit, clips,
-                                p.extended_fm, (uint32_t)first);
+                                p.extra_pages, (uint32_t)first);
   }
   if (p.out)
     header(p.out, (unsigned)(p.limit - p.first));

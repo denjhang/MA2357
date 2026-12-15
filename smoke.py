@@ -25,6 +25,23 @@ def cue_start(renderer, folder):
     assert any(clean) and clean != render(b"", 0)
     assert clean == render(bytes.fromhex("00 91 28 64 34"), 25)
 
+def extended_wt(renderer, folder):
+    """Seventeen held drum keys must reach the second WT page on type 38."""
+    def render(content):
+        keys = (31, 33, 35, 36, 38, 40, 41, 43, 45, 47, 48, 49, 50, 51, 52, 55, 57)
+        seq = b"".join(bytes([0, 0x99, key, 80, 64]) for key in keys)
+        track = bytes([2, 0, 2, 2]) + bytes(16) + chunk(b"Mtsq", seq + b"\x50\xff\x2f\0")
+        header = chunk(b"CNTI", bytes([0, content, 1, 0, 0]))
+        src = folder / f"wt{content}.mmf"
+        dst = src.with_suffix(".wav")
+        src.write_bytes(chunk(b"MMMD", header + chunk(b"MTR\0", track) + bytes(2)))
+        result = run([renderer, "--ma5-mix=x86", src, dst], check=True,
+                     capture_output=True, text=True)
+        info = dict(item.split("=") for item in result.stdout.split() if "=" in item)
+        assert int(info["wt"]) == len(keys)
+        return int(info["steals"])
+    assert render(0x37) == 1 and render(0x38) == 0
+
 def idle_master(renderer, folder):
     """The channel must finish its gain ramp before its first note."""
     def render(initial):
@@ -155,6 +172,7 @@ def main():
         p = Path(d)
         ma57 = root / ("ma57render" + exe)
         if ma57.exists():
+            extended_wt(ma57, p)
             cue_start(ma57, p)
             idle_master(ma57, p)
             hv_stream_clock(ma57, p)
