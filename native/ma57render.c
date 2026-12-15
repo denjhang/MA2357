@@ -1537,6 +1537,10 @@ static int event(void *ctx, const ma_event *e) {
     return e->status == 240 ? exclusive(p, e) : 0;
   case 8:
   case 9:
+    /* During a Pro05 seek, retain setup and controller events but do
+       not carry a pre-cue voice or its pending key-off into playback. */
+    if (p->reference_mode && p->frame < p->first)
+      return 0;
     p->started = 1;
     if (e->b && e->gate && !note(p, e))
       p->skipped++;

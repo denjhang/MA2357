@@ -7,6 +7,24 @@ import os, sys, wave
 def chunk(tag, data):
     return tag + len(data).to_bytes(4, "big") + data
 
+def cue_start(renderer, folder):
+    """A pre-cue key must not leak into the first block or allocate a slot."""
+    def render(prefix, program):
+        seq = (bytes([0, 0xc1, program]) + prefix
+               + bytes.fromhex("10 91 40 64 20 30 ff 2f 00"))
+        track = bytes([2, 0, 2, 2]) + bytes(16) + chunk(b"Mtsq", seq)
+        cue = chunk(b"OPDA", chunk(b"Pro\x05", bytes(7) + b"\x10" + bytes(3) + b"\x40"))
+        src = folder / f"cue{len(prefix)}-{program}.mmf"
+        dst = src.with_suffix(".wav")
+        src.write_bytes(chunk(b"MMMD", cue + chunk(b"MTR\0", track) + bytes(2)))
+        run([renderer, "--ma5-mix=x86", src, dst], check=True)
+        with wave.open(str(dst)) as wav:
+            assert wav.getnframes() == 48 * 4 * 48
+            return wav.readframes(wav.getnframes())
+    clean = render(b"", 25)
+    assert any(clean) and clean != render(b"", 0)
+    assert clean == render(bytes.fromhex("00 91 28 64 34"), 25)
+
 def idle_master(renderer, folder):
     """The channel must finish its gain ramp before its first note."""
     def render(initial):
@@ -137,6 +155,7 @@ def main():
         p = Path(d)
         ma57 = root / ("ma57render" + exe)
         if ma57.exists():
+            cue_start(ma57, p)
             idle_master(ma57, p)
             hv_stream_clock(ma57, p)
             hv_fractional_stream_clock(ma57, p)
