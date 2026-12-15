@@ -200,14 +200,9 @@ static void hv_trigger(player *p, unsigned id) {
   }
   size_t n = ma5_hv_script(p->script[id], p->script_len[id], NULL, 0, NULL);
   /* K selects a factory body independently of user HVD slots. */
-  const uint8_t *text = p->script[id];
-  const uint8_t *profile = hv_profile(p, 128);
-  if (n && (text[4] == 'X' || text[4] == 'x' || text[4] == 'K')) {
-    unsigned voice = text[5] - '0';
-    if (text[6] >= '0' && text[6] <= '9')
-      voice = 10 * voice + text[6] - '0';
-    profile = hv_program(p, text[4] == 'K' ? voice : voice | 128);
-  }
+  unsigned program = 256;
+  ma5_hv_header(p->script[id], p->script_len[id], &program);
+  const uint8_t *profile = hv_program(p, program);
   if (!n || !profile || profile[0] > 1) {
     ++p->hv_missing;
     return;

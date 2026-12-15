@@ -43,6 +43,16 @@ int main(void) {
     CHECK(!memcmp(out + 22, "\x2b\xc0\x00\x00\xb0\x14\x3c", 7));
     CHECK(out[33] == 8 && !memcmp(out + 37, "wo", 2));
   }
+  {
+    const uint8_t script[] = "HV#J\r\nK2\x82\xa0" "52*";
+    uint8_t out[64];
+    unsigned program, ticks;
+    CHECK(ma5_hv_header(script, sizeof script - 1, &program) == 8 && program == 2);
+    CHECK(!ma5_hv_header(script, 6, NULL));
+    CHECK(ma5_hv_script(script, sizeof script - 1, out, sizeof out, &ticks) == 33);
+    CHECK(ticks == 28 && !memcmp(out + 13, "\x40\x54\x3d\x60\x44\x3a\x7f\x5c\x32", 9));
+    CHECK(out[28] == 86 && out[30] == 28);
+  }
   CHECK(ma5_hv_tick_ms(0) == 0 && ma5_hv_tick_ms(574) == 11480);
   CHECK(ma5_hv_tick_ms(575) == 11501 && ma5_hv_tick_ms(1150) == 23002);
   CHECK(ma5_hv_service_ms(0) && ma5_hv_service_ms(11480));

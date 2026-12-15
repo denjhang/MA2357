@@ -89,6 +89,9 @@ static const hv_syllable syllables[] = {
   {0xde, 0x00,  8, "mM"},
   {0xdf, 0x00,  9, "me"},
   {0xe0, 0x00,  9, "mo"},
+  {0xe1, 0x00,  7, "ja"},
+  {0xe3, 0x00,  6, "jM"},
+  {0xe5, 0x00,  7, "jo"},
   {0xe2, 0x00,  9, "ja"},
   {0xe4, 0x00,  8, "jM"},
   {0xe6, 0x00,  9, "jo"},
@@ -169,7 +172,8 @@ typedef struct {
 
 typedef struct {
   hv_segment parts[48];
-  unsigned count, initial_gain, last_control, reset, question;
+  unsigned count, initial_gain, last_control, reset;
+  int ending;
   int initial_bend;
 } hv_contour;
 
@@ -197,17 +201,6 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
   unsigned last_pitch = 0, last_gain = 0, slur = 0;
   hv_point(pitch, 3, 0, bend);
   hv_point(gain, 2, 0, level);
-  if (shape->question) {
-    hv_point(pitch, 3, 64, bend + 300);
-    hv_point(pitch, 3, 96, bend + 700);
-    hv_point(pitch, 3, 127, bend + 1700);
-    hv_point(gain, 2, 64, level);
-    hv_point(gain, 2, 127, level + 1);
-    memcpy(result, pitch, 13);
-    memcpy(result + 13, gain, 7);
-    result[20] = 0;
-    return 21;
-  }
   /* An ampersand preserves the previous endpoints on the wire, then
      emits the new origin at the same timestamp. */
   if (shape->reset) {
@@ -222,6 +215,23 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
   for (unsigned i = 0; i < shape->count; ++i) {
     const hv_segment *part = shape->parts + i;
     unsigned span = part->end - start, pos = start * 127 / duration;
+    if (shape->ending && i+1 == shape->count) {
+      /* Punctuation replaces the last segment, retaining the preceding
+         held vowel and its control points. */
+      int sign = shape->ending;
+      unsigned mid = (start * 127 + 64 * span) / duration;
+      unsigned late = (start * 127 + 96 * span) / duration;
+      if ((start && !hv_point(pitch, 3, pos, bend)) ||
+          (start && !hv_point(gain, 2, pos, level)) ||
+          !hv_point(pitch, 3, mid, bend + sign * 300) ||
+          !hv_point(pitch, 3, late, bend + sign * 700) ||
+          !hv_point(pitch, 3, 127, bend + sign * 1700) ||
+          !hv_point(gain, 2, mid, level))
+        return 0;
+      level = sign > 0 ? level + (unsigned)sign : level >= 10 ? level - 10 : 0;
+      last_pitch = duration;
+      break;
+    }
     if (bend != part->bend) {
       if (start != last_pitch && !hv_point(pitch, 3, pos, bend))
         return 0;
@@ -321,6 +331,30 @@ static int hv_record(uint8_t *out, size_t cap, size_t *used, unsigned delay,
   return 1;
 }
 
+size_t ma5_hv_header(const uint8_t *s, size_t n, unsigned *program) {
+  if (!s || n < 6 || memcmp(s, "HV#J", 4))
+    return 0;
+  size_t i = 4;
+  while (i < n && (s[i] == '\r' || s[i] == '\n'))
+    ++i;
+  if (i == n)
+    return 0;
+  unsigned value = 256; /* No explicit selector. */
+  if (s[i] == 'K' || s[i] == 'X' || s[i] == 'x') {
+    if (n-i < 3 || s[i+1] < '0' || s[i+1] > '9')
+      return 0;
+    unsigned flag = s[i] == 'K' ? 0 : 128;
+    value = s[i+1] - '0';
+    i += 2;
+    if (s[i] >= '0' && s[i] <= '9')
+      value = 10 * value + s[i++] - '0';
+    value |= flag;
+  }
+  if (program)
+    *program = value;
+  return i;
+}
+
 size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
                      unsigned *ticks) {
   static const unsigned note[] = {9,11,0,2,4,5,7};
@@ -332,29 +366,54 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
   hv_contour shape = {0};
   size_t used = 0;
   const char *prev = "";
-  if (!s || n < 6 || memcmp(s, "HV#J", 4))
-    return 0;
   if (!out)
     cap = SIZE_MAX;
-  size_t first = 4;
-  if (s[4] == 'K' || s[4] == 'X' || s[4] == 'x') {
-    if (n < 7 || s[5] < '0' || s[5] > '9')
-      return 0;
-    first = 6;
-    if (s[first] >= '0' && s[first] <= '9')
-      ++first;
-  }
+  size_t first = ma5_hv_header(s, n, NULL);
+  if (!first)
+    return 0;
   unsigned quick_bend = 0, reset = 0, control_gap = 0;
   unsigned fixed_length = 0;
   unsigned accent = 0;
-  unsigned program = 0;
+  unsigned program = 0, program_gap = 0, prior_range = 0;
   int pitch_dir = 0, gain_dir = 0;
   for (size_t i = first; i < n;) {
     unsigned c = s[i];
+    if (n-i >= 4 && !memcmp(s+i, "HV#J", 4)) {
+      i += 4;
+      continue;
+    }
+    if (c == 0x81 && n-i >= 2 && (s[i+1] == 0x41 || s[i+1] == 0x42))
+      c = s[++i] == 0x41 ? ',' : '.';
+    if (c == 0xb0)
+      c = '-';
+    if ((!duration || gap) && c == 0x81 && n-i >= 2 && s[i+1] == 0x60) {
+      i += 2;
+      continue;
+    }
+    /* Japanese title punctuation and ideographs do not quote the ASCII
+       commands between them. In particular "space" ends on note E. */
+    if (i+1 < n && ((c == 0x81 && (s[i+1] == 0x75 || s[i+1] == 0x76 ||
+                                   s[i+1] == 0x49)) ||
+                    (c >= 0x89 && c <= 0x9f && s[i+1] >= 0x40 && s[i+1] <= 0xfc))) {
+      i += 2;
+      continue;
+    }
+    if (c == '!' || (!duration && c == '-') || (c >= '0' && c <= '9')) {
+      ++i;
+      continue;
+    }
     if (c == 0x82 && i+1 < n && s[i+1] >= 0x81 && s[i+1] <= 0x9a)
       c = 'a' + s[++i] - 0x81; /* Shift-JIS full-width lowercase */
     if (c == 0x81 && i+1 < n && (s[i+1] == 0x4f || s[i+1] == 0x48)) {
       c = s[++i] == 0x4f ? '^' : '?';
+    }
+    if (c == '+') {
+      if (bend > 1000000)
+        return 0;
+      bend += 1400;
+      quick_bend = 1;
+      ++i;
+      continue;
     }
     if (c == ';') {
       if (!duration)
@@ -377,7 +436,12 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     }
     if (c >= 'a' && c <= 'z')
       c -= 'a' - 'A';
+    if (c == 'P' || (c == 'S' && i+1 < n && (s[i+1] == 'p' || s[i+1] == 'P'))) {
+      ++i;
+      continue;
+    }
     if ((c == 'X' || c == 'K') && n-i >= 2 && s[i+1] >= '0' && s[i+1] <= '9') {
+      program_gap = gap;
       program = s[i+1] - '0';
       i += 2;
       if (i < n && s[i] >= '0' && s[i] <= '9')
@@ -426,8 +490,11 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       i += 2;
     } else if (c == 'W' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
       static const unsigned levels[] = {2,6,12,24,60};
-      if (control)
-        return 0;
+      if (control) {
+        if (prior_range || control_gap != gap)
+          return 0;
+        prior_range = control;
+      }
       control = levels[s[i+1]-'1'];
       control_gap = gap;
       i += 2;
@@ -437,9 +504,10 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       /* An unfinished pitch can be superseded before the syllable. */
       if (!sharp && i < n && s[i] >= 'A' && s[i] <= 'G')
         continue;
-      if (i == n || s[i] < '1' || s[i] > '3')
-        return 0;
-      pitch = 176 + note[c-'A'] + sharp + 12 * (s[i++]-'1');
+      unsigned octave = 2;
+      if (i < n && s[i] >= '1' && s[i] <= '3')
+        octave = s[i++] - '0';
+      pitch = 176 + note[c-'A'] + sharp + 12 * (octave-1);
     } else if (c == 'V' && n-i >= 2 && s[i+1] >= '1' && s[i+1] <= '5') {
       level = volume[s[i+1]-'1'];
       i += 2;
@@ -467,7 +535,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     } else if (c == '-' && !duration && used && i+1 == n) {
       /* A trailing continuation after a timed stop has no active note. */
       ++i;
-    } else if (duration && !gap && (c == '-' || (n-i >= 2 && c == 0x81 &&
+    } else if (duration && !gap && (c == '-' || c == '~' || (n-i >= 2 && c == 0x81 &&
                (s[i+1] == 0x5b || s[i+1] == 0x7c || s[i+1] == 0x60)))) {
       if (shape.count >= 48)
         return 0;
@@ -475,17 +543,19 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         shape.last_control = duration;
       duration += base > speed ? base - speed : 1;
       shape.parts[shape.count++] = (hv_segment){duration, gain, control,
-                                                c == 0x81 && s[i+1] == 0x60, bend, quick_bend};
+                                                c == '~' || (c == 0x81 && s[i+1] == 0x60), bend, quick_bend};
       /* A decimal suffix does not repeat a continuation. */
-      while (c == '-' && i+1 < n && s[i+1] >= '0' && s[i+1] <= '9')
+      while ((c == '-' || c == '~') && i+1 < n && s[i+1] >= '0' && s[i+1] <= '9')
         ++i;
       control = 0;
       to = bend;
       last_gain = gain;
       pitch_dir = gain_dir = 0;
-      i += c == '-' ? 1 : 2;
-    } else if ((c == '.' || c == ',' || c == '?') && (!control || !duration)) {
-      shape.question = c == '?';
+      i += c == 0x81 ? 2 : 1;
+    } else if ((c == '.' || c == ',' || c == '?' || c == '*') && (!control || !duration)) {
+      shape.ending = c == '?' ? 1 : c == '*' ? -1 : 0;
+      if (c == '?' && i+1 < n && s[i+1] >= '1' && s[i+1] <= '9')
+        shape.ending = s[++i] - '0';
       unsigned pause = duration + gap + (speed < 60 ? (c == ',' ? 1 : 2) * (60-speed) : 1);
       if (control) {
         if (!hv_range_event(out, cap, &used, control_gap, control))
@@ -521,18 +591,26 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       total += delay;
       delay -= shape.last_control;
       if (program) {
-        if (delay > 127 || cap - used < 3)
+        unsigned after = gap - program_gap;
+        if (delay < after || delay - after > 127 || cap - used < 3)
           return 0;
         if (out) {
-          out[used] = (uint8_t)delay;
+          out[used] = (uint8_t)(delay - after);
           out[used+1] = 0xc0;
           out[used+2] = (uint8_t)program;
         }
         used += 3;
-        program = delay = 0;
+        program = 0;
+        delay = after;
       }
       if (control) {
         unsigned after = gap - control_gap;
+        if (prior_range) {
+          if (!hv_range_event(out, cap, &used, delay - after, prior_range))
+            return 0;
+          prior_range = 0;
+          delay = after;
+        }
         if (!hv_range_event(out, cap, &used, delay - after, control))
           return 0;
         control = 0;
@@ -540,7 +618,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       }
       gap = 0;
       shape.count = 1;
-      shape.question = 0;
+      shape.ending = 0;
       if (accent) {
         to = bend = accent == 2 ? 7192 : 9292;
         --accent;

@@ -3,6 +3,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Offset of the first command, or zero for a malformed header.
+   Optional program is K (0..99), X (128..227) or absent (256). */
+size_t ma5_hv_header(const uint8_t *s, size_t n, unsigned *program);
+
 /* Compile supported Japanese script events. NULL output measures the size.
    Zero means unsupported input or insufficient space. Discard partial output. */
 size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
