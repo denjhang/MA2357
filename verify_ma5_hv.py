@@ -223,10 +223,38 @@ def replay(directory, lib, waves, addresses):
     print(f'{changes} patch loads, {count} active HV states reproduce {len(ref)//8} auxiliary frames')
 
 
+def check_commands(lib):
+    f.load('dll/9bd7a8e24f9f/M5_EmuSmw5.dll')
+    cpu = f.cpu
+    cpu.mem_write(0x103820f8, pack('<I', f.S))
+    rng = Random(579)
+    out = C.create_string_buffer(39)
+    for n in range(512):
+        length = (1, 28, 36, 37)[n % 4]
+        channel = (n // 4) % 17
+        if channel == 16:
+            channel = 127
+        indicators = (n // 68) % 4
+        raw = bytes(rng.randrange(128) for _ in range(length))
+        cpu.mem_write(f.S + 0x53c, bytes((indicators, channel)))
+        cpu.mem_write(f.W, b'\0\0' + raw)
+        for key, value in (('ESP', f.SP), ('EAX', length), ('ESI', f.W), ('EDI', f.W + 2)):
+            cpu.reg_write(getattr(reg, 'UC_X86_REG_' + key), value)
+        cpu.emu_start(0x100c946e, 0x100c9556, count=256)
+        if cpu.reg_read(reg.UC_X86_REG_EIP) != 0x100c9556:
+            raise AssertionError('SMW5 did not reach port dispatch')
+        expected = bytes(cpu.mem_read(f.W, length + 2))
+        size = lib.ma5_hv_command(out, raw, length, indicators, channel)
+        if out.raw[:size] != expected:
+            raise AssertionError((n, raw.hex(), out.raw[:size].hex(), expected.hex()))
+    print('512 SMW5 speech packet checks passed')
+
+
 def main(path):
     lib = C.CDLL(str(Path(path).resolve()))
     for name in ('channel', 'gain', 'excitation', 'mix', 'decode', 'init48', 'port_init'):
         getattr(lib, 'ma5_hv_' + name).restype = None
+    check_commands(lib)
     f.load('dll/f2702720d017/M5_EmuHw.dll')
     cpu = f.cpu
     write = cpu.mem_write

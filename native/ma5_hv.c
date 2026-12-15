@@ -2,6 +2,27 @@
 #include <math.h>
 #include <string.h>
 
+/* SMW5 c946e. A partial update retains the previous waveform selectors. */
+unsigned ma5_hv_command(uint8_t out[39], const uint8_t *frame, unsigned size,
+                        uint8_t indicators, uint8_t channel) {
+  if ((size != 1 && size != 28 && size != 36 && size != 37) ||
+      (channel > 15 && channel != 127))
+    return 0;
+  unsigned start = size == 1 ? 536 : size == 28 ? 508 : 500;
+  memmove(out + 2, frame, size);
+  out[0] = start & 127;
+  out[1] = 128 | (start >> 7);
+  if (size != 1) {
+    out[2 + 532 - start] = indicators & 3;
+    if (channel != 127)
+      out[2 + 533 - start] &= 63;
+  }
+  if (channel != 127 && (size == 1 || size == 37))
+    out[size + 1] = (out[size + 1] & 112) | channel;
+  out[size + 1] |= 128;
+  return size + 2;
+}
+
 void ma5_hv_port_init(ma5_hv_port *h) {
   memset(h, 0, sizeof *h);
   ma5_hv_init48(&h->patch, h->release);

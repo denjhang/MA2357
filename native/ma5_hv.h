@@ -42,6 +42,10 @@ typedef struct {
 } ma5_hv_port;
 
 void ma5_hv_port_init(ma5_hv_port *h);
+/* Encode an SMW voice frame into a port-2 command (including its address).
+   Channel 127 preserves the embedded channel. Returns zero on bad input. */
+unsigned ma5_hv_command(uint8_t out[39], const uint8_t *frame, unsigned size,
+                        uint8_t indicators, uint8_t channel);
 int ma5_hv_write(ma5_hv_port *h, unsigned address, uint8_t value);
 int ma5_hv_block(ma5_hv_port *h, const int16_t *const waves[32], uint32_t bus,
                  uint32_t level, uint32_t left_pan, uint32_t right_pan,
