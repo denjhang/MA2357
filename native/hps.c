@@ -16,6 +16,11 @@ typedef struct {
   int ch, cmd, value;
 } event;
 typedef struct {
+  u32 time, index;
+  u32 previous;
+  int wt;
+} pending_gate;
+typedef struct {
   u8 bank, pc, volume, expression, pan, mod;
   int octave;
 } channel;
@@ -37,7 +42,9 @@ typedef struct {
   u8 lsb[16], pending_msb[16], pending_lsb[16], master;
   u32 bend[16], seek, stop_at;
   u32 stamp[40], gate_order[40], serial;
-  u32 *gates;
+  pending_gate *gates;
+  u32 wt_head[16][128];
+  u8 wt_base[8], wt_active;
   size_t gate_count;
   u8 vel[40], hold[16], mono[16];
   int16_t drums[7][6000];
@@ -747,8 +754,10 @@ static void dispose(player *p) {
   free(p);
 }
 static int compare_time(const void *a, const void *b) {
-  u32 x = *(const u32 *)a, y = *(const u32 *)b;
-  return (x > y) - (x < y);
+  const pending_gate *x = a, *y = b;
+  if (x->time != y->time)
+    return (x->time > y->time) - (x->time < y->time);
+  return (x->index > y->index) - (x->index < y->index);
 }
 static int parse(player *p, const u8 *data, size_t len) {
   span input = {data, len}, body;
@@ -802,15 +811,19 @@ static int parse(player *p, const u8 *data, size_t len) {
   /* A queued note-off still splits the audio callback after voice stealing
      or a mono slide has detached it from its original slot. */
   if (p->mobile) {
-    p->gates = calloc(p->count, sizeof(u32));
+    p->gates = calloc(p->count, sizeof(*p->gates));
     if (!p->gates)
       return 0;
     for (size_t i = 0; i < p->count; i++) {
       event *e = p->events + i;
-      if (e->cmd == NOTE && e->gate && e->frame + e->gate < p->end)
-        p->gates[p->gate_count++] = e->frame + e->gate;
+      if (e->cmd == NOTE && e->gate)
+        p->gates[p->gate_count++] = (pending_gate){e->frame + e->gate, (u32)i, 0, 0};
     }
-    qsort(p->gates, p->gate_count, sizeof(u32), compare_time);
+    qsort(p->gates, p->gate_count, sizeof(*p->gates), compare_time);
+    /* Track order is consumed by merge_tracks. Reuse it for the sorted
+       gate index so only successfully issued WT notes queue a release. */
+    for (size_t i = 0; i < p->gate_count; ++i)
+      p->events[p->gates[i].index].order = (u32)i;
   }
   return 1;
 }
@@ -908,9 +921,34 @@ static void release_mobile(player *p, int j) {
   v->off = 0;
   p->stamp[j] = ++p->serial;
 }
+/* MA3 keeps a LIFO list of logical notes per channel. A drum steal
+   looks up the stored base pitch, which need not match the score key.
+   An older entry can therefore outlive reuse of its physical slot. */
+static void wt_release_note(player *p, int ch, int note) {
+  u32 *head = &p->wt_head[ch][note];
+  if (!*head)
+    return;
+  pending_gate *g = p->gates + *head - 1;
+  *head = g->previous;
+  int j = g->wt;
+  ma2_wt_key(p->engine.wt + j - p->fm_count, 0);
+  p->slots[j].off = 0;
+  p->stamp[j] = ++p->serial;
+  --p->wt_active;
+}
 static int pick_slot(player *p, int wt) {
   int lo = wt ? p->fm_count : 0, hi = p->fm_count + (wt ? p->wt_count : 0);
   int best = lo;
+  if (wt && p->rate == MA3_RATE) {
+    int steal = p->wt_active >= p->wt_count;
+    for (int j = lo; j < hi; ++j)
+      if ((steal || !p->slots[j].off) &&
+          ((!steal && p->slots[best].off) || p->stamp[j] < p->stamp[best]))
+        best = j;
+    if (steal)
+      wt_release_note(p, p->slots[best].ch, p->wt_base[best - lo]);
+    return best;
+  }
   for (int j = lo + 1; j < hi; j++) {
     int busy = p->slots[j].off != 0, selected = p->slots[best].off != 0;
     if (busy < selected || (busy == selected && p->stamp[j] < p->stamp[best]))
@@ -1142,6 +1180,15 @@ static void mobile_event(player *p, const event *e) {
     if (old > until)
       until = old;
   }
+  if (kind && p->rate == MA3_RATE) {
+    pending_gate *g = p->gates + e->order;
+    g->wt = j;
+    g->previous = p->wt_head[ch][note];
+    p->wt_head[ch][note] = e->order + 1;
+    p->wt_base[j - p->fm_count] = base & 127;
+    ++p->wt_active;
+    until = p->end;
+  }
   p->slots[j] = (slot){1, ch, (int)note, until};
   p->vel[j] = vel;
   p->stamp[j] = ++p->serial;
@@ -1366,6 +1413,15 @@ static int render(player *p, FILE *f) {
         p->stop[j] = 0;
       }
     if (p->mobile) {
+      /* MA3 WT gate timers address a channel and note, even when the
+         original slot was stolen before the deadline. */
+      while (cut < p->gate_count && p->gates[cut].time <= p->clock) {
+        const pending_gate *g = &p->gates[cut++];
+        if (!g->wt)
+          continue;
+        const event *e = p->events + g->index;
+        wt_release_note(p, e->ch, e->value & 127);
+      }
       /* Pending releases with equal times retain their insertion order. */
       for (;;) {
         int oldest = -1;
@@ -1408,10 +1464,8 @@ static int render(player *p, FILE *f) {
     for (int j = 0; j < 2; j++)
       if (p->stop[j] && p->stop[j] < next)
         next = p->stop[j];
-    while (cut < p->gate_count && p->gates[cut] <= p->clock)
-      cut++;
-    if (cut < p->gate_count && p->gates[cut] < next)
-      next = p->gates[cut];
+    if (cut < p->gate_count && p->gates[cut].time < next)
+      next = p->gates[cut].time;
     u32 left = frames(p, next) - frames(p, p->clock);
     while (left) {
       u32 n = left;
