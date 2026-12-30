@@ -1,5 +1,41 @@
 # MA2357 独立 C11 模型
 
+## v0.3.0 公开构建
+
+Windows x64 版本在仓库根目录构建，使用 MinGW GCC、GNU ar、Git 和 Python 3.10 或更高版本。下列命令适用于新检出的源码，输出文件应尚不存在。构建脚本在临时目录应用修复，保留单独的基准渲染器。公开版只在明确给出 `--ssc FILE` 时从外部读取 MA1 音色。
+
+```powershell
+.\native\build.ps1
+python -B native/build_ma123.py --public --output native/ma123.exe
+python -B native/build_ma1track.py --public --output native/ma1track.exe
+python -B smoke_ma123.py
+python -B smoke.py
+```
+
+在 Windows 发布包根目录运行以下命令。MA1 输出 48 kHz 单声道，MA2 输出 44.1 kHz 双声道，MA3 输出 48 kHz 双声道。WAV 目标只能是新文件。
+
+```powershell
+.\native\ma123.exe --ma1 --check input.mmf
+.\native\ma123.exe --ma1 --ssc "SscMA1_121.exe" input.mmf new.wav
+.\native\ma123.exe --ma2 input.mmf song.wav
+.\native\ma123.exe --ma3 --check phrase.spf
+.\native\ma1track.exe --ssc "SscMA1_121.exe" --check numbered.mmf
+```
+
+`ma123.exe` 的 `--check` 模式在标准输出报告结果。`--pcm` 向二进制管道发送交错的有符号 16 位小端 PCM，状态送到标准错误。两种模式都可以用 `-` 从标准输入读入一个完整文件，上限 16 MiB。显式 `--unchecked` 会关闭 MA2、MA3 乐句校验，不用于严格验收。
+
+| 退出值 | ma123 检查或 PCM 模式 | ma1track |
+|---|---|---|
+| 0 | 有声且无跳过 | 有声且无省略警告 |
+| 1 | 输入、载入或渲染失败 | 文件、音色、转换或渲染失败 |
+| 2 | 参数错误 | 参数错误 |
+| 3 | 有声但有跳过 | 有音高省略警告 |
+| 4 | 静音 | 静音 |
+
+`ma1track.exe` 仅用于编号为 MTR01 的单轨，必须提供 `--ssc FILE`。可传入本地 SSC-MA1 1.21 或对应的 1,664 字节音色表。运行时只读取数据，不执行转换器。去掉 `--check` 并在输入文件后追加新 WAV 路径即可导出。
+
+`ma123.exe` 的 WAV 模式保留独立渲染器的退出行为。判断跳过或静音应使用 `--check`。独立渲染器及静态库保留原验收版本，统一播放器另含 HPS 空槽、同刻关音和 MA1 掉电保护修复。
+
 ## 使用
 
 在 native 目录运行。已有 Windows x64 可执行文件和 MinGW 静态库。重新构建只需 gcc 和 ar，PowerShell 脚本 build.ps1 会构建并运行 test.c。也可以直接使用以下命令。

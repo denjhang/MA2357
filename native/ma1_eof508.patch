@@ -1,0 +1,14 @@
+--- a/ma1.c
++++ b/ma1.c
+@@ -716,7 +716,10 @@
+         origin = ms;
+         found_start = 1;
+       }
+-      if (pos == stop_at) {
++      /* MA2 13c10 / MA3 0b6d0 check sp only before reading an
++         event. At bare EOF there is no next event to stop. A
++         terminator at this same offset still counts as a boundary. */
++      if (seq.n && pos == stop_at) {
+         if (ms <= origin)
+           return 0;
+         limit = ms;

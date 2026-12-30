@@ -6,7 +6,7 @@
 
 enum operation { NONE, PROGRAM, LEVELS, CONTROL, PITCH, NOTE, GATE, STREAM, STOP };
 typedef struct {
-  uint32_t ms, index, position, filter;
+  uint32_t ms, index, position, filter, setup;
   uint8_t channel, note, kind, wave, hat;
 } write_op;
 
@@ -90,7 +90,10 @@ static int collect(void *ctx, const ma_event *e) {
       c->msb[ch] = e->b;
     else if (e->a == 32)
       c->lsb[ch] = e->b;
-    else if (e->a != 7 && e->a != 10 && e->a != 11)
+    else if (e->a == 15 && e->b <= 24)
+      return 0; /* bend range is consumed by later pitch writes */
+    else if (e->a != 7 && e->a != 10 && e->a != 11 &&
+             e->a != 100 && e->a != 101)
       return 1;
     op.kind = CONTROL;
     break;
@@ -248,6 +251,8 @@ ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
         last = ms;
       }
       op->position = (uint32_t)count;
+      if (op->kind == STREAM)
+        op->setup = op->position;
     }
     /* Stream control latches at the end of the tick. A new trigger
        supersedes a pending stop on the same lane. */
@@ -270,7 +275,11 @@ ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
     uint32_t delay = pos ? cmd[pos - 1].delay_ms : 0;
     if (op->kind == STOP || op->kind == GATE)
       result[op->index].off = delay;
-    else
+    else if (op->kind == STREAM && op->setup) {
+      uint32_t setup = cmd[op->setup - 1].delay_ms;
+      result[op->index].on = setup;
+      result[op->index].latch = delay - setup;
+    } else
       result[op->index].on = delay;
   }
 done:

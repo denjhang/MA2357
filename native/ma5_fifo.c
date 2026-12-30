@@ -25,6 +25,15 @@ static size_t operation(const ma5_fifo_command *a, size_t n) {
   return j;
 }
 
+/* M5_EmuHw 0x5df0 and 0x54e4. The low-water mark is inclusive. */
+uint32_t ma5_fifo_threshold(unsigned reg) {
+  return (reg & 7u) << 6;
+}
+
+int ma5_fifo_refill(uint32_t unread, unsigned reg) {
+  return unread <= ma5_fifo_threshold(reg);
+}
+
 int ma5_fifo_plan(ma5_fifo_command *a, size_t n) {
   if (!a || !n || n > UINT32_MAX)
     return 0;
@@ -40,10 +49,19 @@ int ma5_fifo_plan(ma5_fifo_command *a, size_t n) {
       bytes += a[j].bytes;
     }
     if (used + bytes > 256) {
-      /* Two packets can be ready at once. If this tick also consumed
-         the tail two packets back, the next refill costs one ms. */
-      if (packet && prior_end == a[i].ms)
-        delay++;
+      /* 0x1ad0 reads the delta and address before waiting for a
+         deadline. The normal register header takes three bytes.
+         With register 25h set to 4 a third packet can already be
+         queued if the two previous tails leave <=256 bytes unread. */
+      if (packet && prior_end == a[i].ms) {
+        uint32_t remaining = 0;
+        size_t q = i;
+        while (q && a[q-1].ms == a[i].ms && a[q-1].packet >= packet-1)
+          remaining += a[--q].bytes;
+        if (!q || a[q-1].ms == a[i].ms ||
+            !ma5_fifo_refill(remaining > 3 ? remaining - 3 : 0, 4))
+          delay++;
+      }
       prior_end = a[i - 1].ms;
       packet++;
       used = 0;

@@ -122,7 +122,7 @@ void ma57_mix_fm(ma57_tone *t, const ma57_waves *waves, int model, int32_t *l,
     }
   }
   if (model == 5)
-    ma5_fm_run(f, s[9], f->filter, l, r, n, 0);
+    ma5_fm_run(f, s[9], t->bypass_lpf ? NULL : f->filter, l, r, n, 0);
   else {
     int32_t amp[64], a[64], b[64], fx[64];
     for (unsigned j = 0; j < n; j++)
@@ -140,6 +140,11 @@ void ma5_gain(uint32_t out[2], unsigned level, unsigned velocity, unsigned pan,
               unsigned fixed, unsigned index, unsigned bypass) {
   ma5_gain_at(out, ma5_gain_index(level), velocity, pan, fixed, index, bypass);
 }
+/* M5_EmuHw 4354 commits the pair on the low-byte write. */
+unsigned ma5_pitch_register(unsigned high, unsigned low) {
+  return (((high & 127u) << 7) | (low & 126u)) << 6;
+}
+
 unsigned ma5_bend_code(unsigned high, unsigned semitones) {
   if (high > 127 || semitones > 24)
     return 1024;
@@ -148,6 +153,19 @@ unsigned ma5_bend_code(unsigned high, unsigned semitones) {
   return code > 4095 ? 4095 : code;
 }
 
+/* M5_EmuHw 1284 stores the last step that reaches the target back
+   into the current output sample. A one-step ramp therefore starts
+   at its target, but a block of n frames advances only n steps. */
+unsigned ma5_gain_head(unsigned current, unsigned target) {
+  unsigned gap = current > target ? current - target : target - current;
+  return gap <= 1 ? target : current;
+}
+unsigned ma5_gain_next(unsigned current, unsigned target, unsigned frames) {
+  unsigned gap = current > target ? current - target : target - current;
+  if (gap <= frames)
+    return target;
+  return current > target ? current - frames : current + frames;
+}
 unsigned ma5_gain_index(unsigned level) {
   static const unsigned short target[32] = {
       0,   1,   117, 233, 320, 391, 451, 502,  547,  587, 623,
@@ -357,6 +375,17 @@ static int32_t wt_envelope(ma2_wt *v) {
   return (int32_t)(((level >> 16) * gain) >> 15);
 }
 
+int ma5_wt_voice(ma2 *m, unsigned ch, const uint8_t *voice, size_t bytes,
+                 const int16_t *data, size_t count) {
+  if (ma2_wt_voice(m, ch, voice, bytes, data, count))
+    return -1;
+  /* M5_EmuHw 1c13c keeps the programmed loop point. At or beyond
+     the endpoint it means one-shot, not a loop on the final sample. */
+  memcpy(m->wt[ch].v + 28, voice + 24, 4);
+  memcpy(m->wt[ch].v + 88, voice + 24, 4);
+  return 0;
+}
+
 int32_t ma5_wt_sample(ma2_wt *v, ma5_wt_tail *tail, const int16_t *wave) {
   uint8_t *s = v->v;
   uint32_t stage = get32(s + 104), end = get32(s + 32), loop = get32(s + 28);
@@ -512,6 +541,18 @@ uint64_t ma5_adpcm_bytes(unsigned bytes) {
   unsigned chunk = (tail + 127) & ~127u;
   return (uint64_t)(bytes - tail) + (chunk > 992 ? 992 : chunk);
 }
+/* Stereo ADPCM consumes one byte per sample pair. The first 992 bytes
+   are primed before playback. At each later refill the device reports
+   complete 16-byte groups at the next millisecond cursor. The stop IRQ
+   still follows the nominal boundary, independent of the fill pattern. */
+uint64_t ma5_stereo_fill_end(unsigned bytes, unsigned step) {
+  uint64_t boundary = ma5_adpcm_bytes(bytes);
+  if (boundary <= 992 || !step)
+    return boundary;
+  uint64_t increment = 48ull * step;
+  uint64_t ms = (((boundary - 992) << 16) + increment - 1) / increment;
+  return 992 + ((ms * increment >> 16) & ~UINT64_C(15));
+}
 uint64_t ma5_adpcm_ms(unsigned bytes, unsigned step) {
   if (!step)
     return 0;
@@ -520,13 +561,25 @@ uint64_t ma5_adpcm_ms(unsigned bytes, unsigned step) {
   return ((total << 17) + per_ms - 1) / per_ms;
 }
 
-/* M5_EmuHw 5dc0 / 5d08: one 16.16 increment per elapsed ms.
-   23h=39h, 24h=98h encode a four-millisecond FIFO timebase. */
+/* M5_EmuHw 5dc0 / 5d08 accumulate a Q16 tick fraction every ms.
+   Register pair 23h/24h is 3998h at 4 ms, 4800h at 5 ms, 9000h at 10 ms. */
+static uint64_t fifo_deadline(uint64_t score_ms, uint32_t timer, unsigned tick) {
+  uint32_t period = (uint32_t)((uint64_t)(timer >> 2) * 0x43d0000u / 1000000u);
+  uint32_t delta = (uint32_t)((UINT64_C(1) << 32) / period);
+  uint32_t scale = delta * tick;
+  /* ceil(score_ms * 65536 / scale), without overflowing the product. */
+  uint32_t excess = scale - 65536u;
+  return score_ms - (score_ms / scale) * excess -
+         ((score_ms % scale) * excess) / scale;
+}
 uint64_t ma5_fifo_ms(uint64_t score_ms) {
-  const uint32_t period =
-      (uint32_t)((uint64_t)(0x3998u >> 2) * 0x43d0000u / 1000000u);
-  const uint32_t delta = (uint32_t)((UINT64_C(1) << 32) / period);
-  return score_ms - score_ms * (delta - 16384u) / delta;
+  return fifo_deadline(score_ms, 0x3998, 4);
+}
+uint64_t ma5_fifo_ms5(uint64_t score_ms) {
+  return fifo_deadline(score_ms, 0x4800, 5);
+}
+uint64_t ma5_fifo_ms10(uint64_t score_ms) {
+  return fifo_deadline(score_ms, 0x9000, 10);
 }
 
 /* Standard FM row of the M5 sequencer. The highest octave wraps F-number

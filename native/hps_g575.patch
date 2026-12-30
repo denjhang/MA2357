@@ -1,0 +1,25 @@
+--- a/native/hps.c
++++ b/native/hps.c
+@@ -1476,6 +1476,12 @@
+       return;
+     }
+   }
++  /* MA2 151d0/168d0 and MA3 cc80/e380 fill vacant pairs with FF FF
++     and compare all 16 entries. A match keeps bank FF for the next PC. */
++  if (p->voices < 16 && ch->bank == 255 && pc == 255) {
++    p->hps_patch[j] = (u8)(p->voices + 1);
++    return;
++  }
+   p->pending_msb[j] = 0;
+   p->hps_patch[j] = 0;
+ }
+@@ -1489,6 +1495,9 @@
+       p->skipped++;
+     return ma2_preset(0);
+   }
++  /* The first unassigned slot still points to its ROM preset. */
++  if (p->hps_patch[j] > p->voices)
++    return ma2_preset((unsigned)p->hps_patch[j] - 1);
+   p->custom++;
+   return p->bank[p->hps_patch[j] - 1].voice;
+ }

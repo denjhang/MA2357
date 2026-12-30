@@ -1,12 +1,26 @@
 # MA2357
 
+## MA1、MA2、MA3 统一播放器
+
+下载 [Windows x64 发布包](https://github.com/denjhang/MA2357/releases/latest)，解压后在包的根目录运行。使用自己的输入文件，输出 WAV 需指定新路径。
+
+```powershell
+.\native\ma123.exe --ma1 "input.mmf" "ma1.wav"
+.\native\ma123.exe --ma2 --check "input.mmf"
+.\native\ma123.exe --ma3 "input.spf" "ma3.wav"
+```
+
+默认选择 MA2。MA2、MA3 根据文件头选择普通音乐或带校验的乐句。用 `--check` 查看整曲帧数、峰值与跳过数，检查时不写 WAV。使用 `--pcm` 可从标准输出接收原始 PCM。详见[参数、状态码与编译方法](native/README.md)。
+
+MA1 默认使用曲内音色。仅缺少音色的旧式单轨文件可使用 `--ma1 --ssc FILE`，由调用者提供 SSC-MA1 1.21 或对应音色表。编号为 MTR01 的单轨可另用 `ma1track.exe` 试听。发布包不提供 SSC 表、原厂程序、曲库或本地验收清单。
+
 用 C11 实现的 SMAF 合成与状态追踪工具。以原版 x86 软件音源为参考。运行合成器不需要原版 DLL、Python、Unicorn 或声卡。
 
 [下载发布版](https://github.com/denjhang/MA2357/releases/latest) · [接口和状态布局](native/README.md) · [黑盒逆向实录](METHOD.md) · [版本记录](CHANGELOG.md)
 
 **[按代查 ROM 与乐器](VOICES.md)**　[MA2](VOICES.md#ma2-软件预置) · [MA3](VOICES.md#ma3-早期预置与-vm3) · [MA5](VOICES.md#ma5-默认库-vm5) · [MA7](VOICES.md#ma7-采样区与原厂程序) · [FM 参数与 PCM 分支](SYNTHESIS.md)
 
-**[MA1、MA2、MA3、MA5、MA7 特性与实现一览](FEATURES.md)** 汇总当前源码的功能、使用方法和验收边界。MA1 走 MA2 或 MA3 兼容路径。MA5 和 MA7 可用 `ma57render` 预览整曲，详见 [模块与跨平台验证](MA57.md)。
+**[MA1、MA2、MA3、MA5、MA7 特性与实现一览](FEATURES.md)** 汇总当前源码的功能、使用方法和验收边界。MA1 提供独立四声部 FM 实现，仍缺少原机整曲 PCM 对照。MA5 和 MA7 可用 `ma57render` 预览整曲，详见 [模块与跨平台验证](MA57.md)。
 
 ## 快速开始
 
@@ -18,7 +32,7 @@ Windows x64 用户解压发布包，在 native 目录用 PowerShell 执行。输
 .\ma2render.exe --ma3 song.mmf song3.wav
 ```
 
-源码构建可在仓库根目录运行以下命令。Windows 使用 MinGW GCC 和 ar。Python 测试只用标准库，会现场生成一份单音测试数据。
+构建独立渲染器可在仓库根目录运行以下命令。统一播放器的构建步骤见 [C11 模型说明](native/README.md)。Windows 使用 MinGW GCC 和 ar。Python 测试只用标准库，会现场生成一份单音测试数据。
 
 ```powershell
 .\native\build.ps1

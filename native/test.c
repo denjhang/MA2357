@@ -7,9 +7,11 @@
 #include "ma7_fm.h"
 #include "ma_adpcm.h"
 #include "ma_ports.h"
+#include "ma_mobile_pitch.h"
 #include "ma_score.h"
 #include "ma_spatial.h"
 #include <inttypes.h>
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +23,68 @@
     }                                                                          \
   } while (0)
 int main(void) {
+  {
+    uint8_t table[MA1_SSC_SIZE] = {0};
+    const uint8_t *record = NULL;
+    for (unsigned pc = 0; pc < 256; ++pc) {
+      for (unsigned variant = 0; variant < 256; ++variant) {
+        record = table + 1;
+        int valid = pc < 128 && variant < 128;
+        CHECK(ma1_ssc_lookup(table, sizeof table, pc, variant, &record) == valid);
+        CHECK(record == (valid ? table + pc * MA1_SSC_RECORD : table + 1));
+      }
+    }
+    CHECK(!ma1_ssc_lookup(table, sizeof table - 1, 0, 0, &record));
+    CHECK(!ma1_ssc_lookup(NULL, sizeof table, 0, 0, &record));
+    CHECK(!ma1_ssc_lookup(table, sizeof table, 0, 0, NULL));
+    /* MTR0 selects program 127 without an embedded setup. */
+    uint8_t score[] = {
+        'M','M','M','D',0,0,0,38, 'M','T','R',0,0,0,0,28,
+        0,0,2,2,0,0, 'M','t','s','q',0,0,0,14,
+        0,0,48,127, 0,0x29,4, 5,255,0, 0,0,0,0, 0,0};
+    unsigned notes = 0;
+    CHECK(!ma1_mmf(score, sizeof score, 48000, NULL, NULL, &notes));
+    CHECK(ma1_mmf_ssc(score, sizeof score, 48000, NULL, NULL, &notes, table, sizeof table));
+    CHECK(notes == 1);
+    CHECK(!ma1_mmf_ssc(score, sizeof score, 48000, NULL, NULL, &notes, table, sizeof table - 1));
+    /* A hybrid must contain exactly one legacy part. Siblings before
+       and after it cannot supply notes or overrun the top-level chunk. */
+    uint8_t hybrid[sizeof score + 28] = {0};
+    memcpy(hybrid, score, 8);
+    hybrid[7] += 28;
+    memcpy(hybrid + 8, "MTR\1", 4);
+    hybrid[15] = 6;
+    memcpy(hybrid + 22, score + 8, sizeof score - 10);
+    memcpy(hybrid + 58, "ATR\0", 4);
+    hybrid[65] = 6;
+    CHECK(ma1_mmf_ssc(hybrid, sizeof hybrid, 48000, NULL, NULL, &notes, table, sizeof table));
+    CHECK(notes == 1);
+    hybrid[11] = 0;
+    CHECK(!ma1_mmf_ssc(hybrid, sizeof hybrid, 48000, NULL, NULL, &notes, table, sizeof table));
+    hybrid[11] = 4;
+    hybrid[25] = 1;
+    CHECK(!ma1_mmf_ssc(hybrid, sizeof hybrid, 48000, NULL, NULL, &notes, table, sizeof table));
+    hybrid[25] = 0;
+    hybrid[65] = 9;
+    CHECK(!ma1_mmf_ssc(hybrid, sizeof hybrid, 48000, NULL, NULL, &notes, table, sizeof table));
+    score[33] = 128;
+    CHECK(!ma1_mmf_ssc(score, sizeof score, 48000, NULL, NULL, &notes, table, sizeof table));
+  }
+  /* Word-wise hashes of the original MA2 and MA3 synth returns, ordered
+     by program then key. Both engines use the same frequency mapping. */
+  uint32_t mobile_fm = 2166136261u, mobile_wt = 2166136261u;
+  for (unsigned pc = 0; pc < 128; ++pc) {
+    for (unsigned key = 0; key < 128; ++key) {
+      mobile_fm = (mobile_fm ^ mobile_program_pitch(pc, key)) * 16777619u;
+      mobile_wt = (mobile_wt ^ mobile_wt_pitch(pc, key)) * 16777619u;
+    }
+  }
+  CHECK(mobile_fm == 0x862b6200u && mobile_wt == 0xa14c7f84u);
+  CHECK(mobile_frequency(69, 100, 60) == 261.6);
+  CHECK(mobile_frequency(69, 100, 127) == 12544.0);
+  CHECK(mobile_frequency(69, 20, 69) == 440.0);
+  CHECK(mobile_program_pitch(0, 127) == 0x703ffu);
+
   {
     ma1_fm fm = {0};
     int16_t a[4800], b[4800];
@@ -67,6 +131,55 @@ int main(void) {
     CHECK(fm.seq.held == 15 && a[27] > 32720 && a[82] == 0);
     for (unsigned j = 0; j < 4800; ++j)
       CHECK(a[j] >= 0);
+  }
+  {
+    ma1_fm fm = {0};
+    ma1_sequencer *s = &fm.seq;
+    CHECK(ma1_clock_hz(s) == 2688000);
+    CHECK(ma1_write(s, 0x33, 6) && ma1_clock_hz(s) == 27821000);
+    CHECK(!ma1_write(s, 0x39, 54) && ma1_write(s, 0x33, 0));
+    for (unsigned n = 1; n < 512; ++n)
+      CHECK(ma1_write(s, 0x39, n) == (n >= 48 && n <= 498));
+    CHECK(ma1_clock_hz(s) == 27853326.75 && !ma1_write(s, 0x33, 1));
+    CHECK(ma1_write(s, 0x39, 48) && ma1_clock_hz(s) == 2684658);
+    CHECK(ma1_write(s, 0x39, 54) && ma1_clock_hz(s) == 3020240.25);
+    CHECK(ma1_write(s, 0x39, 0) && ma1_clock_hz(s) == 2688000);
+    CHECK(ma1_fm_write(&fm, 0x12, 0x2bc3) && ma1_fm_write(&fm, 0x13, 0xc000));
+    CHECK(ma1_fm_write(&fm, 0, 0xac5f) && ma1_fm_write(&fm, 0x32, 1));
+    CHECK(ma1_write(s, 0x35, 31) && ma1_write(s, 0x36, 31) && ma1_write(s, 0x37, 31));
+    ma1_outputs out[64];
+    int16_t dry[64];
+    ma1_fm reference = fm;
+    CHECK(ma1_render(&reference, 48000, dry, 64));
+    CHECK(ma1_render_outputs(&fm, 48000, out, 64));
+    CHECK(!out[27].fm && !out[27].speaker && !out[27].speaker_inverted && !out[27].headphone);
+    CHECK(fm.voices[0].op[1].phase == reference.voices[0].op[1].phase);
+    CHECK(ma1_write(s, 0x38, 0) && !ma1_write(s, 0x38, 32));
+    for (unsigned n = 0; n <= 31; ++n) {
+      CHECK(ma1_write(s, 0x35, 25) && ma1_write(s, 0x36, n) && ma1_write(s, 0x37, 31));
+      CHECK(ma1_render_outputs(&fm, 48000, out, 64));
+      CHECK(ma1_render(&reference, 48000, dry, 64));
+      double gain = n ? pow(10, ((double)n - 31) / 20) : 0;
+      for (unsigned i = 0; i < 64; ++i) {
+        CHECK(out[i].headphone == dry[i]);
+        CHECK(fabs(out[i].fm - dry[i] * gain) <= 0.500001);
+        CHECK(fabs(out[i].speaker - dry[i] * gain * 0.5011872336272722) <= 0.500001);
+        CHECK(out[i].speaker_inverted == -out[i].speaker);
+      }
+    }
+    CHECK(ma1_write(s, 0x37, 0) && ma1_write(s, 0x38, 8));
+    CHECK(ma1_render_outputs(&fm, 48000, out, 64));
+    CHECK(out[0].speaker && !out[0].speaker_inverted && !out[0].headphone);
+    CHECK(ma1_write(s, 0x37, 31) && ma1_write(s, 0x38, 4));
+    CHECK(ma1_render_outputs(&fm, 48000, out, 64));
+    CHECK(!out[0].speaker && !out[0].fm && out[0].headphone);
+    CHECK(ma1_write(s, 0, 0xac00) && ma1_write(s, 0x38, 1));
+    uint64_t clock = fm.countdown;
+    CHECK(!s->count && !ma1_write(s, 0, 0xac00) && s->volume[1] == 31);
+    CHECK(ma1_render_outputs(&fm, 48000, out, 64) && fm.countdown == clock);
+    CHECK(!out[0].headphone && !out[0].speaker);
+    CHECK(ma1_fm_write(&fm, 0x32, 2) && !s->analog_on && !s->digital_off);
+    CHECK(!s->volume[0] && !s->volume[1] && !s->volume[2] && s->bank.words[0][2] == 0x2bc3);
   }
   {
     ma1_sequencer seq = {0};
@@ -189,6 +302,32 @@ int main(void) {
     CHECK(ticks == 15 && !memcmp(out, expected, sizeof out));
   }
   {
+    /* SMW5 script events at 6ddde. A bare note retains the octave. */
+    const uint8_t script[] = "HV#JK2S55E1\x82\xa0" "B\x82\xa2";
+    const uint8_t expected[] = {
+        0, 0x90, 180, 89, 3, 17, 0, 2, 'a', 'i', 2, 0, 0, 64, 127, 0, 64,
+        2, 0, 96, 127, 96, 0,
+        3, 0x90, 187, 89, 2, 16, 0, 1, 'i', 2, 0, 0, 64, 127, 0, 64,
+        2, 0, 96, 127, 96, 0, 2, 255, 0};
+    uint8_t out[sizeof expected];
+    unsigned ticks = 0;
+    CHECK(ma5_hv_script(script, sizeof script - 1, out, sizeof out, &ticks) == sizeof out);
+    CHECK(ticks == 5 && !memcmp(out, expected, sizeof out));
+  }
+  {
+    /* The rest adds five ticks. The rising bend replaces the pending dip. */
+    const uint8_t script[] = "HV#JK2S55\x82\xa0_ ^\x82\xa2";
+    const uint8_t expected[] = {
+        0, 0x90, 128, 89, 3, 16, 0, 1, 'a', 2, 0, 0, 64, 127, 0, 64,
+        2, 0, 96, 127, 96, 0,
+        8, 0x90, 128, 89, 2, 16, 0, 1, 'i', 2, 0, 0, 64, 127, 60, 69,
+        2, 0, 96, 127, 96, 0, 2, 255, 0};
+    uint8_t out[sizeof expected];
+    unsigned ticks = 0;
+    CHECK(ma5_hv_script(script, sizeof script - 1, out, sizeof out, &ticks) == sizeof out);
+    CHECK(ticks == 10 && !memcmp(out, expected, sizeof out));
+  }
+  {
     /* B3 at S57 occupies one tick for this vowel. */
     const uint8_t script[] = "HV#Jx0\r\ns57b3^5\x82\xa0";
     const uint8_t expected[] = {
@@ -263,6 +402,13 @@ int main(void) {
     CHECK(!ma5_hv_envelope(&v, release, 2) && !v.level && !v.stage);
   }
   {
+    CHECK(ma5_fifo_ms(8192) == 8192);
+    CHECK(ma5_fifo_ms(8196) == 8195);
+    CHECK(ma5_fifo_ms5(8195) == 8195);
+    CHECK(ma5_fifo_ms5(16380) == 16380);
+    CHECK(ma5_fifo_ms5(16385) == 16384);
+    CHECK(ma5_fifo_ms5(31470) == 31469);
+    CHECK(ma5_fifo_ms5(32770) == 32768);
     ma5_fifo_command q[] = {
         {4, 192, 256, 0, 0, 0}, {4, 208, 244, 0, 0, 0},
         {4, 5, 4, 176, 0, 0},   {4, 0, 9, 64, 0, 0},
@@ -274,6 +420,15 @@ int main(void) {
     CHECK(q[4].packet == 3 && q[4].delay_ms == 1);
     CHECK(q[5].packet == 4 && q[5].delay_ms == 1);
     CHECK(q[6].packet == 5 && q[6].delay_ms == 2);
+    /* With three header bytes already fetched, 259 bytes at the
+       deadline still allow a refill. One more byte stalls the FIFO. */
+    for (unsigned n = 258; n <= 260; ++n) {
+      ma5_fifo_command edge[] = {
+          {0, 192, 240, 0, 0, 0}, {4, 208, n-251, 0, 0, 0},
+          {4, 224, 251, 0, 0, 0}, {4, 240, 13, 0, 0, 0}};
+      CHECK(ma5_fifo_plan(edge, 4));
+      CHECK(edge[3].packet == 2 && edge[3].delay_ms == (n > 259));
+    }
     q[0].bytes = 257;
     CHECK(!ma5_fifo_plan(q, 7));
     q[0].bytes = 1;
@@ -287,6 +442,9 @@ int main(void) {
   CHECK(pan5[0] == 0 && pan5[1] == 1024);
   CHECK(ma5_gain_scale(0) == 0 && ma5_gain_scale(1024) == 32768);
   CHECK(ma5_gain_index(84) == 884 && ma5_gain_index(93) == 917);
+  CHECK(ma5_pitch_register(0x80, 0x81) == 0);
+  CHECK(ma5_pitch_register(0xff, 0xff) == (16382u << 6));
+  CHECK(ma5_pitch_register(8, 1) == (1024u << 6));
   CHECK(ma5_bend_code(126, 2) == 1145);
   CHECK(ma5_bend_code(127, 2) == 1149);
   CHECK(ma5_bend_code(127, 24) == 4095);
@@ -310,6 +468,11 @@ int main(void) {
   CHECK(ma5_adpcm_ms(992, 32768) == 83);
   CHECK(ma5_adpcm_bytes(155431) == 155520);
   CHECK(ma5_adpcm_bytes(991) == 992);
+  CHECK(ma5_stereo_fill_end(991, 32768) == 992);
+  CHECK(ma5_stereo_fill_end(993, 32768) == 992 + 144);
+  CHECK(ma5_stereo_fill_end(1121, 32768) == 992 + 256);
+  CHECK(ma5_stereo_fill_end(43501, 32768) == 43568);
+  CHECK(ma5_adpcm_ms(43501, 65536) == 1815);
   CHECK(ma5_adpcm_ms(993, 32768) == 94);
   CHECK(ma5_adpcm_ms(1120, 32768) == 94);
   CHECK(ma5_adpcm_ms(1121, 32768) == 104);
@@ -331,6 +494,8 @@ int main(void) {
     CHECK(!ma5_score_window(cue, i, 2500, &first, &limit));
     CHECK(first == 0 && limit == 2500);
   }
+  CHECK(ma5_score_window(cue, sizeof cue, 2400, &first, &limit));
+  CHECK(first == 2000 && limit == 2400);
   CHECK(!ma5_score_window(cue, sizeof cue, 2300, &first, &limit));
   cue[23] = 13;
   CHECK(!ma5_score_window(cue, sizeof cue, 2500, &first, &limit));
@@ -433,7 +598,7 @@ int main(void) {
     mmf[44 + 36 * 5 + 2] = 0;
     CHECK(!ma5_score_delays(mmf, sizeof mmf, 41, 20, 0, 0, 0));
     d = ma5_score_delays(mmf, sizeof mmf, 41, 20, 1, 0, 0);
-    CHECK(d && !d[35].on && d[36].on == 1 && d[37].on == 1);
+    CHECK(d && !d[35].on && !d[36].on && d[36].latch == 1 && d[37].on == 1);
     CHECK(d[36].off == 1);
     free(d);
   }
@@ -445,6 +610,18 @@ int main(void) {
   CHECK(info.channels == 0x80000000u && info.notes == 2 && info.ms == 8 &&
         info.end);
   CHECK(ma_score(score, sizeof score - 1, &info, NULL, NULL) < 0);
+  /* M5_EmuSmw5 0xd87b0 limits the decoded value, not the byte count
+     alone. Exercise both the time delta and note gate in a complete Mtsq. */
+  uint8_t bound[] = {[0] = 2, [20] = 'M', 't', 's', 'q', 0, 0, 0, 15,
+                     0x80, 0xff, 0xff, 0x7f, 0x90, 60, 100,
+                     0x80, 0xff, 0xff, 0x7f, 0, 255, 47, 0};
+  CHECK(!ma_score(bound, sizeof bound, &info, NULL, NULL));
+  CHECK(info.ms == 0x1fffff && info.notes == 1 && info.end);
+  static const uint8_t too_large[] = {0x81, 0x80, 0x80, 0};
+  memcpy(bound + 35, too_large, 4);
+  CHECK(ma_score(bound, sizeof bound, &info, NULL, NULL) == -11);
+  memcpy(bound + 28, too_large, 4);
+  CHECK(ma_score(bound, sizeof bound, &info, NULL, NULL) == -5);
   static const int16_t sine[1024] = {128, 256, -123, -124};
   ma7_fm v = {.volume = 32768, .send = {32768, 16384, 8192}};
   v.op[1] = (ma7_operator){.wave = sine,

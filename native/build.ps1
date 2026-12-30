@@ -8,7 +8,12 @@ try {
   }
   & ar rcs libma2357.a ma1.o ma2.o ma_adpcm.o ma_ports.o ma5_voice.o ma5_fifo.o ma5_schedule.o ma5_hv.o ma_spatial.o ma7_fm.o ma_score.o ma57_tone.o
   if ($LASTEXITCODE) { throw "Archive failed" }
-  & gcc @flags hps.c libma2357.a -lm -o ma2render.exe
+  $cli = @()
+  if ($env:OS -eq "Windows_NT") { $cli += "-municode" }
+  # Stable PE timestamps let clean builds reuse byte-identical CLI evidence.
+  & gcc @flags @cli ma1render.c libma2357.a -lm "-Wl,--no-insert-timestamp" -o ma1render.exe
+  if ($LASTEXITCODE) { throw "MA1 renderer link failed" }
+  & gcc @flags @cli hps.c libma2357.a -lm "-Wl,--no-insert-timestamp" -o ma2render.exe
   if ($LASTEXITCODE) { throw "Renderer link failed" }
   # Stable PE timestamp keeps the regression cache valid on unchanged builds.
   & gcc @flags ma57render.c libma2357.a -lm "-Wl,--no-insert-timestamp" -o ma57render.exe

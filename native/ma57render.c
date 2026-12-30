@@ -5,6 +5,7 @@
 #include "ma_score.h"
 #include "ma5_fifo.h"
 #include "ma5_hv.h"
+#include "ma_output.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,8 +18,10 @@ typedef struct {
 } clip;
 typedef struct {
   clip *source;
-  uint64_t begin, end;
-  unsigned ch, velocity;
+  /* The sequencer owns the lane until key-off or theft, even when
+     the ADPCM payload has already stopped producing samples. */
+  uint64_t begin, end, audio_end;
+  unsigned ch, velocity, serial;
 } playback;
 enum { RATE = 48000, FM = 64, WT = 32, VOICES = FM + WT, MAX_PATCH = 1024 };
 typedef struct {
@@ -27,6 +30,10 @@ typedef struct {
   unsigned bend, mono, gain_pos, gain_target, gain_set;
   unsigned pan_pos[2], pan_target[2];
 } channel;
+static void pan_head(const channel *c, unsigned pos[2]) {
+  for (unsigned side = 0; side < 2; ++side)
+    pos[side] = ma5_gain_head(c->pan_pos[side], c->pan_target[side]);
+}
 typedef struct {
   uint8_t bank, sub, program, note, type, format, base;
   const uint8_t *payload;
@@ -75,18 +82,22 @@ typedef struct {
   clip clips[256];
   uint8_t declared[256], stream_pan[256];
   playback stream[4];
+  unsigned stream_lane;
+  gate *stream_off;
+  size_t stream_count, stream_capacity;
   uint64_t hv_tick;
   unsigned hv_ms, hv_sustain[128];
   uint8_t hv_channel;
   uint32_t stream_pair[4][2];
-  unsigned triggers, inactive_streams;
+  unsigned triggers, inactive_streams, stream_lanes, muted_streams;
   patch bank[MAX_PATCH];
   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
       unknown, filters, peak, clipped;
   uint64_t frame, first, limit;
+  unsigned cue_stop, stream_tail, fifo_tick;
   int reference_mode, extra_pages;
   ma5_event_delay *delays;
-  unsigned event_index, gate_delay;
+  unsigned event_index, gate_delay, latch_delay;
 #ifdef MA5_TRACE_BUSES
   FILE *bus_out;
 #ifdef MA5_TRACE_POLYPHONY
@@ -305,7 +316,8 @@ static int hv_step(player *p) {
 /* The x86 pitch register discards the low code bit for both ordinary
    voices and speech. A one-bit error can shorten the HV period. */
 static unsigned ma5_pitch_ratio(const channel *c) {
-  return (ma5_bend_code(c->bend >> 7, c->bend_range) & ~1u) << 6;
+  unsigned code = ma5_bend_code(c->bend >> 7, c->bend_range);
+  return ma5_pitch_register(code >> 7, code & 127u);
 }
 
 static int hv_live(player *p) {
@@ -332,8 +344,9 @@ static int hv_live(player *p) {
   for (int i = 0; i < 32; ++i)
     waves[i] = p->waves.wave[i];
   channel *c = p->ch + p->hv_channel;
-  const unsigned *pan = c->pan_pos;
-  unsigned gain = c->gain_pos;
+  unsigned pan[2];
+  pan_head(c, pan);
+  unsigned gain = ma5_gain_head(c->gain_pos, c->gain_target);
   /* The last latched samples during mute use the unboosted bus. */
   unsigned bus = p->bus_gain * (p->hv_port.mute ? 1 : 8);
   return ma5_hv_block(&p->hv_port, waves, bus, ma5_gain_scale(gain),
@@ -423,7 +436,9 @@ static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
   if (!s->pcm)
     return 0;
   ma_adpcm state[2] = {MA_ADPCM_INIT, MA_ADPCM_INIT};
-  uint64_t boundary = ma5_adpcm_bytes((unsigned)n);
+  uint64_t boundary = reference && s->channels == 2
+                          ? ma5_stereo_fill_end((unsigned)n, s->step)
+                          : ma5_adpcm_bytes((unsigned)n);
   for (unsigned j = 0; j < count; j++) {
     if (type == 0x20 || type == 0x28) {
       unsigned code = j / 2 < n ? (unsigned)p[j / 2] >> (4 * (j & 1))
@@ -548,6 +563,13 @@ static void streams(player *p, const uint8_t *data, size_t size) {
       p->extra_pages = ma5_extra_pages(data[i + 9]);
     if (!memcmp(data + i, "MTR", 3)) {
       const uint8_t *body = data + i + 8;
+      if (n >= 4 && body[2] == body[3]) {
+        if (body[2] == 3)
+          p->fifo_tick = 5;
+        /* The sequencer encodes 20 ms as two 10 ms FIFO ticks. */
+        if (body[2] == 16 || body[2] == 17)
+          p->fifo_tick = 10;
+      }
       for (size_t j = body[0] == 3 ? 36 : 20; j + 8 <= n;) {
         size_t len = be32(body + j + 4);
         if (len > n - j - 8)
@@ -581,14 +603,15 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
   for (int j = 0; j < 4; j++) {
     playback *v = p->stream + j;
     clip *s = v->source;
-    if (!s || p->frame >= v->end || p->frame + n <= v->begin)
+    if (!s || p->frame >= v->audio_end || p->frame >= v->end || p->frame + n <= v->begin)
       continue;
     /* HV control callbacks also service the mono stream ring. The
        callback after payload exhaustion can precede the 128-byte IRQ.
-       One ms for the stream latch and one for the rounded read cursor. */
+       One ms for the stream latch and one for the rounded read cursor.
+       The initial HV latch is not itself a stream service callback. */
     if (p->hv_ms && s->channels == 1 && s->payload_ms &&
         p->frame >= v->begin + (s->payload_ms + 1) * 48 &&
-        p->frame >= p->hv_tick && p->frame - p->hv_tick < p->hv_ms * 48ull &&
+        p->frame > p->hv_tick && p->frame - p->hv_tick < p->hv_ms * 48ull &&
         !(p->frame % 48) && ma5_hv_service_ms((uint32_t)((p->frame - p->hv_tick) / 48))) {
       v->end = p->frame;
       continue;
@@ -607,9 +630,12 @@ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
       unsigned pan = p->stream_pan[s - p->clips];
       /* Stream gains latch once per ms, not at the FM block split. */
       if (p->reference_mode && c->gain_set) {
-        if (p->frame % 48 == 0)
-          ma5_gain_ramp(p->stream_pair[j], 1024, level, c->pan_pos,
+        if (p->frame % 48 == 0) {
+          unsigned pos[2];
+          pan_head(c, pos);
+          ma5_gain_ramp(p->stream_pair[j], 1024, level, pos,
                         pan < 128, pan >> 2, pan == 128);
+        }
         memcpy(pair, p->stream_pair[j], sizeof pair);
       } else {
         ma5_gain(pair, 127, level, c->pan, pan < 128, pan >> 2, pan == 128);
@@ -653,29 +679,27 @@ static void gain5(player *p, int j) {
   channel *c = p->ch + s->channel;
   /* M5_EmuSmw5 c4de0. Unity device volume still rounds via attenuation. */
   unsigned velocity = ma5_level(s->velocity, 127);
+  unsigned gain = ma5_gain_head(c->gain_pos, c->gain_target);
+  unsigned pan[2];
+  pan_head(c, pan);
   uint32_t pair[2];
   if (j < FM) {
     uint8_t *v = p->fm[j].control.v;
-    ma5_gain_ramp(pair, c->gain_pos, velocity, c->pan_pos, v[6], v[5],
+    ma5_gain_ramp(pair, gain, velocity, pan, v[6], v[5],
                   p->bypass[j]);
     for (int side = 0; side < 2; side++)
       pair[side] = (pair[side] * p->bus_gain) >> 15;
     memcpy(v + 408, pair, 8);
   } else {
     uint8_t *v = p->wt[(j - FM) / 8].wt[j % 8].v;
-    ma5_gain_ramp(pair, c->gain_pos, velocity, c->pan_pos, v[66], v[64],
+    ma5_gain_ramp(pair, gain, velocity, pan, v[66], v[64],
                   p->bypass[j]);
     memcpy(v + 56, pair, 8);
   }
 }
 
-static int advance_gain(unsigned *current, unsigned target, unsigned n);
-
 static void set_gain_target(channel *c, unsigned master) {
   c->gain_target = ma5_gain_index(ma5_level(ma5_level(c->vol, master), c->exp));
-  /* Like pan, a one-index change (including 1 -> mute) takes effect
-     at the control write, before the next audio block. */
-  advance_gain(&c->gain_pos, c->gain_target, 0);
 }
 
 static void controls(player *p, int j) {
@@ -747,21 +771,40 @@ static void release(player *p, int j) {
     ma2_wt_key(&p->wt[(j - FM) / 8].wt[j % 8], 0);
 }
 static int advance_gain(unsigned *current, unsigned target, unsigned n) {
-  int diff = (int)target - (int)*current;
-  if (!diff)
+  if (*current == target)
     return 0;
-  if (abs(diff) <= (int)n + 1)
-    *current = target;
-  else if (diff > 0)
-    *current += n;
-  else
-    *current -= n;
+  *current = ma5_gain_next(*current, target, n);
   return 1;
 }
+/* M5_EmuSmw5 0xd8850 queues command 0x14 by channel and clip.
+   Stealing the audio lane does not cancel its scheduled command. */
+static void stream_release(player *p) {
+  size_t used = 0;
+  for (size_t i = 0; i < p->stream_count; ++i) {
+    gate g = p->stream_off[i];
+    if (g.off > p->frame) {
+      p->stream_off[used++] = g;
+      continue;
+    }
+    for (int j = 0; j < 2; ++j) {
+      playback *a = &p->stream[j];
+      if (a->source == &p->clips[g.note] && a->ch == g.channel &&
+          a->end > p->frame + 48) {
+        p->stream_lane = (unsigned)j;
+        a->end = p->frame + 48;
+        break;
+      }
+    }
+  }
+  p->stream_count = used;
+}
+
 static int run(player *p, uint64_t until) {
   if (until > 3600ull * RATE)
     return 1;
   while (p->frame < until) {
+    if (p->stream_count && !(p->frame % 48))
+      stream_release(p);
     unsigned n = (unsigned)(until - p->frame);
     unsigned block = p->model == 5 ? 32 : 64;
     /* The host requests one millisecond, split into 32 + 16 frames. */
@@ -873,13 +916,30 @@ static int run(player *p, uint64_t until) {
     memcpy(buses[1][0], l, n * sizeof(*l));
     memcpy(buses[1][1], r, n * sizeof(*r));
 #endif
+    /* At an explicit stop the synth is muted immediately. An active
+       stream latches its stop on the next millisecond, just like a gate.
+       Keep the original score limit for scheduling and speech service. */
+    if (p->cue_stop && p->frame == p->limit) {
+      for (int j = 0; j < 4; ++j) {
+        const playback *v = p->stream + j;
+        if (v->source && v->begin < p->frame && p->frame < v->end &&
+            p->frame < v->audio_end)
+          p->stream_tail = 48;
+      }
+    }
+    uint64_t output_end = p->limit + p->stream_tail;
+    int tail = p->frame >= p->limit && p->frame < output_end;
+    if (tail) {
+      memset(l, 0, sizeof l);
+      memset(r, 0, sizeof r);
+    }
     mix_streams(p, l, r, n);
     int16_t pcm[128];
     unsigned begin = p->frame < p->first ? (unsigned)(p->first - p->frame) : 0;
     if (begin > n)
       begin = n;
-    unsigned end = p->frame >= p->limit      ? 0
-                   : p->limit - p->frame < n ? (unsigned)(p->limit - p->frame)
+    unsigned end = p->frame >= output_end      ? 0
+                   : output_end - p->frame < n ? (unsigned)(output_end - p->frame)
                                              : n;
 #ifdef MA5_TRACE_BUSES
     if (p->bus_out) {
@@ -887,7 +947,7 @@ static int run(player *p, uint64_t until) {
 #ifdef MA5_TRACE_POLYPHONY
         p->all64 += sounding[i] == 64;
 #endif
-        int32_t pair[4] = {fm_bus[0][i], fm_bus[1][i], l[i], r[i]};
+        int32_t pair[4] = {tail ? 0 : fm_bus[0][i], tail ? 0 : fm_bus[1][i], l[i], r[i]};
         if (fwrite(pair, sizeof pair, 1, p->bus_out) != 1)
           return 1;
       }
@@ -902,7 +962,7 @@ static int run(player *p, uint64_t until) {
     for (unsigned j = 2 * begin; j < 2 * end; j++) {
       int x = ((j & 1) ? r : l)[j / 2];
       int32_t aux = 0;
-      if (p->hv_mix)
+      if (p->hv_mix && !tail)
         aux = p->aux[j & 1][p->frame % 48 + j / 2];
       if (!p->reference_mode)
         x /= 4;
@@ -1028,7 +1088,10 @@ static int exclusive(player *p, const ma_event *e) {
   }
   int m7 = v[2] == 8;
   unsigned cmd = v[4];
-  if (!m7 && cmd == 13 && n == 7 && v[5] < 16) {
+  if (p->reference_mode && !m7 && e->setup && cmd == 7 &&
+      n == 7 && v[5] <= 2 && v[6] == 247) {
+    p->stream_lanes = v[5];
+  } else if (!m7 && cmd == 13 && n == 7 && v[5] < 16) {
     p->filter_ch = v[5];
   } else if (!m7 && cmd == 11 && n == 9 && v[5] >= 1 && v[5] <= 32 &&
              v[6] <= 2) {
@@ -1150,8 +1213,15 @@ static void adjust_filter(player *p, int j) {
 }
 static uint64_t event_frame(const player *p, uint64_t ms) {
   uint64_t origin = p->first / 48;
-  if (p->reference_mode && ms > origin)
-    ms = origin + ma5_fifo_ms(ms - origin);
+  if (p->reference_mode && ms > origin) {
+    uint64_t elapsed = ms - origin;
+    if (p->fifo_tick == 10)
+      ms = origin + ma5_fifo_ms10(elapsed);
+    else if (p->fifo_tick == 5)
+      ms = origin + ma5_fifo_ms5(elapsed);
+    else
+      ms = origin + ma5_fifo_ms(elapsed);
+  }
   return ms * 48;
 }
 static uint64_t gate_frame(const player *p, const ma_event *e) {
@@ -1221,27 +1291,70 @@ static int note(player *p, const ma_event *e) {
     }
   }
   if (stream_key) {
-    /* A stereo stream occupies both lanes. A mono gate ending on this
-       dispatch also stops before the next key-on latch. */
-    if (p->model == 5 && p->reference_mode)
-      for (int i = 0; i < 4; i++)
-        if (p->stream[i].source && p->stream[i].end > p->frame &&
-            (p->stream[i].source->channels == 2 ||
-             p->stream[i].end == p->frame + 48))
-          p->stream[i].end = p->frame;
+    if (p->model == 5 && p->reference_mode) {
+      /* Stereo transitions stop both lanes. When full, replace the
+         first issued stream, even for simultaneous triggers. */
+      if (!p->stream_lanes) {
+        p->muted_streams++;
+        return 1;
+      }
+      stream_release(p);
+      if (p->stream_count == p->stream_capacity) {
+        size_t cap = p->stream_capacity ? 2 * p->stream_capacity : 8;
+        if (cap < p->stream_capacity || cap > SIZE_MAX / sizeof(gate))
+          return 0;
+        gate *more = realloc(p->stream_off, cap * sizeof(gate));
+        if (!more)
+          return 0;
+        p->stream_off = more;
+        p->stream_capacity = cap;
+      }
+      p->stream_off[p->stream_count++] =
+          (gate){ch, clip_id, p->triggers, gate_frame(p, e)};
+      playback *oldest = NULL;
+      unsigned active = 0;
+      for (int i = 0; i < 4; i++) {
+        playback *v = &p->stream[i];
+        if (!v->source || v->end <= p->frame)
+          continue;
+        if (p->clips[clip_id].channels == 2 || v->source->channels == 2) {
+          v->end = p->frame;
+          continue;
+        }
+        if (v->end == p->frame + 48)
+          continue;
+        if (!oldest || v->serial < oldest->serial)
+          oldest = v;
+        active++;
+      }
+      if (active >= p->stream_lanes)
+        oldest->end = p->frame;
+    }
     int j = 0;
-    for (int i = 1; i < 4; i++)
-      if (!p->stream[i].source || p->stream[i].end < p->stream[j].end)
-        j = i;
-    p->stream[j] = (playback){&p->clips[clip_id], p->frame,
-                              gate_frame(p, e), ch, e->b};
+    uint64_t end = gate_frame(p, e);
+    if (p->model == 5 && p->reference_mode) {
+      /* The last released lane is preferred. Only a reused lane
+         loses its final millisecond before the control latch. */
+      j = (int)p->stream_lane;
+      if (p->stream[j].source && p->stream[j].end > p->frame + 48)
+        j ^= 1;
+      p->stream_lane = (unsigned)j;
+      end = UINT64_MAX;
+    } else {
+      for (int i = 1; i < 4; i++)
+        if (!p->stream[i].source || p->stream[i].end < p->stream[j].end)
+          j = i;
+      if (p->reference_mode)
+        end += 48;
+    }
+    playback *v = &p->stream[j];
+    *v = (playback){&p->clips[clip_id], p->frame, end, UINT64_MAX,
+                    ch, e->b, p->triggers};
     /* Stream key-on and key-off latch one millisecond after the FIFO. */
     if (p->reference_mode) {
-      p->stream[j].begin += 48;
-      p->stream[j].end += 48;
-      uint64_t duration = p->clips[clip_id].duration;
-      if (duration && p->stream[j].begin + duration < p->stream[j].end)
-        p->stream[j].end = p->stream[j].begin + duration;
+      v->begin += 48ull * (1 + p->latch_delay);
+      if (v->source->duration)
+        v->audio_end = v->begin + v->source->duration;
     }
     p->triggers++;
     return 1;
@@ -1457,7 +1570,8 @@ static int note(player *p, const ma_event *e) {
     uint32_t phase;
     memcpy(&phase, m->wt[j % 8].v + 52, 4);
     memset(m->wt + j % 8, 0, sizeof(ma2_wt));
-    if (ma2_wt_voice(m, j % 8, v, 40, s->p, s->n + 1))
+    if ((p->model == 5 ? ma5_wt_voice : ma2_wt_voice)(
+            m, j % 8, v, 40, s->p, s->n + 1))
       return 0;
     if (p->reference_mode)
       memcpy(m->wt[j % 8].v + 52, &phase, 4);
@@ -1518,6 +1632,9 @@ static int note(player *p, const ma_event *e) {
     }
     if (!kind) {
       memcpy(p->fm[j].al_pitch, filter + 17, 8);
+      /* The AL operator tuning remains active when bit 4 disables the
+         low-pass stage. SMW5 maps this bit to FM slot byte 462. */
+      p->fm[j].bypass_lpf = !(filter[0] & 0x10);
       p->fm[j].fm.filter = p->filters5[j];
     }
   }
@@ -1537,8 +1654,9 @@ static int event(void *ctx, const ma_event *e) {
   if (p->delays) {
     ma5_event_delay d = p->delays[p->event_index++];
     p->gate_delay = d.off;
+    p->latch_delay = d.latch;
     target += 48ull * d.on;
-    if (target > p->limit)
+    if (!p->cue_stop && target > p->limit)
       target = p->limit;
   }
   if (run(p, target))
@@ -1608,9 +1726,6 @@ static int event(void *ctx, const ma_event *e) {
       }
       c->pan = e->b;
       ma5_pan_indices(c->pan_target, c->pan);
-      if (p->reference_mode)
-        for (int side = 0; side < 2; side++)
-          advance_gain(&c->pan_pos[side], c->pan_target[side], 0);
       if (!c->gain_set)
         ma5_pan_indices(c->pan_pos, c->pan);
       break;
@@ -1799,6 +1914,7 @@ static int render(int argc, char **argv, int check) {
   p.bus_gain = p.model == 5 && measured ? ma5_bus_gain(0xc8) : 32768;
   p.wt_scale = wt;
   p.stream_scale = p.model == 5 ? stream : 1;
+  p.stream_lanes = 2;
   memset(p.stream_pan, 255, sizeof p.stream_pan);
   p.filter_ch = 255;
   p.resonance = p.cutoff = 64;
@@ -1817,7 +1933,7 @@ static int render(int argc, char **argv, int check) {
   if (p.model == 5)
     ma5_filter_init(&p.table5);
   if (!check)
-    p.out = fopen(argv[2], "wbx");
+    p.out = ma_open_output(argv[2], 1);
   if (!check && !p.out) {
     perror("output");
     free(data);
@@ -1843,17 +1959,22 @@ static int render(int argc, char **argv, int check) {
     ma5_hv_port_init(&p.hv_port);
   }
   uint64_t first = 0, limit = info.ms;
-  if (p.model == 5 && measured)
-    ma5_score_window(data, size, info.ms, &first, &limit);
+  int has_window = p.model == 5 && measured &&
+                   ma5_score_window(data, size, info.ms, &first, &limit);
   p.first = first * 48;
   p.limit = event_frame(&p, limit);
-  if (p.reference_mode && first <= UINT32_MAX && limit == info.ms) {
+  /* A valid Pro05 stop remains explicit when it coincides with EOF.
+     Its FIFO delay precedes the final stream mute latch. */
+  p.cue_stop = p.reference_mode && has_window;
+  if (p.reference_mode && first <= UINT32_MAX) {
     uint32_t clips = 0;
     for (unsigned i = 0; i < 32; i++)
       if (p.clips[i + 1].pcm)
         clips |= UINT32_C(1) << i;
     p.delays = ma5_score_delays(data, size, info.events, limit, clips,
                                 p.extra_pages, (uint32_t)first);
+    if (p.cue_stop && p.delays)
+      p.limit += 48ull * p.delays[info.events - 1].on;
   }
   if (p.out)
     header(p.out, (unsigned)(p.limit - p.first));
@@ -1871,7 +1992,7 @@ static int render(int argc, char **argv, int check) {
                p.hv_control[0] >= p.hv_control[5] || !hv_next_command(&p);
   }
   if (trace && !check)
-    p.bus_out = fopen(trace, "wbx");
+    p.bus_out = ma_open_output(trace, 1);
   if (hv_error || (trace && !check && !p.bus_out))
     rc = 1;
   else
@@ -1880,19 +2001,50 @@ static int render(int argc, char **argv, int check) {
   /* A final speech script can outlive the score (K-profile probe).
      Preserve explicit stop markers. Service the last mute block too. */
   uint64_t score_end = event_frame(&p, info.ms);
+  if (p.cue_stop && p.delays)
+    score_end += 48ull * p.delays[info.events - 1].on;
   if (!rc && p.hv_enabled && p.hv_due && p.frame == score_end &&
       p.limit == score_end) {
     while (p.hv_due && !rc) {
       p.limit = p.frame + 48;
       rc = run(&p, p.limit);
     }
-    if (p.out && !rc) {
-      if (fseek(p.out, 0, SEEK_SET))
-        rc = 1;
-      else
-        header(p.out, (unsigned)(p.limit - p.first));
-    }
     score_end = p.limit;
+  }
+  /* Early cues reach the mute latch during the rest of the song.
+     A cue exactly at EOF has no later event to advance the clock. */
+  if (!rc && p.cue_stop && limit == info.ms && p.frame == p.limit && p.triggers) {
+    score_end += 48;
+    rc = run(&p, score_end);
+  }
+  /* At natural EOF the sequencer sends releases due now, but no later
+     ones. The decoder applies the stop at its next millisecond boundary.
+     A longer gate leaves ADPCM running to its hardware refill deadline. */
+  if (!rc && p.reference_mode && !p.cue_stop && p.frame == score_end &&
+      p.limit == score_end && p.triggers) {
+    stream_release(&p);
+    p.stream_count = 0;
+    uint64_t end = p.limit;
+    for (int j = 0; j < 4; ++j) {
+      const playback *v = p.stream + j;
+      if (!v->source || !v->source->duration || v->begin >= p.limit)
+        continue;
+      uint64_t stop = v->end < v->audio_end ? v->end : v->audio_end;
+      if (stop > end)
+        end = stop;
+    }
+    if (end > p.limit) {
+      p.stream_tail = (unsigned)(end - p.limit);
+      rc = run(&p, end);
+      score_end = end;
+    }
+  }
+  p.limit += p.stream_tail;
+  if (p.out && !rc && (p.stream_tail || p.limit != event_frame(&p, limit))) {
+    if (fseek(p.out, 0, SEEK_SET))
+      rc = 1;
+    else
+      header(p.out, (unsigned)(p.limit - p.first));
   }
 #ifdef MA5_TRACE_BUSES
   if (p.bus_out && fclose(p.bus_out))
@@ -1912,6 +2064,7 @@ static int render(int argc, char **argv, int check) {
     free(p.samples[i].p);
   for (int i = 0; i < 256; i++)
     free(p.clips[i].pcm);
+  free(p.stream_off);
   free(p.pending);
   free(data);
 #if defined(MA5_TRACE_BUSES) && defined(MA5_TRACE_POLYPHONY)
@@ -1926,7 +2079,7 @@ static int render(int argc, char **argv, int check) {
   /* A valid reference score may be silent even with assigned FM notes.
      Keep peak=0 visible to batch diagnostics and reject empty renders. */
   int silent_score = p.reference_mode && p.model == 5 && p.limit > p.first &&
-                     (p.fm_notes || p.wt_notes || p.triggers) &&
+                     (p.fm_notes || p.wt_notes || p.triggers || p.muted_streams) &&
                      !p.skipped && !p.unknown;
   if (rc || (!p.peak && !silent_score) || p.frame != score_end) {
     if (!check)

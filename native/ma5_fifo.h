@@ -10,11 +10,13 @@ typedef struct {
   uint32_t packet, delay_ms;
 } ma5_fifo_command;
 
+uint32_t ma5_fifo_threshold(unsigned reg);
+int ma5_fifo_refill(uint32_t unread, unsigned reg);
 /* Zero-based packets, cumulative additional delay. Returns zero on
    malformed input. The output fields are undefined on failure. */
 int ma5_fifo_plan(ma5_fifo_command *commands, size_t count);
 typedef struct {
-  uint32_t on, off;
+  uint32_t on, off, latch; /* latch is relative to stream setup */
 } ma5_event_delay;
 /* Extra 16-slot FIFO register pages, independently selected by CNTI. */
 enum { MA5_EXTRA_FM = 1, MA5_EXTRA_WT = 2 };

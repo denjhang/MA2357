@@ -1,0 +1,18 @@
+--- a/ma1.c
++++ b/ma1.c
+@@ -98,8 +98,14 @@
+   }
+   if (s->control & 2)
+     return 0;
++  /* YMU757 A2 p.21 and YMU757B B2 p.22. DP retains registers
++     but disables these digital accesses. After clearing DP the host
++     must wait 64 CLK_I cycles before accessing them again. */
++  if (s->digital_off &&
++      (index == 0 || (index >= 0x10 && index <= 0x31) || index == 0x34))
++    return 0;
+   if (index == 0) {
+-    if (s->digital_off || s->count == 32 || !valid_word(value))
++    if (s->count == 32 || !valid_word(value))
+       return 0;
+     s->fifo[(s->head + s->count) & 31] = value;
+     ++s->count;

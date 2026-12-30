@@ -162,6 +162,45 @@ static const hv_syllable *hv_lookup(const uint8_t *s, size_t n) {
   return single;
 }
 
+/* A leading '+' selects automatic intonation for the phrase. SMW5
+   indexes the contour by the buffered phrase length plus the current
+   event position. Count contracted kana as one event and rests as slots. */
+static unsigned hv_phrase_slots(const uint8_t *s, size_t n) {
+  unsigned slots = 0;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned c = s[i];
+    if (c == '.' || c == ',' || c == '?' || c == '*')
+      return slots + 1;
+    if (c == 0x81 && i + 1 < n) {
+      unsigned b = s[++i];
+      if (b == 0x41 || b == 0x42 || b == 0x48)
+        return slots + 1;
+      slots += b == 0x40 || b == 0x5b || b == 0x7c || b == 0x60;
+    } else if (c == 0x82 && i + 1 < n) {
+      const hv_syllable *v = hv_lookup(s + i, n - i);
+      slots += v != NULL || s[i + 1] == 0xc1;
+      i += v && v->second ? 3 : 1;
+    } else if (c == ' ' || c == '-' || c == '~' || c == 0xb0 ||
+               c == 'K' || c == 'X' || c == 'k' || c == 'x')
+      ++slots;
+  }
+  return slots;
+}
+
+enum { HV_AUTO_QUICK = 2 };
+
+static void hv_auto_bend(unsigned index, int *bend, unsigned *quick) {
+  /* Signed steps of 700. A zero step still emits a pitch point at 20. */
+  static const int8_t steps[32] = {
+      2,-1,1,-1,2,-1,0,-2, 2,0,-2,1,-1,0,-2,0,
+      0,-2,2,-1,2,-1,1,-1, 2,2,-1,0,1,-2,2,-2};
+  static const uint8_t quick_step[32] = {
+      1,0,0,1,1,0,1,1, 0,1,1,1,0,1,1,1,
+      1,0,0,0,0,1,0,0, 1,0,0,1,0,1,1,0};
+  *bend += 700 * steps[index & 31];
+  *quick = quick_step[index & 31] ? HV_AUTO_QUICK : 0;
+}
+
 /* Each held segment contributes a time interval to a single note.
    Keep unscaled times until the final duration is known. */
 typedef struct {
@@ -232,7 +271,7 @@ static unsigned hv_curve(uint8_t result[192], const hv_contour *shape,
       last_pitch = duration;
       break;
     }
-    if (bend != part->bend) {
+    if (bend != part->bend || part->quick_bend == HV_AUTO_QUICK) {
       if (start != last_pitch && !hv_point(pitch, 3, pos, bend))
         return 0;
       unsigned fraction = part->quick_bend ? 20 : 127;
@@ -359,7 +398,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
                      unsigned *ticks) {
   static const unsigned note[] = {9,11,0,2,4,5,7};
   static const unsigned volume[] = {32,45,64,89,127};
-  unsigned pitch = 128, level = 89, speed = 50, delay = 0, total = 0;
+  unsigned pitch = 128, octave = 2, level = 89, speed = 50, delay = 0, total = 0;
   unsigned prev_pitch = 0, prev_level = 0, duration = 0, gap = 0, base = 0;
   int to = 8192, bend = 8192;
   unsigned control = 0, gain = 96, last_gain = 96;
@@ -373,7 +412,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
     return 0;
   unsigned quick_bend = 0, reset = 0, control_gap = 0;
   unsigned fixed_length = 0;
-  unsigned accent = 0;
+  unsigned accent = 0, automatic = 0, contour_pos = 0, stopped = 0;
   unsigned program = 0, program_gap = 0, prior_range = 0;
   int pitch_dir = 0, gain_dir = 0;
   for (size_t i = first; i < n;) {
@@ -408,10 +447,13 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       c = s[++i] == 0x4f ? '^' : '?';
     }
     if (c == '+') {
-      if (bend > 1000000)
-        return 0;
-      bend += 1400;
-      quick_bend = 1;
+      if (!duration && !automatic) {
+        /* The initial phrase has two setup slots. A pending program
+           contributes once to the length and once to the position. */
+        automatic = 1;
+        contour_pos = hv_phrase_slots(s + i + 1, n - i - 1) +
+                      (used ? 1u : 3u) + (program ? 2u : 0u);
+      }
       ++i;
       continue;
     }
@@ -456,6 +498,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       /* S544 has the same timing as S54. */
       while (i < n && s[i] >= '0' && s[i] <= '9')
         ++i;
+      /* A speed-only phrase after a stop still schedules a final tick. */
+      if (i == n && used && !duration && !gap)
+        gap = 1;
     } else if (c == '^' || c == '_' || c == '$' || c == '\'') {
       quick_bend = c == '_' || c == '\'';
       unsigned count = 1;
@@ -466,8 +511,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         count = 10 * count + s[i++] - '0';
       if (bend < -1000000 || bend > 1000000)
         return 0;
-      if (pitch_dir && pitch_dir != (int)c &&
-          (c == '$' || pitch_dir == '$' || pitch_dir == '\''))
+      /* A different bend command replaces the pending excursion, even
+         across a space. Repeated commands of the same kind accumulate. */
+      if (pitch_dir && pitch_dir != (int)c)
         bend = reset ? 8192 : to;
       pitch_dir = (int)c;
       bend += (c == '^' || c == '\'' ? 700 : -700) * (int)count;
@@ -504,7 +550,8 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       /* An unfinished pitch can be superseded before the syllable. */
       if (!sharp && i < n && s[i] >= 'A' && s[i] <= 'G')
         continue;
-      unsigned octave = 2;
+      /* An omitted octave inherits the last explicit one, even across
+         a timed stop. Each script starts in octave 2. */
       if (i < n && s[i] >= '1' && s[i] <= '3')
         octave = s[i++] - '0';
       pitch = 176 + note[c-'A'] + sharp + 12 * (octave-1);
@@ -521,7 +568,9 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       gap += length > speed ? length - speed : 1;
       if (gap > 127)
         return 0;
+      ++contour_pos;
       if (c == 0x82) {
+        stopped = 1;
         last_gain = gain;
         to = bend;
         pitch_dir = gain_dir = 0;
@@ -541,6 +590,10 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         return 0;
       if (control)
         shape.last_control = duration;
+      if (automatic) {
+        bend = to;
+        hv_auto_bend(contour_pos++, &bend, &quick_bend);
+      }
       duration += base > speed ? base - speed : 1;
       shape.parts[shape.count++] = (hv_segment){duration, gain, control,
                                                 c == '~' || (c == 0x81 && s[i+1] == 0x60), bend, quick_bend};
@@ -556,6 +609,8 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       shape.ending = c == '?' ? 1 : c == '*' ? -1 : 0;
       if (c == '?' && i+1 < n && s[i+1] >= '1' && s[i+1] <= '9')
         shape.ending = s[++i] - '0';
+      if (stopped)
+        shape.ending = 0;
       unsigned pause = duration + gap + (speed < 60 ? (c == ',' ? 1 : 2) * (60-speed) : 1);
       if (control) {
         if (!hv_range_event(out, cap, &used, control_gap, control))
@@ -569,6 +624,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         return 0;
       total += pause;
       duration = gap = 0;
+      automatic = stopped = quick_bend = 0;
       reset = 0;
       to = bend = 8192;
       gain = last_gain = 96;
@@ -617,6 +673,7 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
         delay = after;
       }
       gap = 0;
+      stopped = 0;
       shape.count = 1;
       shape.ending = 0;
       if (accent) {
@@ -628,6 +685,12 @@ size_t ma5_hv_script(const uint8_t *s, size_t n, uint8_t *out, size_t cap,
       shape.initial_bend = to;
       shape.initial_gain = last_gain;
       shape.last_control = 0;
+      if (automatic) {
+        if (to < -1000000 || to > 1000000)
+          return 0;
+        bend = to;
+        hv_auto_bend(contour_pos++, &bend, &quick_bend);
+      }
       to = bend;
       last_gain = gain;
       pitch_dir = gain_dir = 0;

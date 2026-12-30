@@ -1,0 +1,19 @@
+--- a/hps.c
++++ b/hps.c
+@@ -2548,6 +2548,16 @@
+         const event *e = p->events + g->index;
+         if (g->index < p->last_clear[e->ch])
+           continue;
++        /* MA2 18448 -> 18e30, MA3 fef8 -> 108e0. A channel clear
++           read ahead as the first event of this tick removes even
++           equal-time gates before dispatch. A later clear on that
++           tick cannot cancel a gate that has already been sent. */
++        if (g->time == p->clock && k < p->count) {
++          const event *head = p->events + k;
++          if (head->frame == p->clock && head->ch == e->ch &&
++              (head->cmd == 120 || head->cmd == 123))
++            continue;
++        }
+         int note = e->value & 127;
+         switch (g->kind) {
+         case GATE_FM:

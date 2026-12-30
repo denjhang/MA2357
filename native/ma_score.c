@@ -5,7 +5,10 @@ typedef struct {
   const uint8_t *p, *end;
 } cursor;
 static int get(cursor *s) { return s->p == s->end ? -1 : *s->p++; }
-static int vlq(cursor *s) {
+/* M5_EmuSmw5 0xd87b0 stops the sequence on a value over 21 bits.
+   Keep the parser's explicit error for invalid input. A leading zero
+   group is legal within the four-byte limit. */
+static int vlq(cursor *s, int ma5_sequence) {
   int x = 0;
   for (int i = 0; i < 4; i++) {
     int b = get(s);
@@ -13,7 +16,7 @@ static int vlq(cursor *s) {
       return -1;
     x = x * 128 + (b & 127);
     if (b < 128)
-      return x;
+      return ma5_sequence && x > 0x1fffff ? -1 : x;
   }
   return -1;
 }
@@ -55,16 +58,17 @@ int ma_score(const uint8_t *body, size_t bytes, ma_score_info *info,
       continue;
     if (!setup && sequence++)
       return -4;
+    int ma5_sequence = !setup && body[0] == 2;
     while (s.p < s.end) {
       info->offset = (uint32_t)(s.p - body);
-      int dt = setup ? 0 : vlq(&s), st = get(&s);
+      int dt = setup ? 0 : vlq(&s, ma5_sequence), st = get(&s);
       if (dt < 0 || st < 0 || (setup && st != 240))
         return -5;
       info->ms += (uint64_t)dt * tick;
       ma_event e = {
           .ms = info->ms, .offset = info->offset, .status = st, .setup = setup};
       if (st == 240) {
-        int n = vlq(&s);
+        int n = vlq(&s, ma5_sequence);
         if (n < 1 || n > s.end - s.p || s.p[n - 1] != 247)
           return -6;
         e.data = s.p;
@@ -102,7 +106,7 @@ int ma_score(const uint8_t *body, size_t bytes, ma_score_info *info,
             vel[e.channel] = v;
           }
           e.b = vel[e.channel];
-          int n = vlq(&s);
+          int n = vlq(&s, ma5_sequence);
           if (n < 0 || (uint64_t)n * gate > UINT32_MAX)
             return -11;
           e.gate = n * gate;

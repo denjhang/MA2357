@@ -566,6 +566,8 @@ int ma2_unpack_fm(u8 out[81], const u8 *p, size_t n) {
 int ma2_unpack_vma(u8 out[81], const u8 *v, size_t n) {
   if (!v || (n != 12 && n != 22))
     return -1;
+  /* MA2 RVA 9370, case 1, writes a neutral octave in the converted
+     instrument. The program's octave is stored separately. */
   u8 p[30] = {1, v[0] & 199};
   for (unsigned k = 0; k < (n - 2) / 5; k++) {
     const u8 *o = v + 2 + k * 5;
