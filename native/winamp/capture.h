@@ -13,15 +13,21 @@ typedef struct {
     KeyFrame layout, current, next;
     int32_t bus[2][64];
     uint32_t mask[4];
-    int remix;
+    int remix, memory;
 } Capture;
 extern Capture kb;
+int ram_append(unsigned stream, const void *data, unsigned n);
 #ifdef KB_IMPLEMENTATION
 Capture kb = {.fd = -1, .patches = -1};
 static void kb_open(int model, uintptr_t handle, uintptr_t patches) {
     kb.model = model;
     kb.period = model == 2 ? 882 : 960;
     kb.layout.version = 4;
+    if (ram) {
+        kb.memory = 1;
+        kb.fd = kb.patches = 0;
+        return;
+    }
     if (handle) kb.fd = _open_osfhandle((intptr_t)handle, _O_BINARY | _O_WRONLY);
     if (patches) kb.patches = _open_osfhandle((intptr_t)patches, _O_BINARY | _O_WRONLY);
 }
@@ -45,7 +51,7 @@ static inline void kb_bind(unsigned i, unsigned ch, unsigned note, unsigned bank
    loaded parameters, so a backward seek cannot show a later instrument. */
 static inline void kb_patch(unsigned i, const KeyPatch *p) {
     if (kb.patches < 0 || kb.patch_count >= 1000000) return;
-    if (_write(kb.patches, p, sizeof *p) != (int)sizeof *p) kb.patches = -1;
+    if (kb.memory ? !ram_append(2,p,sizeof *p) : _write(kb.patches,p,sizeof *p) != (int)sizeof *p) kb.patches = -1;
     else kb.layout.voice[i].patch = ++kb.patch_count;
 }
 static inline void kb_fm(unsigned i, const uint8_t *s, const uint8_t *extended) {
@@ -144,7 +150,7 @@ static inline void kb_flush(void) {
         if (v->left || v->right) kb_latch_note(&kb.current,v);
         else if (i < kb_width(kb.model)) *v = kb.layout.voice[i];
     }
-    if (_write(kb.fd, &kb.current, size) != (int)size) kb.fd = -1;
+    if (kb.memory ? !ram_append(1,&kb.current,size) : _write(kb.fd,&kb.current,size) != (int)size) kb.fd = -1;
     kb.next.frame = kb.current.frame + kb.period;
     kb.current = kb.next;
     memset(&kb.next, 0, sizeof kb.next);

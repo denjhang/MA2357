@@ -10,7 +10,7 @@ PRODUCTS = {
 WINAMP_SOURCES = {
     "README.md", "build.py", "build_early.py", "build_late.py",
     "in_ma2357.c", "test_host.c", "mix.h", "stream.h",
-    "voices.h", "capture.h", "keyboard.h",
+    "voices.h", "capture.h", "keyboard.h", "enhance.h", "transport.h",
 }
 
 def extract_sources(tree):

@@ -72,6 +72,7 @@ def music(path):
   if (connected) kb.layout.voice[id_kb].note = note;
   else kb_bind(id_kb, ch, note, s->bank, s->pc, 0, KB_NONE,
                (drum ? KB_DRUM : 0) | (before_custom != p->custom ? KB_USER : 0));
+  kb.layout.voice[id_kb].velocity = val >> 8;
   p->slots[j] = (slot){1, ch, (int)note, until};''')
     s = change(s, '      v->note = note;', '''      v->note = note;
       kb.layout.voice[j].note = e->cmd == EXTEND ? KB_NONE : note;''')
@@ -174,6 +175,10 @@ def worker(directory, public):
 #define KB_IMPLEMENTATION
 #include "capture.h"
 int MA_ENTRY(int argc, ma_path_char **argv) {
+  if (argc >= 6 && !ma_option_cmp(argv[argc-2], "--ram")) {
+    if (!ram_open(wcstoul(argv[argc-1],NULL,10))) return 2;
+    argc -= 2;
+  }
   if (argc < 4 || (argc > 6 && argc != 8) || ma_option_cmp(argv[1], "--live")) return 2;
   unsigned model = (unsigned)_wtoi(argv[2]);
   winamp_atr_percent = (unsigned)_wtoi(argv[3]);
@@ -198,7 +203,8 @@ int MA_ENTRY(int argc, ma_path_char **argv) {
   return kb.remix && rc == 4 ? 0 : rc; /* intentionally silent */
 }
 """
-    (directory / 'early.c').write_text(main, encoding='utf8', newline='\n')
+    main = change(main, '_isatty(_fileno(stdout))', '(!ram && _isatty(_fileno(stdout)))')
+    (directory / 'early.c').write_text(main.replace('fwrite(', 'ram_write('), encoding='utf8', newline='\n')
     # A multi-carrier sum can exceed the signed Q15 multiply range before
     # master attenuation. Only widen the final per-voice accumulation.
     core = (NATIVE / 'ma2.c').read_text(encoding='utf8')

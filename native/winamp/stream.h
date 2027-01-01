@@ -1,4 +1,5 @@
-/* The local worker is a single-use process. All data sent to stdout is WAV. */
+#define RAM_WRITER
+#include "transport.h"
 extern uint64_t winamp_ma1_frames;
 unsigned winamp_atr_percent = 50;
 
@@ -18,5 +19,5 @@ static int start_wave(FILE *out, unsigned rate, unsigned channels, uint64_t fram
   const unsigned offsets[] = {4,24,28,40};
   for (unsigned i=0; i<4; ++i)
     memcpy(h+offsets[i], &values[i], 4);
-  return fwrite(h, 1, sizeof h, out) == sizeof h;
+  return ram_write(h, 1, sizeof h, out) == sizeof h;
 }

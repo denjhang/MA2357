@@ -77,6 +77,7 @@ static volatile LONG cursor, rate, channels, seek_ms, blocked;
 static volatile LONG stress, refused, drain_polls, dsp_frames, tail_blocks;
 static volatile LONG probe;
 static DWORD checksum;
+static int gain_probe, peak;
 static LARGE_INTEGER first_write;
 /* These two are touched only by the decoder thread in callback order. */
 static int visual_calls, visual_end;
@@ -139,7 +140,14 @@ static int write_sink(char *buf, int bytes) {
         InterlockedExchange(&drain_polls, 0);
     }
     if (!get(&writes)) QueryPerformanceCounter(&first_write);
-    if (get(&probe)) {
+    if (gain_probe) {
+        const short *samples = (const short *)buf;
+        for (int i=0; i<bytes/2; ++i) {
+            int magnitude = abs(samples[i]);
+            if (magnitude > peak) peak = magnitude;
+            checksum = checksum*33u + (WORD)samples[i];
+        }
+    } else if (get(&probe)) {
         for (int i = 0; i < bytes; ++i) checksum = checksum*33u + (BYTE)buf[i];
         if (!InterlockedDecrement(&probe)) InterlockedExchange(&blocked,1);
     }
@@ -345,7 +353,7 @@ static void mask_test(Input *in, const wchar_t *file, int start) {
 
 int wmain(int argc, wchar_t **argv) {
     if (argc < 3 || argc > 4) {
-        fputs("Usage: test_host <in_*.dll> <audible.mmf> [invalid.mmf | --bench | --cancel | --keyboard | --mask[=ms]]\n", stderr);
+        fputs("Usage: test_host <in_*.dll> <audible.mmf> [invalid.mmf | --bench | --gain | --cancel | --keyboard | --mask[=ms]]\n", stderr);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -387,6 +395,33 @@ int wmain(int argc, wchar_t **argv) {
     in->set_info = info;
     in->out = &out;
     in->init();
+    if (argc == 4 && !wcscmp(argv[3],L"--gain")) {
+        DWORD previous = 0;
+        LONG length = 0;
+        LARGE_INTEGER start, freq;
+        QueryPerformanceFrequency(&freq);
+        gain_probe = 1;
+        for (int pass=0; pass<2; ++pass) {
+            reset(0);
+            checksum = 0;
+            peak = 0;
+            QueryPerformanceCounter(&start);
+            CHECK(!in->play(argv[2]));
+            wait_for(&eof_count,1);
+            CHECK(abs(sink_time()-in->length()) <= 2);
+            in->stop();
+            pump();
+            CHECK(get(&audible) && peak <= 29000 && get(&rate)==48000 && get(&channels)==2);
+            if (pass) CHECK(previous==checksum && length==get(&frames));
+            previous = checksum;
+            length = get(&frames);
+            printf("gain pass=%d first_ms=%.2f frames=%ld peak=%d pcm=%08lx\n",pass+1,
+                   1000.0*(first_write.QuadPart-start.QuadPart)/freq.QuadPart,length,peak,checksum);
+        }
+        in->quit();
+        CHECK(FreeLibrary(dll) && DestroyWindow(hwnd));
+        return 0;
+    }
     int mask = argc == 4 && (!wcscmp(argv[3],L"--mask") || !wcsncmp(argv[3],L"--mask=",7));
     if (argc == 4 && (!wcscmp(argv[3], L"--keyboard") || mask)) {
         if (mask) mask_test(in,argv[2],argv[3][6] ? _wtoi(argv[3]+7) : 0);

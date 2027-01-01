@@ -24,9 +24,18 @@ ENTRY = r"""
 #include <fcntl.h>
 #include <io.h>
 int main(int argc, char **argv) {
+  if (argc >= 4 && !strcmp(argv[argc-2], "--ram")) {
+    if (!ram_open(strtoul(argv[argc-1],NULL,10))) return 2;
+    argc -= 2;
+  }
+  if (argc >= 3 && !strcmp(argv[1], "5") && !strcmp(argv[2], "--wide")) {
+    hq_init();
+    for (int i = 2; i < argc; ++i) argv[i] = argv[i+1];
+    --argc;
+  }
   if (argc < 2 || (argc > 4 && argc != 6) || (strcmp(argv[1], "5") && strcmp(argv[1], "7")))
     return 2;
-  if (_isatty(_fileno(stdin)) || _isatty(_fileno(stdout)) ||
+  if (_isatty(_fileno(stdin)) || (!ram && _isatty(_fileno(stdout))) ||
       _setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
     return 2;
   if (argc == 6) {
@@ -69,15 +78,55 @@ def build(dest, *, public=False):
     with tempfile.TemporaryDirectory(prefix="ma57_winamp_") as work:
         d = Path(work)
         src = engine.stage(d, 1021)
-        for header in ('voices.h', 'capture.h'):
+        for header in ('voices.h', 'capture.h', 'enhance.h', 'transport.h'):
             shutil.copyfile(Path(__file__).with_name(header), d / header)
         text, sep, _ = src.read_text(encoding="utf8").partition("int main(int argc, char **argv) {")
         if not sep:
             raise ValueError("MA57 entry changed")
-        # The WAV header is seekable. The owner process closes the last handle, even on error.
+        # A final duration correction overwrites just the stream header.
         for old, new in (
+            ('    fputc((x >> (8 * i)) & 255, fp);',
+             '    ram_write((const uint8_t *)&x+i, 1, 1, fp);'),
+            ('    if (fseek(p.out, 0, SEEK_SET))',
+             '    if (ram ? (ram_pos[RAM_AUDIO]=0, 0) : fseek(p.out, 0, SEEK_SET))'),
+
+            ('#include "ma_score.h"', '#include "ma_score.h"\n#include "enhance.h"'),
+            ('          if (idx + 1 < s->frames || s->channels == 1 || s->duration) {',
+             '''          if (hq.enabled && s->step < 65536) {
+            x = hq_stream(s->pcm, s->frames, s->channels, lane, (unsigned)idx,
+                          (unsigned)(frame * s->step) & 65535);
+          } else if (idx + 1 < s->frames || s->channels == 1 || s->duration) {'''),
+            ('          x = (x * 32767) >> 15;', '          x = (int)(((int64_t)x * 32767) >> 15);'),
+            ('    for (unsigned j = 2 * begin; j < 2 * end; j++) {',
+             '''    int32_t wide[128];
+    for (unsigned j = 2 * begin; j < 2 * end; j++) {'''),
+            ('      pcm[j] = p->model == 5 ? ma5_mix_output(x, aux, 0xf8, 1)',
+             '''      /* 0xf8 is unity, with aux bypass. Take both buses before saturation. */
+      if (hq.enabled) {
+        wide[j] = (int32_t)mixed;
+        if (j & 1) hq_measure(wide[j-1], wide[j]);
+        continue;
+      }
+      pcm[j] = p->model == 5 ? ma5_mix_output(x, aux, 0xf8, 1)'''),
+            ('    if (p->out && end > begin &&\n        fwrite(pcm',
+             '''    if (hq.enabled && end > begin &&
+        fwrite(wide + 2 * begin, 8, end - begin, p->out) != end - begin) return 1;
+    if (!hq.enabled && p->out && end > begin &&
+        fwrite(pcm'''),
+            ('static void header(FILE *fp, unsigned frames) {',
+             '''static void header(FILE *fp, unsigned frames) {
+  if (hq.enabled) {
+    const uint32_t info[] = {frames, hq.gain, (uint32_t)ceil(hq.peak)};
+    fwrite("MA5W",1,4,fp);
+    fwrite(info,sizeof info,1,fp);
+    return;
+  }'''),
+            ('  if (p.out && !rc && (p.stream_tail || p.limit != event_frame(&p, limit))) {',
+             '''  if (hq.enabled && !rc) hq_finish();
+  if (p.out && !rc && (hq.enabled || p.stream_tail || p.limit != event_frame(&p, limit))) {'''),
             ('(!p.peak && !silent_score)', '(!p.peak && !silent_score && !kb.remix)'),
             ('  p.first = first * 48;', '''  p.first = first * 48;
+  if (hq.enabled) hq_estimate(hps || atr || kb.remix ? NULL : data,(size_t)size,p.master);
   kb.layout.mode = p.model == 7 ? KB_PREVIEW : atr ? KB_ATR :
                    hps ? KB_HPS : p.mobile_gain ? KB_MOBILE : KB_PRO;
   kb.layout.atr = atr || (hps && !multi && hps_data.atr);'''),
@@ -110,6 +159,7 @@ def build(dest, *, public=False):
         KeyVoice *kv = &kb.layout.voice[j];
         kv->ch = s->channel;
         kv->note = p->numbered_hps && j < 16 && p->hps_direct[j] ? KB_NONE : s->note;
+        kv->velocity = p->numbered_hps ? 0 : s->velocity;
         kv->flags = (kv->flags & ~KB_AL) | (p->filtered[j] ? KB_AL : 0);
         if (j < FM) {
           kb_fm(j,p->fm[j].control.v,p->fm[j].extended ? p->fm[j].patch7 : NULL);
@@ -136,7 +186,7 @@ def build(dest, *, public=False):
             ('static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {',
              'static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n, unsigned begin, unsigned end) {'),
             ('        (side ? r : l)[k] += p->stream_scale * ((x * g) >> 15);\n      }\n    }',
-             '''        (side ? r : l)[k] += p->stream_scale * ((x * g) >> 15);
+             '''        (side ? r : l)[k] += p->stream_scale * (int)(((int64_t)x * g) >> 15);
       }
     }
     kb_bind(96+j, v->ch, KB_NONE, KB_NONE, (unsigned)(s-p->clips), 0, KB_NONE, 0);
@@ -157,7 +207,9 @@ def build(dest, *, public=False):
             raise ValueError('MA57 output cleanup changed')
         text = text.replace('remove(argv[2]);', '(void)0;')
         prefix = '\n#define MA2357_PUBLIC\n' if public else ''
-        src.write_bytes(('#define KB_IMPLEMENTATION\n#include "capture.h"\n' + text + prefix + ENTRY).encode())
+        text = text.replace('fwrite(', 'ram_write(')
+        src.write_bytes(('#define RAM_WRITER\n#include "transport.h"\n#define KB_IMPLEMENTATION\n'
+                         '#include "capture.h"\n' + text + prefix + ENTRY).encode())
         shutil.copyfile(engine.compile_player(d), dest)
     return dest
 

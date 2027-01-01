@@ -11,7 +11,7 @@ enum { SRC_FM=1, SRC_WT=2, SRC_PCM=4, SRC_HV=8, SRC_AL=16 };
 #define KB_MIDI_MASK UINT32_C(0x80000000)
 enum { KB_DP, KB_HPS, KB_PHRASE, KB_MOBILE, KB_PRO, KB_ATR, KB_PREVIEW };
 typedef struct {
-    uint8_t ch, note, bank, program, ops, algorithm, flags, reserved;
+    uint8_t ch, note, bank, program, ops, algorithm, flags, velocity; /* 0 = unavailable */
     uint16_t left, right;
     uint32_t patch; /* one-based index in the separate FM patch stream */
     uint16_t fnum;

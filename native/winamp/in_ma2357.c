@@ -13,6 +13,7 @@
 #include <strsafe.h>
 #include <objbase.h>
 #include "voices.h"
+#include "transport.h"
 
 typedef void (*Action)(void);
 typedef int (*Query)(void);
@@ -73,8 +74,10 @@ _Static_assert(offsetof(Output, open) == 36, "Win32 output ABI");
 
 enum { BLOCK = 576, MAX_INPUT = 16 << 20, MAX_PCM = 48000 * 4 * 3600 + 44 };
 typedef struct {
-    HANDLE pcm, job, process, keys, patches, source;
+    HANDLE job, process, source;
+    Transfer *pcm;
     UINT percent;
+    BOOL enhance;
     ULONGLONG deadline;
     DWORD available;
     int model, rate, channels, offset, ms;
@@ -121,6 +124,9 @@ static int settings(void) {
 static UINT pcm_percent(void) {
     UINT value = GetPrivateProfileIntW(L"SMAF", L"PCMPercent", 50, ini);
     return value <= 100 ? value : 50;
+}
+static BOOL ma5_enhance(void) {
+    return GetPrivateProfileIntW(L"SMAF",L"MA5Enhance",1,ini) != 0;
 }
 
 /* Optional diagnostics for host integration tests. Never log song names or samples. */
@@ -208,9 +214,17 @@ static void configure(HWND owner) {
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         if (!AppendMenuW(menu, MF_POPUP, (UINT_PTR)levels, label)) DestroyMenu(levels);
     }
+    BOOL enhance = ma5_enhance();
+    AppendMenuW(menu, MF_STRING | (enhance ? MF_CHECKED : 0), 302,
+                L"MA5 自动增益与高质量重采样（重新打开曲目生效）");
     int id = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y,
                                  0, owner ? owner : module.window, NULL);
     DestroyMenu(menu);
+    if (id == 302) {
+        if (!WritePrivateProfileStringW(L"SMAF",L"MA5Enhance",enhance ? L"0" : L"1",ini))
+            MessageBoxW(owner,L"无法保存 MA5 音质设置。",L"MA2357",MB_ICONWARNING);
+        return;
+    }
     if (id == 301) {
         show_keyboard(owner);
         return;
@@ -268,36 +282,25 @@ static int detect(HANDLE in) {
     return 2;
 }
 
-static HANDLE scratch(void) {
-    WCHAR dir[MAX_PATH], path[MAX_PATH], suffix[40];
-    GUID g;
-    DWORD n = GetTempPathW(MAX_PATH, dir);
-    if (!n || n >= MAX_PATH || FAILED(CoCreateGuid(&g)) ||
-        !StringFromGUID2(&g, suffix, ARRAYSIZE(suffix)) ||
-        FAILED(StringCchPrintfW(path, MAX_PATH, L"%sma2357-%s.tmp", dir, suffix)))
-        return INVALID_HANDLE_VALUE;
-    return CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                       NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL);
-}
-
-/* Only the score, anonymous playback/voice files and NUL cross the process boundary.
-   The player supplies the file handles. No user path is parsed as a command. */
-static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, Audio *a, const Mask *mask) {
+/* Only an input handle, an anonymous section and NUL are inherited. */
+static int run_decoder(HANDLE input, int model, ULONGLONG deadline, Audio *a, const Mask *mask) {
     WCHAR exe[MAX_PATH], cmd[96];
     const WCHAR *helper = model <= 3 ? L"ma123.exe" : L"ma57.exe";
     if (FAILED(StringCchPrintfW(exe, MAX_PATH, L"%s\\%s", home, helper))) return -1;
     if (model <= 3) StringCchPrintfW(cmd, ARRAYSIZE(cmd), L"ma123.exe --live %d %u", model, a->percent);
-    else StringCchPrintfW(cmd, ARRAYSIZE(cmd), L"ma57.exe %d", model);
+    else StringCchPrintfW(cmd, ARRAYSIZE(cmd), L"ma57.exe %d%s", model,
+                          model == 5 && a->enhance ? L" --wide" : L"");
     LARGE_INTEGER zero = {0};
-    if (!SetFilePointerEx(input, zero, NULL, FILE_BEGIN) ||
-        !SetFilePointerEx(pcm, zero, NULL, FILE_BEGIN) || !SetEndOfFile(pcm)) return -1;
+    if (!SetFilePointerEx(input,zero,NULL,FILE_BEGIN)) return -1;
+    a->pcm = ram_create();
+    if (!a->pcm) return -1;
     STARTUPINFOEXW si = {0};
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.StartupInfo.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION p = {0};
     HANDLE job = CreateJobObjectW(NULL, NULL);
-    HANDLE pass[5] = {0};
+    HANDLE pass[3] = {0};
     HANDLE process = GetCurrentProcess();
     DWORD code = (DWORD)-1;
     SIZE_T sz = 0;
@@ -309,11 +312,10 @@ static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, 
     if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits))
         goto done;
     if (!DuplicateHandle(process, input, process, &pass[0], 0, TRUE, DUPLICATE_SAME_ACCESS) ||
-        !DuplicateHandle(process, pcm, process, &pass[1], 0, TRUE, DUPLICATE_SAME_ACCESS)) goto done;
+        !DuplicateHandle(process, a->pcm->section, process, &pass[1], 0, TRUE, DUPLICATE_SAME_ACCESS)) goto done;
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     pass[2] = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
     if (pass[2] == INVALID_HANDLE_VALUE) goto done;
-    /* Reopening (not duplicating) gives the reader an independent file position. */
     if (mask) {
         WCHAR args[48];
         StringCchPrintfW(args,ARRAYSIZE(args),L" %lu %lu %lu %lu",
@@ -321,31 +323,17 @@ static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, 
                          mask->bits[3] | (mask->logical ? KB_MIDI_MASK : 0));
         StringCchCatW(cmd,ARRAYSIZE(cmd),args);
     }
-    for (int i = 3; !mask && i < 5; ++i) {
-        HANDLE side = scratch();
-        if (side == INVALID_HANDLE_VALUE) break;
-        HANDLE reader = ReOpenFile(side, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-        BOOL ok = reader != INVALID_HANDLE_VALUE &&
-                  DuplicateHandle(process, side, process, &pass[i], 0, TRUE, DUPLICATE_SAME_ACCESS);
-        CloseHandle(side);
-        if (!ok) {
-            if (reader != INVALID_HANDLE_VALUE) CloseHandle(reader);
-            break;
-        }
-        if (i == 3) a->keys = reader;
-        else a->patches = reader;
-        WCHAR arg[20];
-        StringCchPrintfW(arg, ARRAYSIZE(arg), L" %lu", HandleToULong(pass[i]));
-        StringCchCatW(cmd, ARRAYSIZE(cmd), arg);
-    }
+    WCHAR arg[24];
+    StringCchPrintfW(arg,ARRAYSIZE(arg),L" --ram %lu",HandleToULong(pass[1]));
+    if (FAILED(StringCchCatW(cmd,ARRAYSIZE(cmd),arg))) goto done;
     si.StartupInfo.hStdInput = pass[0];
-    si.StartupInfo.hStdOutput = pass[1];
+    si.StartupInfo.hStdOutput = pass[2];
     si.StartupInfo.hStdError = pass[2];
     InitializeProcThreadAttributeList(NULL, 1, 0, &sz);
     si.lpAttributeList = HeapAlloc(GetProcessHeap(), 0, sz);
     if (!si.lpAttributeList || !(ready = InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &sz)) ||
         !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   pass, (a->patches ? 5u : a->keys ? 4u : 3u) * sizeof(HANDLE), NULL, NULL)) goto done;
+                                   pass, sizeof pass, NULL, NULL)) goto done;
     if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
         NULL, home, &si.StartupInfo, &p)) goto done;
@@ -361,7 +349,7 @@ static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, 
 done:
     if (ready) DeleteProcThreadAttributeList(si.lpAttributeList);
     if (si.lpAttributeList) HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 3; ++i)
         if (pass[i] && pass[i] != INVALID_HANDLE_VALUE) CloseHandle(pass[i]);
     if (job) CloseHandle(job);
     if (p.hThread) CloseHandle(p.hThread);
@@ -379,15 +367,11 @@ static void release_audio(Audio *a) {
     reap(a);
     if (a->source) CloseHandle(a->source);
     a->source = NULL;
-    if (a->keys) CloseHandle(a->keys);
-    if (a->patches) CloseHandle(a->patches);
-    a->keys = a->patches = NULL;
-    if (a->pcm && a->pcm != INVALID_HANDLE_VALUE) CloseHandle(a->pcm);
+    ram_free(a->pcm);
     a->pcm = NULL;
 }
 
-/* Read the final size only after process exit. Never use the writer's file
-   pointer for playback. MA5 can revise the RIFF length when its tail drains. */
+/* Only the worker updates stream lengths. MA5 can revise its tail at EOF. */
 static int update_audio(Audio *a, DWORD wait) {
     if (!a->process) return 1;
     DWORD state = WaitForSingleObject(a->process, wait);
@@ -399,7 +383,31 @@ static int update_audio(Audio *a, DWORD wait) {
             return -1;
     }
     LARGE_INTEGER size;
-    if (!GetFileSizeEx(a->pcm, &size) || size.QuadPart > MAX_PCM) return -1;
+    size.QuadPart = ram_length(a->pcm,RAM_AUDIO);
+    if (a->enhance) {
+        if (size.QuadPart <= 16) return finished ? -1 : 0;
+        if (size.QuadPart > 2LL*MAX_PCM) return -1;
+        a->available = (size.LowPart-16)/8;
+        if (!a->frames || finished) {
+            DWORD h[4];
+            if (!ram_read(a->pcm,RAM_AUDIO,0,h,sizeof h) || memcmp(h,"MA5W",4) ||
+                !h[1] || h[1] > 48000u*3600) return -1;
+            a->frames = h[1];
+            a->ms = (int)((a->frames+24)/48);
+            if (finished) {
+                if (size.LowPart != 16+8*h[1] || !h[2] || h[2] > (2u<<24)) return -1;
+                if (!a->pcm->header->bins) return -1;
+                if (a == &track) {
+                    AcquireSRWLockExclusive(&metadata_lock);
+                    active_duration = a->ms;
+                    ReleaseSRWLockExclusive(&metadata_lock);
+                }
+            }
+        }
+        if (finished) reap(a);
+        return finished ? 1 : 0;
+    }
+    if (size.QuadPart > MAX_PCM) return -1;
     if (size.QuadPart <= 44) return finished ? -1 : 0;
     DWORD stride = 2 * a->channels;
     DWORD bytes = size.LowPart - 44;
@@ -407,7 +415,7 @@ static int update_audio(Audio *a, DWORD wait) {
     if (!a->frames || finished) {
         BYTE h[44];
         DWORD rate, data;
-        if (!read_at(a->pcm, 0, h, 44)) return -1;
+        if (!ram_read(a->pcm,RAM_AUDIO, 0, h, 44)) return -1;
         CopyMemory(&rate, h+24, 4);
         CopyMemory(&data, h+40, 4);
         if (memcmp(h, "RIFF", 4) || memcmp(h+8, "WAVEfmt ", 8) || memcmp(h+36, "data", 4)
@@ -442,13 +450,10 @@ static BOOL render(const WCHAR *name, Audio *a) {
     ULONGLONG deadline = GetTickCount64() + 60000;
     while (*plan && GetTickCount64() < deadline) {
         int m = *plan++;
-        HANDLE file = scratch();
-        if (file == INVALID_HANDLE_VALUE) break;
         *a = (Audio){.model=m, .channels=m == 1 ? 1 : 2, .rate=m == 2 ? 44100 : 48000, .offset=44};
-        a->pcm = ReOpenFile(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
         a->percent = pcm_percent();
-        int rc = a->pcm == INVALID_HANDLE_VALUE ? -1 : run_decoder(in, file, m, deadline, a,NULL);
-        CloseHandle(file);
+        a->enhance = m == 5 && ma5_enhance();
+        int rc = run_decoder(in,m,deadline,a,NULL);
         DWORD checked = 0;
         BOOL audible = FALSE;
         while (rc == 0) {
@@ -461,7 +466,7 @@ static BOOL render(const WCHAR *name, Audio *a) {
                 while (checked < ready && !audible) {
                     DWORD n = ready - checked;
                     if (n > sizeof data) n = sizeof data;
-                    if (!read_at(a->pcm, 44 + checked, data, n)) { rc = -1; break; }
+                    if (!ram_read(a->pcm,RAM_AUDIO, 44 + checked, data, n)) { rc = -1; break; }
                     checked += n;
                     for (DWORD i = 0; i < n; ++i)
                         if (data[i]) { audible = TRUE; break; }
@@ -531,16 +536,9 @@ static BOOL begin_audition(Audio *a, const Mask *mask) {
     HANDLE input = ReOpenFile(track.source,GENERIC_READ,
                               FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,0);
     if (input == INVALID_HANDLE_VALUE) return FALSE;
-    HANDLE file = scratch();
-    BOOL ok = FALSE;
-    if (file != INVALID_HANDLE_VALUE) {
-        *a = (Audio){.model=track.model,.channels=track.channels,.rate=track.rate,
-                     .offset=44,.percent=track.percent};
-        a->pcm = ReOpenFile(file,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,0);
-        ok = a->pcm != INVALID_HANDLE_VALUE &&
-             !run_decoder(input,file,a->model,GetTickCount64()+60000,a,mask);
-        CloseHandle(file);
-    }
+    *a = (Audio){.model=track.model,.channels=track.channels,.rate=track.rate,
+                 .offset=44,.percent=track.percent,.enhance=track.enhance};
+    BOOL ok = !run_decoder(input,a->model,GetTickCount64()+60000,a,mask);
     CloseHandle(input);
     return ok;
 }
@@ -586,6 +584,58 @@ fail:
     log_event("mask_error",&track);
 }
 
+/* Gain nodes are 100 ms apart. Start after three measured bins, then
+   widen the preview up to ten seconds. A time-based curve makes seeks,
+   fast sinks and replay independent of CPU speed and output buffer size. */
+static unsigned preview_bins(unsigned node) {
+    return node ? min(4*node-1,node+100) : 1;
+}
+static unsigned ready_bins(const Audio *a) {
+    return (unsigned)InterlockedCompareExchange(&a->pcm->header->bins,0,0);
+}
+static DWORD gain_node(const Audio *a, unsigned node, unsigned ready) {
+    const DWORD *g = a->pcm->header->gains;
+    DWORD sum = 0;
+    for (unsigned i=0; i<3; ++i) {
+        unsigned n = preview_bins(node>i ? node-i : 0);
+        /* Every node used for an interval includes that interval's peak. */
+        n = min(ready,max(node+1,n));
+        sum += g[n-1];
+    }
+    return sum/3;
+}
+static DWORD interpolate_gain(DWORD from, DWORD to, DWORD phase) {
+    return (DWORD)(((int64_t)from*(4800-phase)+(int64_t)to*phase)/4800);
+}
+static LONG visible_gain(const Audio *a, int ms) {
+    if (!a->enhance) return -1;
+    unsigned ready = ready_bins(a);
+    if (!ready) return 0;
+    unsigned node = (unsigned)ms/100;
+    return (LONG)interpolate_gain(gain_node(a,node,ready),gain_node(a,node+1,ready),
+                                  (unsigned)ms%100*48);
+}
+static BOOL read_mix(Audio *a, DWORD cursor, DWORD count, short *buf) {
+    if (!a->enhance) {
+        DWORD stride = 2*a->channels;
+        return ram_read(a->pcm,RAM_AUDIO,a->offset+cursor*stride,buf,count*stride);
+    }
+    int32_t wide[2*BLOCK];
+    unsigned ready = ready_bins(&track);
+    if (!ready || !ram_read(a->pcm,RAM_AUDIO,16+cursor*8,wide,count*8)) return FALSE;
+    for (DWORD i=0; i<count;) {
+        DWORD node=(cursor+i)/4800, phase=(cursor+i)%4800;
+        DWORD from=gain_node(&track,node,ready), to=gain_node(&track,node+1,ready);
+        for (; i<count && phase<4800; ++i,++phase) {
+            DWORD gain = interpolate_gain(from,to,phase);
+            for (DWORD j=2*i; j<2*i+2; ++j) {
+                int64_t x = ((int64_t)wide[j]*gain + (1<<23)) >> 24;
+                buf[j] = (short)max(-32767,min(32767,x));
+            }
+        }
+    }
+    return TRUE;
+}
 static unsigned __stdcall feed(void *unused) {
     (void)unused;
     Output *out = module.out;
@@ -609,7 +659,9 @@ static unsigned __stdcall feed(void *unused) {
         }
         keyboard_clock(&next);
         if (track.process) {
-            BOOL need = cursor >= track.available || track.available - cursor < BLOCK || cursor >= track.frames;
+            BOOL need = (track.enhance && ready_bins(&track)<preview_bins((cursor+BLOCK-1)/4800+1)) ||
+                        cursor >= track.available ||
+                        track.available - cursor < BLOCK || cursor >= track.frames;
             if (update_audio(&track, need ? 4 : 0) < 0) {
                 log_event("decoder_error", &track);
                 reap(&track);
@@ -644,7 +696,7 @@ static unsigned __stdcall feed(void *unused) {
             InterlockedExchange(&failed_id,audition.seen);
         }
         if (audition.silent) ZeroMemory(buf,count*stride);
-        else if (!read_at(mix->pcm ? mix->pcm : track.pcm, track.offset + cursor * stride, buf, count * stride)) break;
+        else if (!read_mix(mix->pcm ? mix : &track,cursor,count,buf)) break;
         /* The spectrum callbacks always consume 576 frames, including on the last call. */
         if (count < BLOCK) ZeroMemory(buf + count * ch, (BLOCK - count) * stride);
         int time = (int)((uint64_t)cursor * 1000 / rate);
