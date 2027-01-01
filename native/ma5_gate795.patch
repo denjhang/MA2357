@@ -1,0 +1,16 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -242,7 +242,12 @@
+               c->until[j]=0;
+             }
+             prev|=8192u;
+-          } else c->until[j]=0;
++          } else {
++            /* A pitch write during a timed note preserves the gate.
++               Once it expires, the next key-on is a rising edge. */
++            if (c->until[j]) prev&=~8192u;
++            c->until[j]=0;
++          }
+           latch[ch]=word;
+           /* A zero pitch still overrides the release. Mark the slot
+              so that the next ordinary note clears hps_direct. */

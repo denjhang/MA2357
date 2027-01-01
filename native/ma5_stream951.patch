@@ -1,0 +1,40 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2408,7 +2408,7 @@
+ }
+ ma5_event_delay *ma5_pro_delays(const uint8_t *data, size_t size,
+                                uint32_t events, uint64_t end, uint32_t origin,
+-                               int (*plan)(ma5_fifo_command *, size_t));
++                               uint32_t clips, int (*plan)(ma5_fifo_command *, size_t));
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+                                    uint32_t events, uint64_t end, int extended);
+ 
+@@ -2766,11 +2766,11 @@
+     if (p.dense_kit) p.extra_pages |= MA5_EXTRA_FM;
+     p.dense_kit = p.delays!=NULL;
+-    /* A 0034 Pro score without streams uses one indivisible operation
+-       per projected command. The two primed packets can drain on one
+-       tick even if the third starts later (EmuHw 1ad0, 54e4, 5df0). */
+-    if (p.pro_fifo && p.cue_stop && !clips && !info.stream)
++    /* Pro05 keeps stream setup and the final latch in the same FIFO
++       as the score. A latch pair is indivisible. An empty FIFO may
++       delay the next packet by one ms (EmuHw 1ad0, 54e4, 5df0). */
++    if (p.pro_fifo && p.cue_stop && (!!clips == !!info.stream))
+       p.delays = ma5_pro_delays(data, size, info.events, limit, (uint32_t)first,
+-                                dense_fifo);
++                                clips, dense_fifo);
+     else if (!p.dense_kit)
+       p.delays = ma5_score_delays(data, size, info.events, limit, clips,
+                                   p.extra_pages, (uint32_t)first);
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -386,6 +386,6 @@
+ 
+ ma5_event_delay *ma5_pro_delays(const uint8_t *data, size_t size,
+                                uint32_t events, uint64_t end, uint32_t origin,
+-                               int (*plan)(ma5_fifo_command *, size_t)) {
+-  return project_delays(data, size, events, end, 0, 0, origin, 0, plan);
+-}
++                               uint32_t clips, int (*plan)(ma5_fifo_command *, size_t)) {
++  return project_delays(data, size, events, end, clips, 0, origin, 0, plan);
++}

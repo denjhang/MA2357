@@ -1,0 +1,169 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -105,7 +105,7 @@
+       unknown, filters, peak, clipped;
+   uint64_t frame, first, limit;
+   unsigned mobile_gain, cue_offset, cue_stop, stream_tail, fifo_tick;
+-  int reference_mode, extra_pages, dense_kit, mobile_fifo;
++  int reference_mode, extra_pages, dense_kit, mobile_fifo, pro_fifo;
+   int mtr6_gain, initial_master;
+   int mtr6_prime;
+   unsigned mtr6_pos[16];
+@@ -634,6 +634,7 @@
+          Keep the 0033 custom-kit timing and WT limits independent. */
+       if (p->mobile_gain && data[i + 8] == 1 && data[i + 9] == 0x33)
+         p->extra_pages |= MA5_EXTRA_FM;
++      p->pro_fifo = !data[i + 8] && data[i + 9] == 0x34;
+       p->mobile_fifo = p->mobile_gain && !data[i + 8] &&
+                        (data[i + 9] == 0x32 || data[i + 9] == 0x33);
+       p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;
+@@ -653,6 +654,8 @@
+     if (!memcmp(data + i, "MTR", 3)) {
+       const uint8_t *body = data + i + 8;
+       p->mtr6_gain = n >= 20 && data[i + 3] == 6 && body[0] == 2;
++      if (!p->mtr6_gain || body[2] != 2 || body[3] != 2)
++        p->pro_fifo = 0;
+       if (n < 20 || data[i + 3] != 5 || body[0] != 2 || body[2] != 2 || body[3] != 2)
+         p->mobile_fifo = 0;
+       if (n >= 4 && body[2] == body[3]) {
+@@ -2308,6 +2311,9 @@
+   fwrite("data", 1, 4, fp);
+   le(fp, frames * 4, 4);
+ }
++ma5_event_delay *ma5_pro_delays(const uint8_t *data, size_t size,
++                               uint32_t events, uint64_t end, uint32_t origin,
++                               int (*plan)(ma5_fifo_command *, size_t));
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+                                    uint32_t events, uint64_t end, int extended);
+ 
+@@ -2659,7 +2665,13 @@
+        narrowing the drum-specific timing and choking logic. */
+     if (p.dense_kit) p.extra_pages |= MA5_EXTRA_FM;
+     p.dense_kit = p.delays!=NULL;
+-    if (!p.dense_kit)
++    /* A 0034 Pro score without streams uses one indivisible operation
++       per projected command. The two primed packets can drain on one
++       tick even if the third starts later (EmuHw 1ad0, 54e4, 5df0). */
++    if (p.pro_fifo && p.cue_stop && !clips && !info.stream)
++      p.delays = ma5_pro_delays(data, size, info.events, limit, (uint32_t)first,
++                                dense_fifo);
++    else if (!p.dense_kit)
+       p.delays = ma5_score_delays(data, size, info.events, limit, clips,
+                                   p.extra_pages, (uint32_t)first);
+     /* A refill stall defers the remaining notes and gates as well as
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -14,7 +14,8 @@
+   write_op *ops;
+   size_t capacity, count, index;
+   uint32_t clips, origin;
+-  int mobile;
++  int mobile, pro;
++  uint8_t hats[16];
+   uint8_t rpn[16];
+   uint8_t msb[16], lsb[16], bank[16], sub[16], program[16];
+   uint8_t custom[11][128];
+@@ -51,8 +52,9 @@
+   switch (e->status >> 4) {
+   case 8:
+   case 9: {
++    /* Pro05 seek drops pre-cue notes together with their gates. */
+     if (op.ms < c->origin)
+-      return 1;
++      return !c->pro;
+     int drum = c->bank[ch] == 125 || (!c->bank[ch] && ch == 9);
+     if (!e->b || !e->gate || e->a >= 128)
+       return 1;
+@@ -78,7 +80,12 @@
+           op.wave = c->drums[kit][e->a] - 1;
+           /* A mixed FM/WT hat group needs an extra cross-engine cut
+              that the single-pool gate allocator cannot represent. */
+-          if (op.hat && !op.wave && kit != 1)
++          if (!c->pro && op.hat && !op.wave && kit != 1)
++            return 1;
++        }
++        if (c->pro && op.hat) {
++          c->hats[ch] |= 1u << op.wave;
++          if (c->hats[ch] == 3)
+             return 1;
+         }
+       } else if (c->bank[ch] == 124 && c->sub[ch] < 11) {
+@@ -96,13 +103,14 @@
+   case 10:
+     return 0;
+   case 11:
++    /* CC1 writes one modulation register even if its value is zero. */
++    if ((c->mobile || c->pro) && e->a == 1) {
++      op.kind = CONTROL;
++      break;
++    }
+     if (c->mobile) {
+-      /* CC1 writes modulation. With both RPN selectors at zero,
+-         CC6 sets bend range without a port-1 command. */
+-      if (e->a == 1) {
+-        op.kind = CONTROL;
+-        break;
+-      }
++      /* With both RPN selectors at zero, CC6 sets bend range
++         without a port-1 command. */
+       if (e->a == 100 || e->a == 101) {
+         if (e->b)
+           return 1;
+@@ -147,7 +155,8 @@
+       else if (v[4] == 1 && e->length > 12 && v[5] == 124 &&
+                v[6] < 11 && v[7] < 128 && v[9] < 4)
+         c->custom[v[6]][v[7]] = v[9];
+-      else if ((op.ms < c->origin || (c->mobile && e->setup)) && v[4] == 1 && e->length > 12 &&
++      else if ((op.ms < c->origin || ((c->mobile || c->pro) && e->setup)) &&
++               v[4] == 1 && e->length > 12 &&
+                v[5] == 125 && v[6] == 0 && v[7] < 11 && v[8] < 128 && v[9] < 2)
+         c->drums[v[7]][v[8]] = v[9] + 1;
+       else if (op.ms < c->origin && v[4] == 13)
+@@ -198,12 +207,13 @@
+ static ma5_event_delay *project_delays(const uint8_t *data, size_t size,
+                                   uint32_t events, uint64_t end,
+                                   uint32_t clips, int extended,
+-                                  uint32_t origin, int mobile) {
++                                  uint32_t origin, int mobile,
++                                  int (*plan)(ma5_fifo_command *, size_t)) {
+   if (!events || events > 1000000 || !end)
+     return NULL;
+   size_t cap = 2 * (size_t)events;
+   collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)),
+-                 .clips = clips, .origin = origin, .mobile = mobile};
++                 .clips = clips, .origin = origin, .mobile = mobile, .pro = plan != NULL};
+   ma_score_info info;
+   ma5_fifo_command *cmd = NULL;
+   ma5_event_delay *result = NULL;
+@@ -303,7 +313,7 @@
+       }
+     }
+   }
+-  if (!ma5_fifo_plan(cmd, count) || !cmd[count - 1].delay_ms)
++  if (!(plan ? plan : ma5_fifo_plan)(cmd, count) || !cmd[count - 1].delay_ms)
+     goto done;
+   result = calloc(events, sizeof(*result));
+   if (!result)
+@@ -330,7 +340,7 @@
+ ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
+                                   uint32_t events, uint64_t end,
+                                   uint32_t clips, int extended, uint32_t origin) {
+-  return project_delays(data, size, events, end, clips, extended, origin, 0);
++  return project_delays(data, size, events, end, clips, extended, origin, 0, NULL);
+ }
+ 
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+@@ -338,5 +348,11 @@
+   /* Smw5 cb366 selects 32 FM slots on 0033, 16 on 0032. A gate
+      on the second page still writes four FIFO bytes. Dropping it
+      changes the packet boundaries and the subsequent refill IRQs. */
+-  return project_delays(data, size, events, end, 0, extended, 0, 1);
+-}
++  return project_delays(data, size, events, end, 0, extended, 0, 1, NULL);
++}
++
++ma5_event_delay *ma5_pro_delays(const uint8_t *data, size_t size,
++                               uint32_t events, uint64_t end, uint32_t origin,
++                               int (*plan)(ma5_fifo_command *, size_t)) {
++  return project_delays(data, size, events, end, 0, 0, origin, 0, plan);
++}

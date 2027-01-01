@@ -1,0 +1,29 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -256,6 +256,14 @@
+     }
+     /* Stream control latches at the end of the tick. A new trigger
+        supersedes a pending stop on the same lane. */
++    /* Smw5 queues the two stream starts in one callback. A packet
++       boundary may precede the pair but cannot split the latches. */
++    if (pending[0] && pending[1] && pending[0]->kind == STREAM &&
++        pending[1]->kind == STREAM) {
++      cmd[count++] = (ma5_fifo_command){ms, 0, 8, 0, 0, 0};
++      pending[0]->position = pending[1]->position = (uint32_t)count;
++      continue;
++    }
+     for (unsigned l = 0; l < 2; l++) {
+       write_op *op = pending[l];
+       if (op) {
+--- a/ma5_fifo.c
++++ b/ma5_fifo.c
+@@ -3,6 +3,9 @@
+ /* Keep the writes issued by one sequencer operation together. */
+ static size_t operation(const ma5_fifo_command *a, size_t n) {
+   unsigned r = a->address;
++  if (r == 0x1d6 && n > 1 && a[1].address == 0x1d7 &&
++      a[1].ms == a->ms && (a->value & a[1].value & 0x40))
++    return 2; /* Simultaneous stream starts share a packet. */
+   if (r == 22528 || r == 23552)
+     return 4; /* stream setup */
+   if (r == 562 && n > 1 && (a[1].address == 2 || a[1].address == 98))

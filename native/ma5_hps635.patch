@@ -1,0 +1,113 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -63,7 +63,7 @@
+   unsigned char bypass[VOICES];
+   unsigned wt_scale, stream_scale, bus_gain;
+   uint8_t *input;
+-  unsigned started;
++  unsigned started, numbered_hps;
+   ma57_waves waves;
+   ma5_filter_tables table5;
+   ma7_lpf filters5[VOICES][4];
+@@ -907,6 +907,14 @@
+       }
+       if (j < FM) {
+         ma57_tone *t = p->fm + j;
++        /* HPS restarts the phase but retains the envelope. Commit the
++           flags without advancing the modulation clock or zeroing the
++           saved operator levels in the general Mobile key-on path. */
++        if (p->numbered_hps && (t->control.v[0] & 2)) {
++          ma3_tick(&t->control, 0);
++          for (unsigned k = 0; k < t->control.v[4]; k++)
++            t->fm.op[k].stage = MA7_KEY_ON;
++        }
+         ma57_mix_fm(t, &p->waves, p->model, l, r, n);
+         int alive = 0;
+         for (int k = 0; k < 4; k++)
+@@ -1554,6 +1562,8 @@
+       }
+     }
+   }
++  if (p->numbered_hps && !kind)
++    j = (int)ch;
+   if (j < 0)
+     j = allocate(p, kind, filter != NULL || p->filter_ch == ch);
+   if (p->reference_mode) {
+@@ -1645,6 +1655,9 @@
+     /* The modulation clock belongs to the slot and survives SetVoice. */
+     if (p->reference_mode)
+       memcpy(voice.control.v + 404, p->fm[j].control.v + 404, 4);
++    if (p->numbered_hps)
++      for (unsigned k = 0; k < voice.control.v[4]; k++)
++        voice.fm.op[k].level = p->fm[j].fm.op[k].level;
+     p->fm[j] = voice;
+     ma2_key(&p->fm[j].control, 1);
+     p->fm_notes++;
+@@ -1963,6 +1976,7 @@
+   return 0;
+ }
+ 
++#include "ma5_hps635.h"
+ static int render(int argc, char **argv, int check) {
+   unsigned wt = 4, stream = 1, measured = 0;
+   if (argc >= 4 && !strncmp(argv[1], "--ma5-mix=", 10)) {
+@@ -2019,6 +2033,12 @@
+   ma_score_info info = {0};
+   int crc = 0;
+   int rc = ma5_prepare_score(&data, &size, &info, &crc);
++  ma5_hps635 hps_data;
++  int hps = measured && rc == -2 &&
++            hps635_read(&hps_data, data, (size_t)size) &&
++            hps635_score(&hps_data, &info, NULL);
++  if (hps)
++    rc = 0;
+   int atr = measured && rc == -19;
+   if (atr)
+     rc = ma5_atr_score(data, (size_t)size, &info, NULL, NULL);
+@@ -2068,7 +2088,11 @@
+     p.wt_scale = p.stream_scale = 1;
+   if (p.reference_mode)
+     memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
+-  streams(&p, data, size);
++  if (hps) {
++    p.fifo_tick = hps_data.tick;
++    p.hv_channel = 255;
++  } else
++    streams(&p, data, size);
+   if (atr) {
+     /* EmuSmw5 0xc51c6, no ATR volume event: 127 x 99 -> 98.
+        Mono Awa feeds both outputs without channel pan attenuation. */
+@@ -2092,9 +2116,9 @@
+     ma5_hv_port_init(&p.hv_port);
+   }
+   uint64_t first = 0, limit = info.ms;
+-  int has_window = p.reference_mode &&
++  int has_window = !hps && p.reference_mode &&
+                    ma5_score_window(data, size, info.ms, &first, &limit);
+-  if (p.mobile_gain && !has_window) {
++  if (!hps && p.mobile_gain && !has_window) {
+     has_window = ma5_mspi_window(data, size, info.ms, &first, &limit, &p.cue_offset);
+   }
+   p.first = first * 48;
+@@ -2102,7 +2126,7 @@
+   /* A valid Pro05 stop remains explicit when it coincides with EOF.
+      Its FIFO delay precedes the final stream mute latch. */
+   p.cue_stop = p.reference_mode && has_window;
+-  if (!atr && p.reference_mode && first <= UINT32_MAX) {
++  if (!hps && !atr && p.reference_mode && first <= UINT32_MAX) {
+     uint32_t clips = 0;
+     for (unsigned i = 0; i < 32; i++)
+       if (p.clips[i + 1].pcm)
+@@ -2133,7 +2157,11 @@
+     rc = 1;
+   else
+ #endif
+-    if (atr) {
++    if (hps) {
++      rc = !hps635_score(&hps_data, &info, &p);
++      if (!rc)
++        rc = run(&p, p.limit);
++    } else if (atr) {
+       rc = ma5_atr_score(data, (size_t)size, &info, atr_event, &p);
+       if (!rc)
+         rc = run(&p, p.limit);

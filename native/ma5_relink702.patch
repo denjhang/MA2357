@@ -1,0 +1,22 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1489,7 +1489,18 @@
+     p->inactive_streams++;
+     mate = 0;
+   }
+-  if (mate && (p->triggers || p->stream_lanes != 2 ||
++  /* Two explicit keys of the same linked pair may arrive on one
++     FIFO tick. Smw5 dispatches both links (four velocity calls).
++     Reuse the two lanes before their first latch. An earlier or
++     unrelated stream must still take the unsupported path. */
++  int simultaneous_pair = mate && p->triggers == 2 && p->stream_count == 2 &&
++      p->stream_off[0].channel == ch && p->stream_off[1].channel == ch &&
++      p->stream_off[0].note == mate && p->stream_off[1].note == clip_id &&
++      p->stream_off[0].off == gate_frame(p, e) &&
++      p->stream_off[1].off == p->stream_off[0].off &&
++      p->stream[0].begin == p->frame + 48ull * (1 + p->latch_delay) &&
++      p->stream[1].begin == p->stream[0].begin;
++  if (mate && ((p->triggers && !simultaneous_pair) || p->stream_lanes != 2 ||
+                p->clips[clip_id].channels != 1 || p->clips[mate].channels != 1 ||
+                !p->clips[mate].pcm || p->mate[mate] != clip_id || !e->gate)) {
+     /* Do not certify overlapping pairs or unsupported sample types. */

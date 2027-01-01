@@ -1,0 +1,13 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -286,7 +286,9 @@
+       if (gate && c->seen) {
+         unsigned j=op>>6,ch=4u*(unsigned)t+j;
+         if (!c->selected[j] ||
+-            (!m->audio && (c->direct[j]&8192u) && (!c->until[j] || c->until[j]>e.ms))) return 0;
++            (!m->audio && (c->direct[j]&8192u) && !c->until[j])) return 0;
++        /* A direct pitch write within a timed note keeps its deadline.
++           A new ordinary note may take the slot before that deadline. */
+         c->until[j]=e.ms+(uint32_t)gate*h->tick;
+         if (c->direct[j]) {
+           if (p) {

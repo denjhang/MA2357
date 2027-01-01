@@ -1,0 +1,133 @@
+--- a/ma5_schedule725.h
++++ b/ma5_schedule725.h
+@@ -93,7 +93,7 @@
+     else if (e->a == 15 && e->b <= 24)
+       return 0; /* bend range is consumed by later pitch writes */
+     else if (e->a != 7 && e->a != 10 && e->a != 11 &&
+-             e->a != 100 && e->a != 101)
++             e->a != 100 && e->a != 101 && e->a != 1)
+       return 1;
+     op.kind = CONTROL;
+     break;
+@@ -166,21 +166,41 @@
+   return 1;
+ }
+ 
+-ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
+-                                  uint32_t events, uint64_t end,
+-                                  uint32_t clips, int extended, uint32_t origin) {
+-  if (!events || events > 1000000 || !end)
+-    return NULL;
++/* Terminal FIFO timing only. Keep the original in-song scheduler in
++   libma2357.a. Its conservative CC1 rejection need not suppress a
++   one-register modulation write in this separate projection. */
++static unsigned mute_delay725(const uint8_t *data, size_t size,
++                              uint32_t events, uint64_t end,
++                              uint32_t origin, unsigned issued) {
++  if (!events || events > 1000000 || end <= origin || end > UINT32_MAX ||
++      issued < 63 || issued > 64 || !origin || size < 10)
++    return 0;
++  unsigned tracks = 0;
++  for (size_t i = 8; i + 8 <= size - 2;) {
++    size_t n = be32(data + i + 4);
++    if (n > size - 2 - i - 8)
++      return 0;
++    if (!memcmp(data + i, "MTR", 3)) {
++      if (++tracks != 1 || data[i + 3] != 6 || n < 20 || data[i + 8] != 2 ||
++          data[i + 10] != 2 || data[i + 11] != 2)
++        return 0;
++    }
++    i += 8 + n;
++  }
++  if (tracks != 1)
++    return 0;
++  const int extended = MA5_EXTRA_FM | MA5_EXTRA_WT;
++  const uint32_t clips = 0;
+   size_t cap = 2 * (size_t)events;
+   collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)), .clips = clips, .origin = origin};
+   ma_score_info info;
+   ma5_fifo_command *cmd = NULL;
+-  ma5_event_delay *result = NULL;
++  unsigned result = 0;
+   if (!c.ops || ma_score_file(data, size, &info, collect, &c, NULL) ||
+       c.index != events)
+     goto done;
+   qsort(c.ops, c.count, sizeof(write_op), compare_op);
+-  cmd = calloc(2 * c.count + 16, sizeof(*cmd));
++  cmd = calloc(2 * c.count + 16 + 66, sizeof(*cmd));
+   if (!cmd)
+     goto done;
+   size_t count = 0;
+@@ -264,24 +284,17 @@
+       }
+     }
+   }
+-  if (!ma5_fifo_plan(cmd, count) || !cmd[count - 1].delay_ms)
++  /* A one-byte delta, a release for each previously issued slot,
++     then the writes at 473 and 480. The last one latches silence.
++     The actual release order does not change these four-byte sizes. */
++  if (!count || end - last >= 128 * 4)
+     goto done;
+-  result = calloc(events, sizeof(*result));
+-  if (!result)
++  size_t body = count;
++  for (unsigned j = 0; j < issued + 2; j++)
++    cmd[count++] = (ma5_fifo_command){(uint32_t)end, 0, 4, 0, 0, 0};
++  if (!ma5_fifo_plan(cmd, count) || cmd[body - 1].delay_ms)
+     goto done;
+-  for (size_t i = 0; i < c.count; i++) {
+-    write_op *op = c.ops + i;
+-    size_t pos = op->ms < end ? op->position : count;
+-    uint32_t delay = pos ? cmd[pos - 1].delay_ms : 0;
+-    if (op->kind == STOP || op->kind == GATE)
+-      result[op->index].off = delay;
+-    else if (op->kind == STREAM && op->setup) {
+-      uint32_t setup = cmd[op->setup - 1].delay_ms;
+-      result[op->index].on = setup;
+-      result[op->index].latch = delay - setup;
+-    } else
+-      result[op->index].on = delay;
+-  }
++  result = cmd[count - 1].delay_ms;
+ done:
+   free(cmd);
+   free(c.ops);
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1057,7 +1057,7 @@
+     /* At an explicit stop the synth is muted immediately. An active
+        stream latches its stop on the next millisecond, just like a gate.
+        Keep the original score limit for scheduling and speech service. */
+-    if (p->cue_stop && p->frame == p->limit && p->limit > p->first)
++    if (p->cue_stop && p->frame == p->limit && p->limit > p->first && !p->stream_tail)
+       p->stream_tail = 48;
+     uint64_t output_end = p->limit + p->stream_tail;
+     int tail = p->frame >= p->limit && p->frame < output_end;
+@@ -2234,6 +2234,7 @@
+ 
+ #include "ma5_hps635.h"
+ #include "ma5_multi668.h"
++#include "ma5_schedule725.h"
+ static int render(int argc, char **argv, int check) {
+   unsigned wt = 4, stream = 1, measured = 0;
+   if (argc >= 4 && !strncmp(argv[1], "--ma5-mix=", 10)) {
+@@ -2461,7 +2462,18 @@
+   /* Early cues reach the mute latch during the rest of the song.
+      A cue exactly at EOF has no later event to advance the clock. */
+   if (!rc && p.cue_stop && limit == info.ms && p.frame == p.limit && p.limit > p.first) {
+-    score_end += 48;
++    unsigned extra = 0;
++    if (!p.delays && p.mtr6_gain && !info.stream && !p.triggers &&
++        p.extra_pages == (MA5_EXTRA_FM | MA5_EXTRA_WT) &&
++        !p.filters && !p.skipped && !p.steals && !p.unknown &&
++        !p.hv_missing && !p.fallback && !p.stream_tail) {
++      unsigned used = 0;
++      for (unsigned j = 0; j < 32; j++)
++        used += (p.issued[j] != 0) + (p.issued[FM + j] != 0);
++      extra = mute_delay725(data, size, info.events, limit, (uint32_t)first, used);
++    }
++    p.stream_tail = 48 * (1 + extra);
++    score_end += p.stream_tail;
+     rc = run(&p, score_end);
+   }
+   /* At natural EOF the sequencer sends releases due now, but no later

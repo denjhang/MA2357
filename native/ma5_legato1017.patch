@@ -1,0 +1,43 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -8,5 +8,5 @@
+ typedef struct {
+   uint32_t ms, index, position, filter, setup, until;
+-  uint8_t channel, note, kind, wave, hat;
++  uint8_t channel, note, kind, wave, hat, drum;
+ } write_op;
+ 
+@@ -77,4 +77,5 @@
+     } else {
+       op.kind = NOTE;
++      op.drum = drum;
+       if (drum) {
+         if (e->a < 24 || e->a > 84)
+@@ -277,5 +278,5 @@
+   held_key held[2][32] = {0};
+   unsigned stream[2] = {0}, lane = 0;
+-  uint32_t last = origin, filter = 0, al_until = 0;
++  uint32_t last = origin, filter = 0, al_until = 0, plain_until = 0;
+   unsigned al_wave = 0;
+   for (size_t i = 0; i < c.count && c.ops[i].ms < end;) {
+@@ -309,4 +310,20 @@
+       case NOTE:
+       case GATE:
++        if (c.al == op->channel + 1u && !op->wave && !op->drum && !op->filter) {
++          /* The dedicated AL slot also plays ordinary FM patches.
++             A held key is retuned with one six-byte write to 0x02.
++             Its superseded gate only carries the delta if needed. */
++          if (op->kind == GATE) {
++            if (ms == plain_until)
++              plain_until = 0;
++            else
++              writes = count == first;
++          } else {
++            bytes = plain_until > ms ? 6 : 13;
++            if (plain_until < op->until)
++              plain_until = op->until;
++          }
++          break;
++        }
+         if (c.al && op->filter) {
+           /* Port 1 loads the first AL block at 0x219 before key-on.

@@ -1,0 +1,32 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2309,18 +2309,20 @@
+   int crc = 0;
+   int rc = ma5_prepare_score(&data, &size, &info, &crc);
++  /* ma_score_file validates the CRC over the declared MMMD. Keep
++     the optional 1D 0F residue outside the single numbered HPS and
++     multi-track readers. Preserve the existing mixed ATR boundary. */
++  size_t score_bytes=(size_t)size;
++  if (measured && (rc == -2 || rc == -18) && crc && score_bytes>=12 &&
++      be32(data+4)==score_bytes-10 && data[score_bytes-2]==0x1d &&
++      data[score_bytes-1]==0x0f)
++    score_bytes-=2;
+   ma5_hps635 hps_data;
+   int hps = measured && (rc == -2 || (rc == -17 && !crc)) &&
+-            hps635_read(&hps_data, data, (size_t)size, rc == -17) &&
++            hps635_read(&hps_data, data, score_bytes, rc == -17) &&
++            (!hps_data.atr || score_bytes==(size_t)size) &&
+             hps635_score(&hps_data, &info, NULL);
+   ma5_multi662 multi_data;
+-  /* As in ma_score_file, 1D 0F may follow the declared CRC.
+-     Only pass the declared container to the multi-track reader. */
+-  size_t multi_bytes=(size_t)size;
+-  if (measured && rc == -18 && crc && multi_bytes>=12 &&
+-      be32(data+4)==multi_bytes-10 && data[multi_bytes-2]==0x1d &&
+-      data[multi_bytes-1]==0x0f)
+-    multi_bytes-=2;
+   int multi = measured && rc == -18 &&
+-              multi662_read(&multi_data,data,multi_bytes) &&
++              multi662_read(&multi_data,data,score_bytes) &&
+               multi662_score(&multi_data,&info,NULL);
+   if (multi) { hps=1; hps_data.tick=4; }

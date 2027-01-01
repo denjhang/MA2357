@@ -1,0 +1,14 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1630,6 +1630,11 @@
+     /* The implicit channel-10 kit stays on the standard bank. Explicit
+        bank 125 still uses the requested drum program. */
+     unsigned group = drum ? (c->bank == 0 ? 0 : c->program) : c->sub;
++    /* MTR05 Smw5 0x100d76f0..0x100d774c: on bank MSB 0 the
++       melodic selector is zero for every CC32. Leave the pending
++       LSB intact for a later bank switch, and keep explicit patches. */
++    if (p->mobile_gain && !p->numbered_hps && !drum && c->bank == 0)
++      group = 0;
+     if (group <= 10) {
+       const patch *v = &factory[drum][group][drum ? note : c->program];
+       /* VM5 pads the kit outside the named keys with Default entries.

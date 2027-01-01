@@ -1,0 +1,66 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -52,6 +52,9 @@
+   size_t n;
+   uint8_t *packed_adpcm;
+   const uint8_t *wt_descriptor;
++  const uint8_t *mobile_data;
++  size_t mobile_bytes;
++  int16_t *pcm8[2];
+ } sample;
+ typedef struct {
+   unsigned channel, note, order;
+@@ -1425,6 +1428,10 @@
+        before the next descriptor. Hw 1bbbe reads that ADPCM byte when
+        the programmed endpoint extends into the alignment padding. */
+     size_t bytes = n - 8;
++    if (packed_setup && p->mobile_gain && !p->numbered_hps && bytes <= 65535) {
++      s->mobile_data = v + 7;
++      s->mobile_bytes = bytes;
++    }
+     if (partial_group && !format && (bytes & 1) && bytes < 32767) {
+       uint8_t *end = p->input + (v - p->input) + n - 1;
+       uint8_t saved = *end;
+@@ -2071,12 +2078,28 @@
+     }
+     if (!s->n)
+       return 0;
++    const int16_t *wave = s->p;
++    size_t length = s->n;
++    /* Smw5 74845..748ae copies the uploaded bytes. Hw 1c739..1c767
++       chooses the reader by the WT descriptor, independently of the
++       upload tag. Mode 2 subtracts 128 (1b972), mode 3 sign-extends
++       (1b71e). A different voice can still read this RAM as ADPCM. */
++    if (s->mobile_data && t && (v[4] == 2 || v[4] == 3)) {
++      int16_t **view = s->pcm8 + (v[4] - 2);
++      length = s->mobile_bytes;
++      if (!*view) {
++        *view = calloc(length + 1, sizeof **view);
++        if (!*view || ma2_decode(v[4], s->mobile_data, length, *view, length) != length)
++          return 0;
++      }
++      wave = *view;
++    }
+     ma2 *m = &p->wt[(j - FM) / 8];
+     uint32_t phase;
+     memcpy(&phase, m->wt[j % 8].v + 52, 4);
+     memset(m->wt + j % 8, 0, sizeof(ma2_wt));
+     if ((p->model == 5 ? ma5_wt_voice : ma2_wt_voice)(
+-            m, j % 8, v, 40, s->p, s->n + 1))
++            m, j % 8, v, 40, wave, length + 1))
+       return 0;
+     if (p->reference_mode)
+       memcpy(m->wt[j % 8].v + 52, &phase, 4);
+@@ -2954,8 +2977,11 @@
+     rc = 1;
+   if (p.out && fclose(p.out))
+     rc = 1;
+-  for (unsigned i = 0; i < 157; i++)
++  for (unsigned i = 0; i < 157; i++) {
+     free(p.samples[i].p);
++    free(p.samples[i].pcm8[0]);
++    free(p.samples[i].pcm8[1]);
++  }
+   for (int i = 0; i < 256; i++)
+     free(p.clips[i].pcm);
+   free(p.stream_off);

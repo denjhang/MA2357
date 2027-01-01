@@ -1,0 +1,160 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -14,6 +14,8 @@
+   write_op *ops;
+   size_t capacity, count, index;
+   uint32_t clips, origin;
++  int mobile;
++  uint8_t rpn[16];
+   uint8_t msb[16], lsb[16], bank[16], sub[16], program[16];
+   uint8_t custom[11][128];
+   uint8_t drums[11][128];
+@@ -37,6 +39,12 @@
+     return 1;
+   write_op op = {.ms = (uint32_t)e->ms, .index = (uint32_t)c->index++,
+                  .channel = ch, .note = e->a};
++  if (c->mobile && !op.index) {
++    if (op.ms || e->status != 240 || !e->setup || e->length != 6 ||
++        memcmp(e->data, "\x43\x79\x06\x7f\x7f\xf7", 6))
++      return 1;
++    return 0;
++  }
+   if (op.ms < c->origin && ((e->status >> 4) == 14 ||
+       ((e->status >> 4) == 11 && e->a != 0 && e->a != 32)))
+     return 0;
+@@ -86,6 +94,21 @@
+     break;
+   }
+   case 11:
++    if (c->mobile) {
++      /* CC1 writes modulation. With both RPN selectors at zero,
++         CC6 sets bend range without a port-1 command. */
++      if (e->a == 1) {
++        op.kind = CONTROL;
++        break;
++      }
++      if (e->a == 100 || e->a == 101) {
++        if (e->b)
++          return 1;
++        c->rpn[ch] |= e->a == 100 ? 1 : 2;
++      }
++      if (e->a == 6 && c->rpn[ch] == 3 && e->b <= 24)
++        return 0;
++    }
+     if (e->a == 0)
+       c->msb[ch] = e->b;
+     else if (e->a == 32)
+@@ -111,14 +134,18 @@
+   case 15:
+     if (e->status == 240) {
+       const uint8_t *v = e->data;
+-      if (e->length < 7 || memcmp(v, "\x43\x79\x07\x7f", 4))
++      if (e->length < 7 || memcmp(v, c->mobile ? "\x43\x79\x06\x7f" : "\x43\x79\x07\x7f", 4))
+         return 1;
++      /* Mobile master gain is applied per voice, without the
++         sixteen volume-register writes of the 07 setup. */
++      if (c->mobile && !v[4])
++        return op.ms != 0;
+       if (!v[4])
+         op.kind = LEVELS;
+       else if (v[4] == 1 && e->length > 12 && v[5] == 124 &&
+                v[6] < 11 && v[7] < 128 && v[9] < 4)
+         c->custom[v[6]][v[7]] = v[9];
+-      else if (op.ms < c->origin && v[4] == 1 && e->length > 12 &&
++      else if ((op.ms < c->origin || (c->mobile && e->setup)) && v[4] == 1 && e->length > 12 &&
+                v[5] == 125 && v[6] == 0 && v[7] < 11 && v[8] < 128 && v[9] < 2)
+         c->drums[v[7]][v[8]] = v[9] + 1;
+       else if (op.ms < c->origin && v[4] == 13)
+@@ -166,13 +193,15 @@
+   return 1;
+ }
+ 
+-ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
++static ma5_event_delay *project_delays(const uint8_t *data, size_t size,
+                                   uint32_t events, uint64_t end,
+-                                  uint32_t clips, int extended, uint32_t origin) {
++                                  uint32_t clips, int extended,
++                                  uint32_t origin, int mobile) {
+   if (!events || events > 1000000 || !end)
+     return NULL;
+   size_t cap = 2 * (size_t)events;
+-  collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)), .clips = clips, .origin = origin};
++  collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)),
++                 .clips = clips, .origin = origin, .mobile = mobile};
+   ma_score_info info;
+   ma5_fifo_command *cmd = NULL;
+   ma5_event_delay *result = NULL;
+@@ -295,3 +324,14 @@
+   free(c.ops);
+   return result;
+ }
++
++ma5_event_delay *ma5_score_delays(const uint8_t *data, size_t size,
++                                  uint32_t events, uint64_t end,
++                                  uint32_t clips, int extended, uint32_t origin) {
++  return project_delays(data, size, events, end, clips, extended, origin, 0);
++}
++
++ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
++                                   uint32_t events, uint64_t end) {
++  return project_delays(data, size, events, end, 0, 0, 0, 1);
++}
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -105,7 +105,7 @@
+       unknown, filters, peak, clipped;
+   uint64_t frame, first, limit;
+   unsigned mobile_gain, cue_offset, cue_stop, stream_tail, fifo_tick;
+-  int reference_mode, extra_pages, dense_kit;
++  int reference_mode, extra_pages, dense_kit, mobile_fifo;
+   int mtr6_gain, initial_master;
+   int mtr6_prime;
+   unsigned mtr6_pos[16];
+@@ -633,11 +633,14 @@
+          Keep the 0033 custom-kit timing and WT limits independent. */
+       if (p->mobile_gain && data[i + 8] == 1 && data[i + 9] == 0x33)
+         p->extra_pages |= MA5_EXTRA_FM;
++      p->mobile_fifo = p->mobile_gain && !data[i + 8] && data[i + 9] == 0x32;
+       p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;
+     }
+     if (!memcmp(data + i, "MTR", 3)) {
+       const uint8_t *body = data + i + 8;
+       p->mtr6_gain = n >= 20 && data[i + 3] == 6 && body[0] == 2;
++      if (n < 20 || data[i + 3] != 5 || body[0] != 2 || body[2] != 2 || body[3] != 2)
++        p->mobile_fifo = 0;
+       if (n >= 4 && body[2] == body[3]) {
+         if (body[2] == 3)
+           p->fifo_tick = 5;
+@@ -2249,6 +2252,9 @@
+   fwrite("data", 1, 4, fp);
+   le(fp, frames * 4, 4);
+ }
++ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
++                                   uint32_t events, uint64_t end);
++
+ /* Called after ma5_prepare_score validated the single track and
+    expanded format 1. Select the MTR05 control path for either encoding. */
+ static int legacy_mobile(const uint8_t *b, size_t bytes) {
+@@ -2534,7 +2540,12 @@
+     if (!p.dense_kit)
+       p.delays = ma5_score_delays(data, size, info.events, limit, clips,
+                                   p.extra_pages, (uint32_t)first);
+-    if ((p.cue_stop || p.dense_kit) && p.delays)
++    /* A refill stall defers the remaining notes and gates as well as
++       the MTR05 end marker, even with no cue window. */
++    p.mobile_fifo = p.mobile_fifo && !p.delays && !p.cue_stop && !first && !clips;
++    if (p.mobile_fifo)
++      p.delays = ma5_mobile_delays(data, size, info.events, limit);
++    if ((p.cue_stop || p.dense_kit || p.mobile_fifo) && p.delays)
+       p.limit += 48ull * p.delays[info.events - 1].on;
+   }
+   if (p.out)
+@@ -2576,7 +2587,7 @@
+   /* A final speech script can outlive the score (K-profile probe).
+      Preserve explicit stop markers. Service the last mute block too. */
+   uint64_t score_end = event_frame(&p, info.ms);
+-  if ((p.cue_stop || p.dense_kit) && p.delays)
++  if ((p.cue_stop || p.dense_kit || p.mobile_fifo) && p.delays)
+     score_end += 48ull * p.delays[info.events - 1].on;
+   if (!rc && p.hv_enabled && p.hv_due && p.frame == score_end &&
+       p.limit == score_end) {

@@ -1,0 +1,31 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1708,12 +1708,12 @@
+      to the kit and can cross channels. Capture group at key-on because
+      the channel bank may change before the next hit. A key-off still
+      renders the old envelope. A hard mute would drop the first block. */
+-  unsigned fm_group = p->mobile_gain && !kind && drum ? drum_group(note) : 0;
+-  if (fm_group) {
++  unsigned fm_group = p->model == 5 && !kind && drum ? drum_group(note) : 0;
++  if (p->mobile_gain && fm_group) {
+     for (int i = 0; i < 32; ++i) {
+       slot *old = p->slots + i;
+       if (old->active && !old->released && old->off > p->frame &&
+-          old->channel != ch && old->fm_group == fm_group) {
++          (old->channel != ch || old->note != note) && old->fm_group == fm_group) {
+         release(p, i);
+         old->off = p->frame;
+       }
+@@ -1835,7 +1835,11 @@
+       slot *s = p->slots + i;
+       if (!s->active || s->off <= p->frame || s->channel != ch)
+         continue;
+-      if (s->note == note) {
++      /* Smw5 0xcbc00 indexes the percussion exclusion table. The
++         non-Mobile FM path reuses the held group slot. Profile 2
++         releases a different key before allocating from the free list. */
++      if (s->note == note || (!p->mobile_gain && fm_group &&
++                              s->fm_group == fm_group)) {
+         j = i;
+         break;
+       }

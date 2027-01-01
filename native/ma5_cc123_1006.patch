@@ -1,0 +1,26 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2465,6 +2465,23 @@
+         for (int i = 0; i < 4; i++)
+           if (p->stream[i].ch == ch)
+             p->stream[i].source = NULL;
++      /* Smw5 cc490..cc544 appends held FM voices to the free list in
++         allocation order before returning the key-off mask. Later
++         CC123s at the same tick return their voices last. */
++      if (e->a == 123 && !e->b && p->reference_mode && p->mobile_gain && !p->numbered_hps) {
++        unsigned queue[32], count = 0;
++        for (unsigned i = 0; i < 32; i++)
++          if (p->slots[i].channel == ch && p->slots[i].off > p->frame && p->issued[i]) {
++            unsigned k = count++;
++            while (k && p->note_order[queue[k - 1]] > p->note_order[i]) {
++              queue[k] = queue[k - 1];
++              --k;
++            }
++            queue[k] = i;
++          }
++        for (unsigned k = 0; k < count; k++)
++          p->issued[queue[k]] = ++p->serial;
++      }
+       for (int i = 0; i < VOICES; i++)
+         if (p->slots[i].channel == ch) {
+           /* CC120/123 releases the channel's slots now. Using the old

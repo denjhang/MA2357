@@ -1,0 +1,15 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1560,9 +1560,9 @@
+         uint64_t end = gate_frame(p, e);
+         /* Legato extends the gate without reallocating the oscillator.
+            Equal deadlines follow the order of the replacement gates. */
+-        /* MTR0 alone sets both HPS and legacy master routing. Smw5
+-           d6887/d68aa replaces a future off even with a shorter gate. */
+-        if ((p->numbered_hps && p->mobile_gain) || old->off <= end) {
++        /* Smw5 d6887/d68aa replaces any pending HPS off on this
++           channel, including shorter gates on numbered tracks. */
++        if (p->numbered_hps || old->off <= end) {
+           old->off = end;
+           if (p->reference_mode)
+             p->issued[i] = ++p->serial;

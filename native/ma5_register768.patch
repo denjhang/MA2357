@@ -1,0 +1,61 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -132,6 +132,8 @@
+   const ma5_hps635 *setup=m->track;
+   ma_score_info a={0};
+   multi662_cursor cur[4]={0};
++  /* Smw5 4e168/4e17f retains both pitch bytes across ordinary gates. */
++  unsigned latch[16]={0};
+   a.format=2;
+   a.setup=setup->count;
+   if (p) {
+@@ -192,11 +194,21 @@
+           /* 43 03 90 uses an absolute FM slot, not an offset into
+              the current four-voice track. Require it to be local. */
+           unsigned ch=v[5]&15,j=ch&3;
+-          if (v[4]!=144 || (v[5]&240)!=176 || ch/4!=(unsigned)t) return 0;
++          unsigned high=(v[5]&240)==192;
++          if (v[4]!=144 || (!high && (v[5]&240)!=176) || ch/4!=(unsigned)t) return 0;
+           unsigned prev=c->direct[j];
+-          unsigned word=(prev&0xff00u)|v[6];
++          unsigned word=(latch[ch]&0xff00u)|v[6];
+           i=c->i;
+-          if (h->n-i>=10 && i!=h->stop &&
++          if (high) {
++            if (v[6]>=64) return 0;
++            word=(latch[ch]&255u)|((unsigned)v[6]<<8);
++            if (h->n-i>=10 && i!=h->stop &&
++                !memcmp(h->seq+i,"\x00\xff\xf0\x06\x43\x03\x90",7) &&
++                h->seq[i+7]==176+ch && h->seq[i+9]==247) {
++              word=(word&0xff00u)|h->seq[i+8];
++              c->i+=10;
++            }
++          } else if (h->n-i>=10 && i!=h->stop &&
+               !memcmp(h->seq+i,"\x00\xff\xf0\x06\x43\x03\x90",7) &&
+               h->seq[i+7]==192+ch && h->seq[i+9]==247) {
+             if (h->seq[i+8]>=64) return 0;
+@@ -210,15 +222,21 @@
+           }
+           /* A nonzero B+C pair may preload pitch with key-on clear.
+              A later pair supplies the first rising edge. */
+-          if (!word && !prev)return 0;
++          if (!word && !prev && !high)return 0;
+           if (!c->selected[j]) return 0;
+           /* A B+C pitch update inside a normal gate neither retriggers
+              the operator nor replaces that gate with an infinite one. */
+           if (c->until[j]>e.ms) {
+-            if (!(word&8192u)) return 0;
++            if (!(word&8192u)) {
++              if (!high) return 0;
++              c->until[j]=0;
++            }
+             prev|=8192u;
+           } else c->until[j]=0;
+-          c->direct[j]=word;
++          latch[ch]=word;
++          /* A zero pitch still overrides the release. Mark the slot
++             so that the next ordinary note clears hps_direct. */
++          c->direct[j]=word ? word : 0x10000u;
+           if ((word&8192u) && !(prev&8192u)) {
+             a.notes++;
+             a.channels|=1u<<ch;

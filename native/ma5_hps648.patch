@@ -1,0 +1,102 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -64,6 +64,7 @@
+   unsigned wt_scale, stream_scale, bus_gain;
+   uint8_t *input;
+   unsigned started, numbered_hps;
++  unsigned hps_direct[4]; /* 1 + (block << 16 | fnum), zero for ordinary keys */
+   ma57_waves waves;
+   ma5_filter_tables table5;
+   ma7_lpf filters5[VOICES][4];
+@@ -771,6 +772,8 @@
+   if (j < FM) {
+     ma2_fm *v = &p->fm[j].control;
+     unsigned key = p->model == 5 ? ma5_fm_tuned(s->key, s->tuning) : ma2_note(s->key);
++    if (p->numbered_hps && j < 4 && p->hps_direct[j])
++      key = p->hps_direct[j] - 1;
+     ma2_volume(v, a);
+     ma2_pan(v, c->pan);
+     if (p->model == 5)
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -98,6 +98,7 @@
+   uint32_t ms=0, origin=0;
+   int seen=0, finished=0, octave[4]={0};
+   uint8_t bank_id[4]={0}, selected[4]={0};
++  unsigned direct[4]={0}, ordinary=0, extended=0;
+   ma_score_info a={0};
+   a.format=2;
+   a.setup=h->count;
+@@ -136,7 +137,61 @@
+     uint8_t op=h->seq[i++];
+     ma_event e={.ms=seen ? ms-origin : 0};
+     if (op==255) {
+-      if (i>=h->n || h->seq[i++]) return 0;
++      if (i>=h->n) return 0;
++      if (h->seq[i]==0) {
++        i++;
++        continue;
++      }
++      /* MA5 43 03 90. C holds key-on, block, and the upper F-number.
++         A lone B write changes pitch without restarting the oscillator.
++         Accept only the observed channels, bit widths and pair order. */
++      const uint8_t *q=h->seq+i;
++      if (!seen || h->n-i<8 || memcmp(q,"\xf0\x06\x43\x03\x90",5) ||
++          (q[5]&252)!=176 || q[7]!=247)
++        return 0;
++      unsigned j=q[5]&3;
++      if (ordinary & (1u<<j)) return 0;
++      extended|=1u<<j;
++      unsigned prev=direct[j];
++      unsigned word=(prev&0xff00u)|q[6];
++      i+=8;
++      if (h->n-i>=10 && i!=h->stop &&
++          !memcmp(h->seq+i,"\x00\xff\xf0\x06\x43\x03\x90",7) &&
++          h->seq[i+7]==192+j && h->seq[i+9]==247) {
++        if (h->seq[i+8]>=64) return 0;
++        word=(word&255u)|((unsigned)h->seq[i+8]<<8);
++        i+=10;
++      } else if (!(prev&8192u))
++        return 0;
++      direct[j]=word;
++      if (!(word&8192u) && !(prev&8192u)) return 0;
++      if ((word&8192u) && !selected[j]) return 0;
++      if ((word&8192u) && !(prev&8192u)) {
++        ++a.notes;
++        a.channels|=1u<<j;
++      }
++      if (p) {
++        if (run(p,event_frame(p,e.ms))) return 0;
++        unsigned fnum=((word&1023u)*0x10911u)>>16;
++        unsigned block=(word>>10)&7u;
++        if (fnum>1023) {
++          if (block<7) ++block;
++          fnum>>=1;
++        }
++        p->hps_direct[j]=1+(block<<16)+fnum;
++        if (!(word&8192u)) {
++          release(p,(int)j);
++          controls(p,(int)j);
++        } else if (prev&8192u) {
++          controls(p,(int)j);
++        } else {
++          e.channel=(uint8_t)j;
++          e.status=144;
++          e.b=127;
++          e.gate=(uint32_t)info->ms+1-e.ms;
++          if (event(p,&e)) return 0;
++        }
++      }
+       continue;
+     }
+     if (op) {
+@@ -144,7 +199,8 @@
+       if (gate<0) return 0;
+       if (!seen || !gate) continue;
+       unsigned j=op>>6;
+-      if (!selected[j]) return 0;
++      ordinary|=1u<<j;
++      if (!selected[j] || (extended & (1u<<j))) return 0;
+       int key=36+12*((op>>4)&3)+12*octave[j]+(op&15);
+       e.status=144;
+       e.channel=(uint8_t)j;

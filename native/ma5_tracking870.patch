@@ -1,0 +1,16 @@
+diff --git a/ma57render.c b/ma57render.c
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1712,8 +1712,9 @@
+   const uint8_t *filter = p->model == 5 && t && t->format == 7 && t->type >= 2
+                               ? t->payload - 27
+                               : NULL;
+-  /* A drum key selects the patch. The patch's base note supplies the
+-     filter tracking pitch, even when the WT playback key becomes 60. */
+-  const unsigned tracking_note = filter && drum ? t->base & 127 : note;
++  /* The WT drum uses pitch 60 for both playback and filter tracking.
++     Its descriptor starts with the sample rate, not an FM base note. */
++  const unsigned tracking_note =
++      filter && drum ? (kind ? 60 : t->base & 127) : note;
+   /* A plain FM program on the designated AL channel still uses slot
+      zero. The engine switch silences the previous filtered WT tail. */

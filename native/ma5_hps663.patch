@@ -1,0 +1,29 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -73,6 +73,14 @@
+           return 0;
+         size_t n=p[j+2];
+         const uint8_t *v=p+j+3;
++        /* Verified MTR01 padding: a final FF/7E/FF record following
++           a real voice. Nonzero payloads and other IDs remain unsupported. */
++        if (!h->legacy && n==28 && len-j==31 && h->count &&
++            !memcmp(v,"\x43\x03\xff\x7e\xff",5) &&
++            !memcmp(v+5,(const uint8_t[22]){0},22) && v[27]==247) {
++          j+=31;
++          continue;
++        }
+         if (n<5 || n>len-j-3 || v[0]!=67 || v[n-1]!=247) return 0;
+         if (h->legacy) {
+           if (v[1]!=2) return 0;
+@@ -295,6 +303,11 @@
+       e.status=176;
+       e.channel=(uint8_t)j;
+       e.a=ctl==51 ? 1 : ctl-48;
++      /* MA5 HPS uses different CC1 thresholds from Mobile. The hardware
++         writes 0, 1, 2, 4, 6 to 0xe0+ch. Encode the same five depths
++         for the shared CC1 path (nonzero + (value >> 5)). */
++      if (ctl==51)
++        val=!val ? 0 : val<=16 ? 1 : val<=48 ? 32 : val<=80 ? 64 : 96;
+       e.b=(uint8_t)val;
+       if (p && a.events==1 && e.a==7) {
+         /* The first setup volume precedes the playback clock. */

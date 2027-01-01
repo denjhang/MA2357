@@ -1,0 +1,37 @@
+--- a/ma_score.c
++++ b/ma_score.c
+@@ -115,4 +115,15 @@
+           break;
+         }
++        case 10: {
++          /* MA5 Mobile poly pressure is a two-data-byte event. It
++             contributes elapsed time but no key-on or CC writes. */
++          if (!ma5_sequence)
++            return -13;
++          int v = get(&s);
++          if (v < 0 || v >= 128)
++            return -12;
++          e.b = (uint8_t)v;
++          break;
++        }
+         case 11:
+         case 14: {
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2075,4 +2075,7 @@
+     c->program = e->a;
+     return 0;
++  case 10:
++    /* Running to this frame already applied the event delay. */
++    return 0;
+   case 13:
+     /* The assigned HV channel writes script selection register 474.
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -86,4 +86,6 @@
+     break;
+   }
++  case 10:
++    return 0;
+   case 11:
+     if (c->mobile) {

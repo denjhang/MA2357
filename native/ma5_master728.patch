@@ -1,0 +1,50 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -84,6 +84,7 @@
+   ma2 wt[WT / 8];
+   channel ch[32];
+   slot slots[VOICES];
++  uint8_t note_master[VOICES];
+   unsigned issued[VOICES], note_order[VOICES], serial;
+   sample samples[157];
+   clip clips[256];
+@@ -804,9 +805,13 @@
+   channel *c = p->ch + s->channel;
+   /* 0x100c4de0: MTR05 scales each velocity by the master level.
+      On MTR06 the master instead contributes to the channel gain. */
+-  unsigned velocity = p->mobile_gain ? ma5_level(s->velocity, p->master) : ma5_level(s->velocity, 127);
++  /* Smw5 c4de0 scales the velocity written at key-on. A later master
++     change affects subsequent MTR05 notes, including WT. Channel
++     controls may refresh the gain of an already sounding voice. */
++  unsigned master = p->note_master[j];
++  unsigned velocity = p->mobile_gain ? ma5_level(s->velocity, master) : ma5_level(s->velocity, 127);
+   if (p->mobile_gain && j >= FM)
+-    velocity = ma5_mobile_level(s->velocity, p->master);
++    velocity = ma5_mobile_level(s->velocity, master);
+   unsigned gain = ma5_gain_head(c->gain_pos, c->gain_target);
+   unsigned pan[2];
+   pan_head(c, pan);
+@@ -1703,6 +1708,7 @@
+       old->note = note;
+       old->key = kind ? (drum ? 60 : note) : key;
+       old->velocity = e->b;
++      p->note_master[i] = p->master;
+       /* A shorter overlapping AL note retunes the held key without
+          cancelling the longer gate. */
+       uint64_t end = gate_frame(p, e);
+@@ -1738,6 +1744,7 @@
+         old->note = note;
+         old->key = key;
+         old->velocity = e->b;
++        p->note_master[i] = p->master;
+         controls(p, i);
+         if (kind)
+           p->wt_notes++;
+@@ -1941,6 +1948,7 @@
+   p->bypass[j] = t && t->format == 7 &&
+                  (kind ? (t->payload[3] & 4) : (t->payload[2] & 16));
+   unsigned tuning = p->reference_mode && !drum ? ma5_tuning(c->program) : 0;
++  p->note_master[j] = p->master;
+   p->slots[j] = (slot){1, 0, ch, note, e->b, key, tuning, p->frame,
+                        gate_frame(p, e), fm_group};
+   schedule_gate(p, j, (gate){ch, note, ++p->serial, p->slots[j].off});

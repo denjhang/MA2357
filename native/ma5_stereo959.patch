@@ -1,0 +1,24 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1714,7 +1714,8 @@
+         if (p->clips[clip_id].channels == 2 || v->source->channels == 2) {
+           /* A stereo key uses register 1d6. A mono key on 1d7
+              finishes its last millisecond before the new latch. */
+-          v->end = p->frame + (p->pro_stereo && p->mtr6_gain ? 48 : 0);
++          int stereo_key = p->pro_fifo && p->clips[clip_id].channels == 2;
++          v->end = p->frame + ((p->pro_stereo || stereo_key) && p->mtr6_gain ? 48 : 0);
+           continue;
+         }
+         if (v->end == p->frame + 48)
+@@ -1734,6 +1735,11 @@
+       j = (int)p->stream_lane;
+       if (p->stream[j].source && p->stream[j].end > p->frame + 48)
+         j ^= 1;
++      /* Pro05, like Pro06, takes stereo on register 1d6. The
++         1d7 stop latches a millisecond later, even if the last
++         mono release had made that lane the preferred one. */
++      if (p->pro_fifo && p->mtr6_gain && p->clips[clip_id].channels == 2)
++        j = 0;
+       if (p->pro_stereo && p->mtr6_gain) {
+         playback *left = p->stream;
+         if (p->clips[clip_id].channels == 2)

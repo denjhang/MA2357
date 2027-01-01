@@ -1,0 +1,15 @@
+--- a/ma5_atr.c
++++ b/ma5_atr.c
+@@ -122,7 +122,11 @@
+   while (check.n) {
+     const uint8_t *tag;
+     span part;
+-    if (!chunk(&check,&tag,&part) || !part.n) return -19;
++    if (!chunk(&check,&tag,&part)) return -19;
++    /* An empty initial Atsu carries no setup commands. Keep rejecting
++       nonempty setup data, duplicate setup chunks and unknown tags. */
++    if (tag==body+6 && !part.n && !memcmp(tag,"Atsu",4)) continue;
++    if (!part.n) return -19;
+     unsigned bit=0;
+     if (!memcmp(tag,"AspI",4)) {
+       if (part.n!=16 || memcmp(part.p,"st:",3) || part.p[7]!=',' ||

@@ -1,0 +1,43 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2448,7 +2448,8 @@
+                                uint32_t events, uint64_t end, uint32_t origin,
+                                uint32_t clips, int (*plan)(ma5_fifo_command *, size_t));
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+-                                   uint32_t events, uint64_t end, int extended);
++                                   uint32_t events, uint64_t end, int extended,
++                                   uint32_t clips);
+ 
+ /* Called after ma5_prepare_score validated the single track and
+    expanded format 1. Select the MTR05 control path for either encoding. */
+@@ -2814,9 +2815,11 @@
+                                   p.extra_pages, (uint32_t)first);
+     /* A refill stall defers the remaining notes and gates as well as
+        the MTR05 end marker, even with no cue window. */
+-    p.mobile_fifo = p.mobile_fifo && !p.delays && !p.cue_stop && !first && !clips;
++    /* Stream setup and start/stop latches share port 1 with FM and WT.
++       Their bytes contribute to the Mobile refill delay as on Pro. */
++    p.mobile_fifo = p.mobile_fifo && !p.delays && !p.cue_stop && !first;
+     if (p.mobile_fifo)
+-      p.delays = ma5_mobile_delays(data, size, info.events, limit, p.extra_pages);
++      p.delays = ma5_mobile_delays(data, size, info.events, limit, p.extra_pages, clips);
+     if ((p.cue_stop || p.dense_kit || p.mobile_fifo) && p.delays)
+       p.limit += 48ull * p.delays[info.events - 1].on;
+   }
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -414,11 +414,12 @@
+ }
+ 
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+-                                   uint32_t events, uint64_t end, int extended) {
++                                   uint32_t events, uint64_t end, int extended,
++                                   uint32_t clips) {
+   /* Smw5 cb366 selects 32 FM slots on 0033, 16 on 0032. A gate
+      on the second page still writes four FIFO bytes. Dropping it
+      changes the packet boundaries and the subsequent refill IRQs. */
+-  return project_delays(data, size, events, end, 0, extended, 0, 1, NULL);
++  return project_delays(data, size, events, end, clips, extended, 0, 1, NULL);
+ }
+ 
+ ma5_event_delay *ma5_pro_delays(const uint8_t *data, size_t size,

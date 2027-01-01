@@ -1,0 +1,77 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -7,7 +7,7 @@
+ enum operation { NONE, PROGRAM, LEVELS, CONTROL, PITCH, RESET, NOTE, GATE, STREAM, STOP };
+ typedef struct {
+   uint32_t ms, index, position, filter, setup, until;
+-  uint8_t channel, note, kind, wave, hat;
++  uint8_t channel, note, kind, wave, group;
+ } write_op;
+ 
+ typedef struct {
+@@ -83,7 +83,7 @@
+         if ((!c->bank[ch] || c->program[ch] != 1) &&
+             ma2_percussion(e->a, &type, &key))
+           op.wave = type != 0;
+-        op.hat = e->a == 42 || e->a == 44 || e->a == 46;
++        op.group = e->a == 42 || e->a == 44 || e->a == 46;
+         unsigned kit = c->bank[ch] ? c->program[ch] : 0;
+         if (kit < 11 && c->drums[kit][e->a]) {
+           /* A loaded Pro kit supplies valid slots outside the GM range. */
+@@ -95,14 +95,18 @@
+             op.filter = 1 + (11 + kit) * 128 + e->a;
+           /* A mixed FM/WT hat group needs an extra cross-engine cut
+              that the single-pool gate allocator cannot represent. */
+-          if (!c->pro && op.hat && !op.wave && kit != 1)
++          if (!c->pro && op.group && !op.wave && kit != 1)
+             return 1;
+         }
+-        if (c->pro && op.hat) {
++        if (c->pro && op.group) {
+           c->hats[ch] |= 1u << op.wave;
+           if (c->hats[ch] == 3)
+             return 1;
+         }
++        /* Match drum_group() in the FM player. A Pro triangle
++           replaces the other key in its slot before its gate. */
++        if (c->pro && !op.wave && (e->a == 80 || e->a == 81))
++          op.group = 5;
+       } else if (c->bank[ch] == 124 && c->sub[ch] < 11) {
+         unsigned type = c->custom[c->sub[ch]][c->program[ch]];
+         op.wave = type & 1;
+@@ -218,7 +222,7 @@
+ }
+ 
+ typedef struct {
+-  unsigned channel, key, order, hat;
++  unsigned channel, key, order, group;
+ } held_key;
+ 
+ /* Only the set of assigned keys matters for byte counts. A gate for a
+@@ -230,13 +234,13 @@
+     /* Smw5 c986e..c98a0 and cbc00 release the previous WT hat
+        before the retrigger, even across Mobile percussion channels.
+        Its release can finish the packet before the new key-on. */
+-    if (mobile && op->kind == NOTE && op->wave && op->hat && v->order && v->hat) {
+-      *v = (held_key){op->channel, op->note, op->index + 1, op->hat};
++    if (mobile && op->kind == NOTE && op->wave && op->group && v->order && v->group) {
++      *v = (held_key){op->channel, op->note, op->index + 1, op->group};
+       return 2;
+     }
+     if (v->order && v->channel == op->channel &&
+-        (v->key == op->note || (op->kind == NOTE && op->hat &&
+-         (v->key == 42 || v->key == 44 || v->key == 46)))) {
++        (v->key == op->note || (op->kind == NOTE && op->group &&
++                                v->group == op->group))) {
+       oldest = v;
+       break;
+     }
+@@ -248,7 +252,7 @@
+       return 0;
+     oldest->order = 0;
+   } else
+-    *oldest = (held_key){op->channel, op->note, op->index + 1, op->hat};
++    *oldest = (held_key){op->channel, op->note, op->index + 1, op->group};
+   return 1;
+ }
+ 

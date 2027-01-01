@@ -1,0 +1,150 @@
+--- a/ma5_atr.c
++++ b/ma5_atr.c
+@@ -108,3 +108,34 @@
+   dispose(seq);
+   return result;
+ }
++
++/* A bounded ATR00 body already separated by the HPS directory parser.
++   Standalone ma5_atr_score keeps rejecting MTR files. */
++int ma5_atr_body685(const uint8_t *body, size_t size, ma_score_info *info,
++                    ma_emit emit, void *ctx) {
++  if (!body || size<6 || !info) return -19;
++  /* The mixed route has no setup decoder for ATR and no ambiguous
++     duplicate-ID handling. Keep these inputs outside this branch. */
++  span check={body+6,size-6};
++  unsigned found=0;
++  while (check.n) {
++    const uint8_t *tag;
++    span part;
++    if (!chunk(&check,&tag,&part) || !part.n) return -19;
++    unsigned bit=0;
++    if (!memcmp(tag,"AspI",4)) {
++      if (part.n!=16 || memcmp(part.p,"st:",3) || part.p[7]!=',' ||
++          memcmp(part.p+8,"sp:",3) || part.p[15]!=',')return -19;
++      bit=1;
++    } else if (!memcmp(tag,"Atsq",4)) bit=2;
++    else if (!memcmp(tag,"Awa",3) && tag[3] && tag[3]<63) bit=4;
++    if (!bit || (found&bit))return -19;
++    found|=bit;
++  }
++  if ((found&6)!=6)return -19;
++  player *seq=calloc(1,sizeof *seq);
++  if (!seq) return -19;
++  int rc=emit_atr((span){body,size},seq,info,emit,ctx);
++  dispose(seq);
++  return rc;
++}
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -6,7 +6,8 @@
+ #define MA5_HPS635_H
+ 
+ typedef struct {
+-  const uint8_t *seq;
++  const uint8_t *seq, *atr;
++  size_t atr_size;
+   size_t n, start, stop;
+   unsigned tick, count, legacy, missing_crc;
+   uint8_t voice[16][82], bank[16], program[16];
+@@ -40,6 +41,13 @@
+       if (!h->legacy && (suffix || missing_crc)) return 0;
+       tr=b+i+8;
+       track_size=len;
++    } else if (!memcmp(b+i,"ATR\0",4)) {
++      /* Only the measured MTR01 + ATR00 pair: mono 8 kHz ADPCM,
++         with a 4 ms tick for both triggers and gates. */
++      if (!tr || h->legacy || h->atr || len<6 ||
++          memcmp(b+i+8,"\0\0\x11\0\2\2",6)) return 0;
++      h->atr=b+i+8;
++      h->atr_size=len;
+     } else if (memcmp(b+i,"CNTI",4) && memcmp(b+i,"OPDA",4))
+       return 0;
+     i+=len+8;
+@@ -124,7 +132,41 @@
+   return (a-127)*128+(h->seq[(*i)++]&127);
+ }
+ 
+-static int hps635_score(const ma5_hps635 *h, ma_score_info *info, player *p) {
++int ma5_atr_body685(const uint8_t *,size_t,ma_score_info *,ma_emit,void *);
++
++typedef struct {
++  ma_event *events;
++  size_t count,capacity,next;
++} atr685_queue;
++
++/* The event array borrows sample pointers from the input. It is freed
++   before the renderer frees or replaces that input. */
++static int atr685_collect(void *ctx,const ma_event *e) {
++  atr685_queue *q=ctx;
++  if (e->status==0x1e || (e->status==0x90 && !e->gate) ||
++      (q->count && q->events[q->count-1].ms>e->ms))return 1;
++  if (q->count==q->capacity) {
++    if (q->capacity>=1048576) return 1;
++    size_t cap=q->capacity ? 2*q->capacity : 16;
++    ma_event *p=realloc(q->events,cap*sizeof *p);
++    if (!p) return 1;
++    q->events=p;
++    q->capacity=cap;
++  }
++  q->events[q->count++]=*e;
++  return 0;
++}
++
++static int atr685_until(atr685_queue *q,player *p,uint64_t ms) {
++  while (q->next<q->count && q->events[q->next].ms<=ms) {
++    if (atr_event(p,&q->events[q->next]))return 0;
++    q->next++;
++  }
++  return 1;
++}
++
++static int hps685_score(const ma5_hps635 *h, ma_score_info *info, player *p,
++                        atr685_queue *audio) {
+   static const uint8_t expression[16]={0,0,31,39,47,55,63,71,79,87,95,103,111,119,127,127};
+   static const uint8_t modulation[16]={0,0,8,16,24,32,40,48,56,64,72,80,96,112,127,0};
+   size_t i=0;
+@@ -174,6 +216,7 @@
+       return 0;
+     uint8_t op=h->seq[i++];
+     ma_event e={.ms=seen ? ms-origin : 0};
++    if (audio && p && seen && !atr685_until(audio,p,e.ms))return 0;
+     if (op==255) {
+       if (i>=h->n) return 0;
+       if (h->seq[i]==0) {
+@@ -355,4 +398,24 @@
+   *info=a;
+   return 1;
+ }
++
++static int hps635_score(const ma5_hps635 *h, ma_score_info *info, player *p) {
++  if (!h->atr)return hps685_score(h,info,p,NULL);
++  if (h->legacy || h->tick!=4)return 0;
++  ma_score_info atr={0};
++  atr685_queue audio={0};
++  int ok=!ma5_atr_body685(h->atr,h->atr_size,&atr,atr685_collect,&audio) &&
++         atr.stream==1 && atr.notes && atr.events<=1000000 &&
++         hps685_score(h,info,p,&audio) && info->ms==atr.ms &&
++         info->events<=1000000-atr.events &&
++         (!p || (atr685_until(&audio,p,info->ms) && audio.next==audio.count));
++  if (ok) {
++    info->events+=atr.events;
++    info->notes+=atr.notes;
++    info->channels|=1u<<9;
++    info->stream=atr.stream;
++  }
++  free(audio.events);
++  return ok;
++}
+ #endif
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2180,7 +2180,7 @@
+     p.hv_channel = 255;
+   } else
+     streams(&p, data, size);
+-  if (atr) {
++  if (atr || (hps && !multi && hps_data.atr)) {
+     /* EmuSmw5 0xc51c6, no ATR volume event: 127 x 99 -> 98.
+        Mono Awa feeds both outputs without channel pan attenuation. */
+     p.ch[9].vol = 99;

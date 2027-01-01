@@ -1,0 +1,64 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -49,6 +49,8 @@
+ typedef struct {
+   int16_t *p;
+   size_t n;
++  uint8_t *packed_adpcm;
++  const uint8_t *wt_descriptor;
+ } sample;
+ typedef struct {
+   unsigned channel, note, order;
+@@ -1115,9 +1117,27 @@
+         ma5_gain_index(ma5_level(ma5_level(q->vol, p->mobile_gain ? 127 : p->master), q->exp));
+   }
+ }
++/* Smw5 0x74873..74887 reserves even_up(7*(n/8) + (n%8) - 1)
++   bytes for a packed sample. The writer at 0xb81f0..b8261 emits seven
++   bytes for every full group, even the last. At n%16==8, the first WT
++   descriptor write (0x74959..74967) replaces the final ADPCM byte.
++   Both records are in the private setup copy and can occur in either order. */
++static void wt_setup_overlap(sample *s) {
++  if (s->packed_adpcm && s->wt_descriptor && s->n >= 2) {
++    size_t bytes = s->n / 2;
++    uint8_t saved = s->packed_adpcm[bytes - 1];
++    s->packed_adpcm[bytes - 1] = *s->wt_descriptor;
++    s->n = ma2_decode(0, s->packed_adpcm, bytes, s->p, 65535);
++    s->packed_adpcm[bytes - 1] = saved;
++    s->packed_adpcm = NULL;
++  }
++}
+ static int exclusive(player *p, const ma_event *e) {
+   const uint8_t *v = e->data;
+   size_t n = e->length;
++  int packed_setup = p->model == 5 && p->reference_mode && e->setup &&
++                     n >= 6 && v[2] == 6 && v[n - 1] == 247;
++  int tail_overlap = packed_setup && n >= 16 && !(n & 15);
+   if (p->model == 5 && n >= 6 && !memcmp(v, "\x43\x79\x06\x7f", 4)) {
+     if (n == 6 && v[4] == 127)
+       return 0;
+@@ -1172,6 +1192,10 @@
+     if (!s->p)
+       return 1;
+     s->n = ma2_decode(v[6], v + 7, n - 8, s->p, 65535);
++    if (tail_overlap && v[6] == 0 && s->n == 2 * (n - 8)) {
++      s->packed_adpcm = p->input + (v - p->input) + 7;
++      wt_setup_overlap(s);
++    }
+     if (!s->n)
+       p->unknown++;
+   } else if (cmd == (m7 ? 33u : 1u) && n > 12) {
+@@ -1194,6 +1218,13 @@
+     patch *t = &p->bank[p->count++];
+     *t = (patch){v[5], v[6],   v[7],    v[8],       type,
+                  v[2], v[off], v + off, n - off - 1};
++    if (packed_setup && type == 1 && t->size == 16 && t->payload[15] < 128) {
++      sample *s = p->samples + t->payload[15];
++      if (!s->wt_descriptor) {
++        s->wt_descriptor = t->payload + 2;
++        wt_setup_overlap(s);
++      }
++    }
+   } else if (cmd != (m7 ? 34u : 7u))
+     p->unknown++;
+   return 0;

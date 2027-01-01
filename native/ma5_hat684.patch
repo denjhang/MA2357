@@ -1,0 +1,58 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -74,6 +74,7 @@
+   uint8_t filter_ch, resonance, cutoff;
+   uint8_t filter_patch[VOICES][27];
+   const uint8_t *filter_data[VOICES];
++  unsigned wt_hat_slot; /* Mobile drum group 1. Zero means none. */
+   ma5_wt_tail tail[WT];
+   unsigned wt_hz[WT];
+   uint8_t clear_filter[VOICES];
+@@ -1599,8 +1600,22 @@
+ 
+   int j = -1;
+ 
++  /* Smw5 c986e..c98a0, cbc00. In Mobile profile 2 the last
++     percussion key in group 1 is released before WT allocation.
++     Its group is shared across drum channels. */
++  int mobile_hat = p->reference_mode && p->mobile_gain && !p->numbered_hps &&
++                   kind && drum && !filter &&
++                   (note == 42 || note == 44 || note == 46);
++  int recut = 0;
++  if (mobile_hat && p->wt_hat_slot >= FM && p->wt_hat_slot < FM + WT) {
++    slot *hat = p->slots + p->wt_hat_slot;
++    if (hat->active && !hat->released && hat->off > p->frame) {
++      j = (int)p->wt_hat_slot;
++      recut = 1;
++    }
++  }
+   /* A repeated key retriggers its held slot, even across FIFO ticks. */
+-  if (p->reference_mode) {
++  if (p->reference_mode && !mobile_hat) {
+     for (int i = kind ? FM : 0; i < (kind ? FM + WT : 32); i++) {
+       slot *s = p->slots + i;
+       if (!s->active || s->off <= p->frame || s->channel != ch)
+@@ -1642,6 +1657,12 @@
+       p->pending[p->gate_count++] =
+           (gate){s->channel, s->note, p->issued[j], s->off};
+     }
++    if (recut) {
++      /* Keep a queued release for the same channel and key only. */
++      release(p, j);
++      s->off = p->frame;
++      j = allocate(p, 1, p->filter_ch == ch);
++    }
+   }
+   int noise = kind && filter && (filter[0] & 2);
+   if (kind) {
+@@ -1698,6 +1719,10 @@
+     if (p->reference_mode)
+       memcpy(m->wt[j % 8].v + 52, &phase, 4);
+     p->wt_hz[j - FM] = sample_hz;
++    if (mobile_hat)
++      p->wt_hat_slot = (unsigned)j;
++    else if (p->wt_hat_slot == (unsigned)j)
++      p->wt_hat_slot = 0;
+     p->tail[j - FM] = (ma5_wt_tail){0};
+     p->noise_mode[j - FM] = noise;
+     key = drum ? 60 : note;

@@ -1,0 +1,49 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -64,7 +64,7 @@
+   unsigned wt_scale, stream_scale, bus_gain;
+   uint8_t *input;
+   unsigned started, numbered_hps;
+-  unsigned hps_direct[4]; /* 1 + (block << 16 | fnum), zero for ordinary keys */
++  unsigned hps_direct[16]; /* 1 + (block << 16 | fnum), zero for ordinary keys */
+   ma57_waves waves;
+   ma5_filter_tables table5;
+   ma7_lpf filters5[VOICES][4];
+@@ -772,7 +772,7 @@
+   if (j < FM) {
+     ma2_fm *v = &p->fm[j].control;
+     unsigned key = p->model == 5 ? ma5_fm_tuned(s->key, s->tuning) : ma2_note(s->key);
+-    if (p->numbered_hps && j < 4 && p->hps_direct[j])
++    if (p->numbered_hps && j < 16 && p->hps_direct[j])
+       key = p->hps_direct[j] - 1;
+     ma2_volume(v, a);
+     ma2_pan(v, c->pan);
+@@ -2007,6 +2007,7 @@
+ }
+ 
+ #include "ma5_hps635.h"
++#include "ma5_multi668.h"
+ static int render(int argc, char **argv, int check) {
+   unsigned wt = 4, stream = 1, measured = 0;
+   if (argc >= 4 && !strncmp(argv[1], "--ma5-mix=", 10)) {
+@@ -2067,6 +2068,11 @@
+   int hps = measured && (rc == -2 || (rc == -17 && !crc)) &&
+             hps635_read(&hps_data, data, (size_t)size, rc == -17) &&
+             hps635_score(&hps_data, &info, NULL);
++  ma5_multi662 multi_data;
++  int multi = measured && rc == -18 &&
++              multi662_read(&multi_data,data,(size_t)size) &&
++              multi662_score(&multi_data,&info,NULL);
++  if (multi) { hps=1; hps_data.tick=4; }
+   if (hps)
+     rc = 0;
+   int atr = measured && rc == -19;
+@@ -2192,7 +2198,7 @@
+   else
+ #endif
+     if (hps) {
+-      rc = !hps635_score(&hps_data, &info, &p);
++      rc = multi ? !multi662_score(&multi_data,&info,&p) : !hps635_score(&hps_data, &info, &p);
+       if (!rc)
+         rc = run(&p, p.limit);
+     } else if (atr) {

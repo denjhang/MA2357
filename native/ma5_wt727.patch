@@ -1,0 +1,18 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1296,8 +1296,13 @@
+     s->p = calloc(65536, sizeof *s->p);
+     if (!s->p)
+       return 1;
+-    s->n = ma2_decode(v[6], v + 7, n - 8, s->p, 65535);
+-    if (tail_overlap && v[6] == 0 && s->n == 2 * (n - 8)) {
++    /* Smw5 74845..748ae matches the sample ID, skips the next byte
++       and uploads packed data based on the track profile. In this
++       MTR05 setup a 03 tag still carries the same ADPCM as 00. */
++    unsigned format = packed_setup && p->mobile_gain && !p->numbered_hps &&
++                      v[6] == 3 ? 0 : v[6];
++    s->n = ma2_decode(format, v + 7, n - 8, s->p, 65535);
++    if (tail_overlap && format == 0 && s->n == 2 * (n - 8)) {
+       s->packed_adpcm = p->input + (v - p->input) + 7;
+       wt_setup_overlap(s);
+     }

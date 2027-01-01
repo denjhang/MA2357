@@ -1,0 +1,19 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2255,8 +2255,15 @@
+             hps635_read(&hps_data, data, (size_t)size, rc == -17) &&
+             hps635_score(&hps_data, &info, NULL);
+   ma5_multi662 multi_data;
++  /* As in ma_score_file, 1D 0F may follow the declared CRC.
++     Only pass the declared container to the multi-track reader. */
++  size_t multi_bytes=(size_t)size;
++  if (measured && rc == -18 && crc && multi_bytes>=12 &&
++      be32(data+4)==multi_bytes-10 && data[multi_bytes-2]==0x1d &&
++      data[multi_bytes-1]==0x0f)
++    multi_bytes-=2;
+   int multi = measured && rc == -18 &&
+-              multi662_read(&multi_data,data,(size_t)size) &&
++              multi662_read(&multi_data,data,multi_bytes) &&
+               multi662_score(&multi_data,&info,NULL);
+   if (multi) { hps=1; hps_data.tick=4; }
+   if (hps)

@@ -1,0 +1,191 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2062,8 +2062,8 @@
+   int crc = 0;
+   int rc = ma5_prepare_score(&data, &size, &info, &crc);
+   ma5_hps635 hps_data;
+-  int hps = measured && rc == -2 &&
+-            hps635_read(&hps_data, data, (size_t)size) &&
++  int hps = measured && (rc == -2 || (rc == -17 && !crc)) &&
++            hps635_read(&hps_data, data, (size_t)size, rc == -17) &&
+             hps635_score(&hps_data, &info, NULL);
+   if (hps)
+     rc = 0;
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -1,41 +1,56 @@
+-/* MA5 numbered Handy Phone Standard. Included after event() by ma57render.
+-   The parser only accepts the single MTR01 family and never rewrites the
+-   input. Unsupported setup or sequence constructs keep the parse failure. */
++/* Single-track Handy Phone Standard on MA5. Parse MTR0 and MTR1 in
++   place, never injecting a CRC or a missing voice into the input.
++   ma5_unpack652.h comes from hps.c, the MA1 legacy FM voice reader. */
++#include "ma5_unpack652.h"
+ #ifndef MA5_HPS635_H
+ #define MA5_HPS635_H
+ 
+ typedef struct {
+   const uint8_t *seq;
+   size_t n, start, stop;
+-  unsigned tick, count;
++  unsigned tick, count, legacy;
+   uint8_t voice[16][82], bank[16], program[16];
+ } ma5_hps635;
+ 
+-static int hps635_read(ma5_hps635 *h, const uint8_t *b, size_t bytes) {
+-  if (bytes < 10 || memcmp(b, "MMMD", 4) || be32(b+4) != bytes-8)
++static int hps635_read(ma5_hps635 *h, const uint8_t *b, size_t bytes, int missing_crc) {
++  if (bytes < 10 || memcmp(b, "MMMD", 4) || be32(b+4)>bytes-8)
+     return 0;
++  size_t end=(size_t)be32(b+4)+8;
++  /* Some MTR0 files append the two-byte CRC residue after the MMMD.
++     It is outside the declared payload and must never be read as a chunk. */
++  int suffix=end!=bytes;
++  if (suffix && (missing_crc || bytes-end!=2 || b[end]!=0x1d || b[end+1]!=0x0f))
++    return 0;
++  if (end<10) return 0;
++  if (!missing_crc) end-=2;
+   memset(h, 0, sizeof *h);
+   h->stop = SIZE_MAX;
+   const uint8_t *tr = NULL;
+   size_t track_size = 0;
+-  for (size_t i=8; i<bytes-2;) {
+-    if (bytes-2-i < 8)
++  for (size_t i=8; i<end;) {
++    if (end-i < 8)
+       return 0;
+     size_t len = be32(b+i+4);
+-    if (len > bytes-2-i-8)
++    if (len > end-i-8)
+       return 0;
+     if (!memcmp(b+i, "MTR", 3)) {
+-      if (b[i+3]!=1 || tr || len < 6)
+-        return 0;
++      if (b[i+3]>1 || tr || len < 6) return 0;
++      h->legacy=b[i+3]==0;
++      if (!h->legacy && (suffix || missing_crc)) return 0;
+       tr=b+i+8;
+       track_size=len;
+     } else if (memcmp(b+i,"CNTI",4) && memcmp(b+i,"OPDA",4))
+       return 0;
+     i+=len+8;
+   }
+-  if (!tr || tr[0] || tr[1] || (tr[2]!=2 && tr[2]!=3) || tr[2]!=tr[3])
+-    return 0;
+-  h->tick=tr[2]==3 ? 5u : 4u;
++  if (!tr || tr[0] || tr[1] || tr[2]!=tr[3]) return 0;
++  if (h->legacy) {
++    if (tr[2]!=2 && tr[2]!=16 && tr[2]!=18) return 0;
++    h->tick=tr[2]==2 ? 4u : tr[2]==16 ? 10u : 40u;
++  } else {
++    if (tr[2]!=2 && tr[2]!=3) return 0;
++    h->tick=tr[2]==3 ? 5u : 4u;
++  }
+   int setup=0, cue=0;
+   for (size_t i=6; i<track_size;) {
+     if (track_size-i<8)
+@@ -57,17 +72,26 @@
+           return 0;
+         size_t n=p[j+2];
+         const uint8_t *v=p+j+3;
+-        if ((n!=18 && n!=28) || n>len-j-3 || v[0]!=67 || v[1]!=3 ||
+-            v[2]>15 || v[n-1]!=247 || h->count>=16)
+-          return 0;
++        if (n<5 || n>len-j-3 || v[0]!=67 || v[n-1]!=247) return 0;
++        if (h->legacy) {
++          if (v[1]!=2) return 0;
++          if (n==5 && v[2]==128) {
++            j+=n+3;
++            continue;
++          }
++          if (n!=19 || v[2]>7) return 0;
++        } else if ((n!=18 && n!=28) || v[1]!=3 || v[2]>15) return 0;
++        if (h->count>=16) return 0;
+         unsigned id=h->count++;
+         h->bank[id]=v[3];
+-        h->program[id]=v[4];
++        h->program[id]=h->legacy ? v[4]&127 : v[4];
+         uint8_t *patch=h->voice[id]+1;
+-        if (ma2_unpack_vma(patch,v+5,n-6))
+-          return 0;
+-        patch[0]=16;
+-        patch[2]=v[6]&3;
++        if (h->legacy) unpack_legacy(patch,v+5);
++        else {
++          if (ma2_unpack_vma(patch,v+5,n-6)) return 0;
++          patch[0]=16;
++          patch[2]=v[6]&3;
++        }
+         j+=n+3;
+       }
+     } else if (!memcmp(tr+i,"Mtsq",4)) {
+@@ -95,7 +119,7 @@
+   static const uint8_t expression[16]={0,0,31,39,47,55,63,71,79,87,95,103,111,119,127,127};
+   static const uint8_t modulation[16]={0,0,8,16,24,32,40,48,56,64,72,80,96,112,127,0};
+   size_t i=0;
+-  uint32_t ms=0, origin=0;
++  uint32_t ms=0, origin=0, gate_end=0;
+   int seen=0, finished=0, octave[4]={0};
+   uint8_t bank_id[4]={0}, selected[4]={0};
+   unsigned direct[4]={0}, ordinary=0, extended=0;
+@@ -104,7 +128,10 @@
+   a.setup=h->count;
+   if (p) {
+     p->numbered_hps=1;
+-    p->master=127;
++    /* Smw5 0xc53fb routes MTR0 FM through the master gain at 76.
++       MTR1 retains its own gain and pre-roll behavior. */
++    p->master=h->legacy ? 76 : 127;
++    if (h->legacy) p->mobile_gain=1;
+     for (unsigned j=0;j<4;j++) {
+       channel *c=p->ch+j;
+       /* Overlapping notes on one HPS channel retune the held voice. */
+@@ -122,6 +149,7 @@
+   while (i<h->n) {
+     if (i==h->start) {
+       origin=ms;
++      if (p && h->legacy && origin) latch_initial_levels(p);
+       seen=1;
+     }
+     if (i==h->stop || (h->n-i>=4 && !be32(h->seq+i))) {
+@@ -140,6 +168,13 @@
+       if (i>=h->n) return 0;
+       if (h->seq[i]==0) {
+         i++;
++        continue;
++      }
++      if (h->legacy) {
++        const uint8_t *x=h->seq+i;
++        if (h->n-i<8 || memcmp(x,"\xf0\x06\x43\x01\x80\x31",6) || x[7]!=247)
++          return 0;
++        i+=8;
+         continue;
+       }
+       /* MA5 43 03 90. C holds key-on, block, and the upper F-number.
+@@ -207,6 +242,10 @@
+       e.a=(uint8_t)(key<0 ? 0 : key>127 ? 127 : key);
+       e.b=127;
+       e.gate=(uint32_t)gate*h->tick;
++      if (h->legacy) {
++        if (e.gate>3600000-ms) return 0;
++        if (ms+e.gate>gate_end) gate_end=ms+e.gate;
++      }
+       ++a.notes;
+       a.channels|=1u<<j;
+     } else {
+@@ -263,12 +302,14 @@
+       }
+     }
+     if (p && event(p,&e)) return 0;
+-    if (p && !seen) {
++    if (p && !h->legacy && !seen) {
+       channel *c=p->ch+e.channel;
+       c->gain_pos=c->gain_target;
+       memcpy(c->pan_pos,c->pan_target,sizeof c->pan_target);
+     }
+   }
++  /* MTR0 end-of-sequence may be at zero while a note is still on. */
++  if (h->legacy && gate_end>ms) ms=gate_end;
+   if (!seen || !finished || origin>=ms || !a.notes) return 0;
+   a.ms=ms-origin;
+   a.end=1;

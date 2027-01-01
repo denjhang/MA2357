@@ -1,0 +1,53 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -129,7 +129,7 @@
+ 
+ /* Preload only the delay, never the controls or instrument state of a
+    future event. MspI points to the delay before the first visible event. */
+-static int multi662_next(const ma5_hps635 *h,multi662_cursor *c) {
++static int multi662_next(const ma5_hps635 *h,multi662_cursor *c,channel *base) {
+   size_t i=c->i;
+   if (i==h->start) c->seen=1;
+   if (i==h->stop || (h->n-i>=4 && !be32(h->seq+i))) {
+@@ -139,6 +139,15 @@
+   int dt=hps635_var(h,&c->i);
+   if (dt<0 || c->i>=h->n) return 0;
+   if (c->seen)c->ms+=(uint32_t)dt*h->tick;
++  /* Only levels written before a pre-roll delay have settled. The
++     last same-tick group still ramps from the preceding levels. */
++  else if (dt && base && h->tick>4) {
++    for (unsigned j=0;j<4;j++) {
++      channel *q=base+j;
++      q->gain_pos=q->gain_target;
++      memcpy(q->pan_pos,q->pan_target,sizeof q->pan_target);
++    }
++  }
+   return c->ms<=3600000;
+ }
+ 
+@@ -175,7 +184,7 @@
+     cur[t].serial=t;
+     memset(cur[t].selected,1,sizeof cur[t].selected);
+     if (!(m->mask&(1u<<t))) cur[t].done=1;
+-    else if (!multi662_next(m->track+t,cur+t)) return 0;
++    else if (!multi662_next(m->track+t,cur+t,NULL)) return 0;
+   }
+   for (;;) {
+     int t=-1;
+@@ -360,14 +369,14 @@
+           channel *q=p->ch+ch;
+           if (c->events==1 && e.a==7)q->gain_pos=q->gain_target=ma5_gain_index(e.b);
+           if (event(p,&e))return 0;
+-          if (!c->seen) {
++          if (!c->seen && h->tick==4) {
+             q->gain_pos=q->gain_target;
+             memcpy(q->pan_pos,q->pan_target,sizeof q->pan_target);
+           }
+         }
+       }
+     }
+-    if (c->i>h->stop || !multi662_next(h,c))return 0;
++    if (c->i>h->stop || !multi662_next(h,c,p ? p->ch+4*t : NULL))return 0;
+   }
+   for (unsigned t=0;t<4;t++) {
+     if (measure)measure[t]=cur[t].ms;

@@ -1,0 +1,131 @@
+--- a/ma5_atr.c
++++ b/ma5_atr.c
+@@ -112,7 +112,7 @@
+ /* A bounded ATR00 body already separated by the HPS directory parser.
+    Standalone ma5_atr_score keeps rejecting MTR files. */
+ int ma5_atr_body685(const uint8_t *body, size_t size, ma_score_info *info,
+-                    ma_emit emit, void *ctx) {
++                    ma_emit emit, void *ctx, uint32_t *cue_ms) {
+   if (!body || size<6 || !info) return -19;
+   /* The mixed route has no setup decoder for ATR and no ambiguous
+      duplicate-ID handling. Keep these inputs outside this branch. */
+@@ -149,6 +149,7 @@
+   player *seq=calloc(1,sizeof *seq);
+   if (!seq) return -19;
+   int rc=emit_atr((span){body,size},seq,info,emit,ctx);
++  if (!rc && cue_ms) *cue_ms=seq->start;
+   dispose(seq);
+   return rc;
+ }
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -155,7 +155,7 @@
+   return (a-127)*128+(h->seq[(*i)++]&127);
+ }
+ 
+-int ma5_atr_body685(const uint8_t *,size_t,ma_score_info *,ma_emit,void *);
++int ma5_atr_body685(const uint8_t *,size_t,ma_score_info *,ma_emit,void *,uint32_t *);
+ 
+ typedef struct {
+   ma_event *events;
+@@ -450,7 +450,7 @@
+   if (h->legacy || h->tick!=4)return 0;
+   ma_score_info atr={0};
+   atr685_queue audio={0};
+-  int ok=!ma5_atr_body685(h->atr,h->atr_size,&atr,atr685_collect,&audio) &&
++  int ok=!ma5_atr_body685(h->atr,h->atr_size,&atr,atr685_collect,&audio,NULL) &&
+          atr.stream && atr.stream<=32 && atr.notes && atr.events<=1000000 &&
+          hps685_score(h,info,p,&audio) && info->ms==atr.ms &&
+          info->events<=1000000-atr.events &&
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -121,7 +121,7 @@
+ 
+ typedef struct {
+   size_t i;
+-  uint32_t ms;
++  uint32_t ms,ticks,cue;
+   unsigned seen,done,events,serial,direct[4],until[4];
+   int octave[4];
+   uint8_t bank[4],selected[4],missing[4];
+@@ -131,13 +131,20 @@
+    future event. MspI points to the delay before the first visible event. */
+ static int multi662_next(const ma5_hps635 *h,multi662_cursor *c,channel *base) {
+   size_t i=c->i;
+-  if (i==h->start) c->seen=1;
++  /* Smw5 0x100726bb saves the elapsed ticks before decoding
++     the delta at st:. The visible timeline still begins at zero. */
++  if (i==h->start) {
++    c->seen=1;
++    c->cue=c->ticks;
++  }
+   if (i==h->stop || (h->n-i>=4 && !be32(h->seq+i))) {
+     c->done=1;
+     return c->seen!=0;
+   }
+   int dt=hps635_var(h,&c->i);
+   if (dt<0 || c->i>=h->n) return 0;
++  c->ticks+=(uint32_t)dt;
++  if (c->ticks>=0x200000u) return 0;  /* Smw5 0x1007276a */
+   if (c->seen)c->ms+=(uint32_t)dt*h->tick;
+   /* Only levels written before a pre-roll delay have settled. The
+      last same-tick group still ramps from the preceding levels. */
+@@ -151,8 +158,12 @@
+   return c->ms<=3600000;
+ }
+ 
++typedef struct {
++  uint32_t end[4],cue_ms;
++} multi888_measure;
++
+ static int multi737_merge(const ma5_multi662 *m,ma_score_info *info,player *p,
+-                          atr685_queue *audio, uint32_t *measure,
++                          atr685_queue *audio, multi888_measure *measure,
+                           const uint32_t *limit) {
+   static const uint8_t expression[16]={0,0,31,39,47,55,63,71,79,87,95,103,111,119,127,127};
+   static const uint8_t modulation[16]={0,0,8,16,24,32,40,48,56,64,72,80,96,112,127,0};
+@@ -383,8 +394,12 @@
+     }
+     if (c->i>h->stop || !multi662_next(h,c,p ? p->ch+4*t : NULL))return 0;
+   }
++  /* Smw5 0x10072b39 compares every active numbered part against
++     the same cue. Track 1 is required and the clocks already agree. */
++  if (measure) measure->cue_ms=cur[0].cue*setup->tick;
+   for (unsigned t=0;t<4;t++) {
+-    if (measure)measure[t]=cur[t].ms;
++    if ((m->mask&(1u<<t)) && cur[t].cue!=cur[0].cue) return 0;
++    if (measure) measure->end[t]=cur[t].ms;
+     if (cur[t].ms>a.ms)a.ms=cur[t].ms;
+   }
+   if (!a.ms || !a.notes)return 0;
+@@ -396,13 +411,17 @@
+ static int multi662_score(const ma5_multi662 *m,ma_score_info *info,player *p) {
+   /* 72690 mode 2 measures up to sp: or four zero bytes. Measure
+      without dispatching audio. The original still validates the tail. */
+-  uint32_t end[4]={0};
++  multi888_measure timing={0};
+   ma_score_info measured={0};
+-  if (!multi737_merge(m,&measured,NULL,NULL,end,NULL))return 0;
+-  if (!m->audio)return multi737_merge(m,info,p,NULL,NULL,end);
++  if (!multi737_merge(m,&measured,NULL,NULL,&timing,NULL))return 0;
++  if (!m->audio)return multi737_merge(m,info,p,NULL,NULL,timing.end);
+   ma_score_info atr={0};
+   atr685_queue audio={0};
+-  int ok=!ma5_atr_body685(m->audio,m->audio_size,&atr,atr685_collect,&audio) &&
++  /* With ATR00 present its start becomes the comparison value
++     at 0x10072af4. Its parser reports elapsed milliseconds. */
++  uint32_t audio_cue=0;
++  int ok=!ma5_atr_body685(m->audio,m->audio_size,&atr,atr685_collect,&audio,&audio_cue) &&
++         audio_cue==timing.cue_ms &&
+          atr.stream && atr.stream<=32 && atr.notes && atr.events<=1000000;
+   if (ok && p) {
+     /* The 16 melodic channels include channel 9. Route ATR controls
+@@ -413,7 +432,7 @@
+     memset(p->stream_pan,128,sizeof p->stream_pan);
+     for (size_t i=0;i<audio.count;i++) audio.events[i].channel=16;
+   }
+-  ok=ok && multi737_merge(m,info,p,&audio,NULL,end) && atr.ms<=info->ms &&
++  ok=ok && multi737_merge(m,info,p,&audio,NULL,timing.end) && atr.ms<=info->ms &&
+      info->events<=1000000-atr.events &&
+      (!p || (atr685_until(&audio,p,info->ms) && audio.next==audio.count));
+   if (ok) {

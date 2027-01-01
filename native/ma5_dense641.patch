@@ -1,0 +1,78 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -97,7 +97,7 @@
+       unknown, filters, peak, clipped;
+   uint64_t frame, first, limit;
+   unsigned mobile_gain, cue_offset, cue_stop, stream_tail, fifo_tick;
+-  int reference_mode, extra_pages;
++  int reference_mode, extra_pages, dense_kit;
+   ma5_event_delay *delays;
+   unsigned event_index, gate_delay, latch_delay;
+ #ifdef MA5_TRACE_BUSES
+@@ -563,7 +563,10 @@
+     /* CNTI content type selects the extra FIFO pages (FM 0x110, WT 0x170).
+        SysEx 07 alone does not determine the slot count. */
+     if (n >= 2 && !memcmp(data + i, "CNTI", 4))
++      {
+       p->extra_pages = ma5_extra_pages(data[i + 9]);
++      p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;
++    }
+     if (!memcmp(data + i, "MTR", 3)) {
+       const uint8_t *body = data + i + 8;
+       if (n >= 4 && body[2] == body[3]) {
+@@ -1704,6 +1707,7 @@
+   controls(p, j);
+   return 1;
+ }
++#include "ma5_dense641.h"
+ static int event(void *ctx, const ma_event *e) {
+   player *p = ctx;
+   uint64_t target = event_frame(p, e->ms);
+@@ -1712,6 +1716,22 @@
+     p->gate_delay = d.off;
+     p->latch_delay = d.latch;
+     target += 48ull * d.on;
++
++    /* A legacy drum cut is a standalone four-byte key-off. The following
++       start consumes the oldest free FM slot, including the liberated one. */
++    if (p->dense_kit && (e->status >> 4) >= 8 && (e->status >> 4) <= 9 && drum_group(e->a)) {
++      uint64_t cut=target-48ull*d.latch;
++      if (run(p,cut)) return 1;
++      for (int j=0;j<32;j++) {
++        slot *s=p->slots+j;
++        if (p->issued[j] && s->channel==e->channel && s->off>cut &&
++            drum_group(s->note)==drum_group(e->a)) {
++            s->off=cut;
++            release(p,j);
++        }
++      }
++    }
++
+     if (!p->cue_stop && target > p->limit)
+       target = p->limit;
+   }
+@@ -2112,9 +2132,13 @@
+     for (unsigned i = 0; i < 32; i++)
+       if (p.clips[i + 1].pcm)
+         clips |= UINT32_C(1) << i;
+-    p.delays = ma5_score_delays(data, size, info.events, limit, clips,
++    if (p.dense_kit && !p.cue_stop && !clips && !first)
++      p.delays=dense_delays(data,size,info.events,limit);
++    p.dense_kit = p.delays!=NULL;
++    if (p.dense_kit) p.extra_pages |= MA5_EXTRA_FM;
++    else p.delays = ma5_score_delays(data, size, info.events, limit, clips,
+                                 p.extra_pages, (uint32_t)first);
+-    if (p.cue_stop && p.delays)
++    if ((p.cue_stop || p.dense_kit) && p.delays)
+       p.limit += 48ull * p.delays[info.events - 1].on;
+   }
+   if (p.out)
+@@ -2148,7 +2172,7 @@
+   /* A final speech script can outlive the score (K-profile probe).
+      Preserve explicit stop markers. Service the last mute block too. */
+   uint64_t score_end = event_frame(&p, info.ms);
+-  if (p.cue_stop && p.delays)
++  if ((p.cue_stop || p.dense_kit) && p.delays)
+     score_end += 48ull * p.delays[info.events - 1].on;
+   if (!rc && p.hv_enabled && p.hv_due && p.frame == score_end &&
+       p.limit == score_end) {

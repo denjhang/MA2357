@@ -1,0 +1,46 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -67,6 +67,7 @@
+   unsigned wt_scale, stream_scale, bus_gain;
+   uint8_t *input;
+   unsigned started, numbered_hps;
++  uint16_t mobile_modes;
+   unsigned hps_direct[16]; /* 1 + (block << 16 | fnum), zero for ordinary keys */
+   ma57_waves waves;
+   ma5_filter_tables table5;
+@@ -2160,6 +2161,10 @@
+     return e->status == 240 ? exclusive(p, e) : 0;
+   case 8:
+   case 9:
++    /* Smw5 75d7d/75d96 and 76397/763e1 lock all mode selections
++       on the first note, including a note encountered during seek. */
++    if (p->mobile_gain && !p->numbered_hps)
++      p->mobile_modes = UINT16_MAX;
+     /* During a Pro05 seek, retain setup and controller events but do
+        not carry a pre-cue voice or its pending key-off into playback. */
+     if (p->reference_mode && p->frame < p->first)
+@@ -2269,7 +2274,24 @@
+       if (!c->rpn1 && !c->rpn2)
+         c->bend_range = clamp(e->b, 24);
+       break;
++    case 127:
++      /* 75fa4 and 766f8 latch the channel for every CC127 value.
++         Playback emits command 0x1e without clearing an earlier mono. */
++      if (p->mobile_gain && !p->numbered_hps && ch < 16)
++        p->mobile_modes |= (uint16_t)(1u << ch);
++      else
++        p->unknown++;
++      return 0;
+     case 126:
++      if (p->mobile_gain && !p->numbered_hps && ch < 16) {
++        /* Only a valid CC126=1 can claim an unlocked channel. */
++        uint16_t bit = (uint16_t)(1u << ch);
++        if (e->b == 1 && !(p->mobile_modes & bit)) {
++          p->mobile_modes |= bit;
++          c->mono = 1;
++        }
++        return 0;
++      }
+       if (p->model != 5) {
+         p->unknown++;
+         return 0;

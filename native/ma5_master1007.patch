@@ -1,0 +1,43 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -257,7 +257,8 @@
+                                   uint32_t clips, int extended,
+                                   uint32_t origin, int mobile,
+                                   int (*plan)(ma5_fifo_command *, size_t)) {
+-  if (!events || events > 1000000 || !end)
++  const size_t max_events = 1000000;
++  if (!events || events > max_events || !end)
+     return NULL;
+   size_t cap = 2 * (size_t)events;
+   collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)),
+@@ -270,7 +271,18 @@
+       c.index != events)
+     goto done;
+   qsort(c.ops, c.count, sizeof(write_op), compare_op);
+-  cmd = calloc(2 * c.count + 16, sizeof(*cmd));
++  /* Each master change emits sixteen volume writes. Reserve the
++     fourteen beyond the usual two per operation. Keep the existing
++     upper bound of two operations and four commands per input event
++     at the maximum score size. */
++  size_t commands = 2 * c.count;
++  if (c.pro)
++    for (size_t i = 0; i < c.count && c.ops[i].ms < end; i++)
++      if (c.ops[i].kind == LEVELS)
++        commands += 14;
++  if (commands > 4 * max_events)
++    goto done;
++  cmd = calloc(commands + 16, sizeof(*cmd));
+   if (!cmd)
+     goto done;
+   size_t count = 0;
+@@ -302,7 +314,9 @@
+         writes = count == first && !(mobile && clips && ms == origin);
+         break;
+       case LEVELS:
+-        if (count)
++        /* Pro SysEx 07 updates 0xc0..0xcf during playback too.
++           A refill may split the sequence between channels. */
++        if (count && !c.pro)
+           goto done;
+         writes = 16;
+         break;

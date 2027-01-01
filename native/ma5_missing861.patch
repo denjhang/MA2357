@@ -1,0 +1,98 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -106,7 +106,7 @@
+         if (h->count>=16) return 0;
+         unsigned id=h->count++;
+         h->bank[id]=v[3];
+-        h->program[id]=h->legacy ? v[4]&127 : v[4];
++        h->program[id]=v[4]&127; /* M5_EmuSmw5 100d5ae1 */
+         uint8_t *patch=h->voice[id]+1;
+         if (h->legacy) unpack_legacy(patch,v+5);
+         else {
+@@ -177,7 +177,7 @@
+   size_t i=0;
+   uint32_t ms=0, origin=0, gate_end=0;
+   int seen=0, finished=0, final_nop=0, octave[4]={0};
+-  uint8_t bank_id[4]={0}, selected[4]={0}, program_seen[4]={0};
++  uint8_t bank_id[4]={0}, selected[4]={0}, program_seen[4]={0}, missing[4]={0};
+   unsigned direct[4]={0}, latch[4]={0}, extended=0;
+   uint32_t until[4]={0};
+   ma_score_info a={0};
+@@ -289,6 +289,7 @@
+       direct[j]=word;
+       if ((word&8192u) && !selected[j]) return 0;
+       if ((word&8192u) && !(prev&8192u)) {
++        if (p && missing[j]) ++p->fallback;
+         ++a.notes;
+         a.channels|=1u<<j;
+       }
+@@ -323,6 +324,7 @@
+       unsigned j=op>>6;
+       if ((!selected[j] && (h->legacy || program_seen[j])) ||
+           ((direct[j]&8192u) && !until[j])) return 0;
++      if (p && missing[j]) ++p->fallback;
+       if (extended & (1u<<j)) {
+         if (p) p->hps_direct[j]=0;
+         direct[j]=0;
+@@ -360,9 +362,10 @@
+         unsigned x=0;
+         while (x<h->count && (h->bank[x]!=bank_id[j] || h->program[x]!=val))
+           ++x;
+-        /* An explicit 0/0 without a definition selects MA5 preset 0.
+-           Do not substitute the first user patch on that bank. */
+-        int factory=x==h->count && val==0 && bank_id[j]==0;
++        /* Smw5 100d69c0 selects preset 0 on a numbered HPS miss.
++           Only an explicit selection may enable a direct key-on. */
++        int factory=x==h->count && (!h->legacy || (!val && !bank_id[j]));
++        missing[j]=(uint8_t)(factory && (val || bank_id[j]));
+         selected[j]=(uint8_t)(x<h->count || factory);
+         if (p && selected[j]) {
+           channel *c=p->ch+j;
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -21,7 +21,7 @@
+     if (v[2]>15 || h->count>=16) return 0;
+     unsigned id=h->count++;
+     h->bank[id]=v[3];
+-    h->program[id]=v[4];
++    h->program[id]=v[4]&127; /* M5_EmuSmw5 100d5ae1 */
+     uint8_t *patch=h->voice[id]+1;
+     if (ma2_unpack_vma(patch,v+5,len-6)) return 0;
+     patch[0]=16;
+@@ -110,7 +110,7 @@
+   uint32_t ms;
+   unsigned seen,done,events,serial,direct[4],until[4];
+   int octave[4];
+-  uint8_t bank[4],selected[4];
++  uint8_t bank[4],selected[4],missing[4];
+ } multi662_cursor;
+ 
+ /* Preload only the delay, never the controls or instrument state of a
+@@ -253,6 +253,7 @@
+              so that the next ordinary note clears hps_direct. */
+           c->direct[j]=word ? word : 0x10000u;
+           if ((word&8192u) && !(prev&8192u)) {
++            if (p && c->missing[j]) ++p->fallback;
+             a.notes++;
+             a.channels|=1u<<ch;
+           }
+@@ -287,6 +288,7 @@
+         unsigned j=op>>6,ch=4u*(unsigned)t+j;
+         if (!c->selected[j] ||
+             (!m->audio && (c->direct[j]&8192u) && !c->until[j])) return 0;
++        if (p && c->missing[j]) ++p->fallback;
+         /* A direct pitch write within a timed note keeps its deadline.
+            A new ordinary note may take the slot before that deadline. */
+         c->until[j]=e.ms+(uint32_t)gate*h->tick;
+@@ -318,7 +320,10 @@
+       else if (ctl==48) {
+         unsigned x=0;
+         while (x<setup->count && (setup->bank[x]!=c->bank[j] || setup->program[x]!=val)) x++;
+-        int factory=x==setup->count && !val && !c->bank[j];
++        /* Smw5 100d69f4 selects preset 0, retaining the pending
++           bank for later program changes on this track and channel. */
++        int factory=x==setup->count;
++        c->missing[j]=(uint8_t)(factory && (val || c->bank[j]));
+         c->selected[j]=(uint8_t)(x<setup->count || factory);
+         if (p && c->selected[j]) {
+           channel *q=p->ch+ch;

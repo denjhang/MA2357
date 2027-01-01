@@ -1,0 +1,45 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -634,7 +634,8 @@
+          Keep the 0033 custom-kit timing and WT limits independent. */
+       if (p->mobile_gain && data[i + 8] == 1 && data[i + 9] == 0x33)
+         p->extra_pages |= MA5_EXTRA_FM;
+-      p->mobile_fifo = p->mobile_gain && !data[i + 8] && data[i + 9] == 0x32;
++      p->mobile_fifo = p->mobile_gain && !data[i + 8] &&
++                       (data[i + 9] == 0x32 || data[i + 9] == 0x33);
+       p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;
+     }
+     /* Standalone ATR00 uses its duration unit for timer selection.
+@@ -2301,7 +2302,7 @@
+   le(fp, frames * 4, 4);
+ }
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+-                                   uint32_t events, uint64_t end);
++                                   uint32_t events, uint64_t end, int extended);
+ 
+ /* Called after ma5_prepare_score validated the single track and
+    expanded format 1. Select the MTR05 control path for either encoding. */
+@@ -2658,7 +2659,7 @@
+        the MTR05 end marker, even with no cue window. */
+     p.mobile_fifo = p.mobile_fifo && !p.delays && !p.cue_stop && !first && !clips;
+     if (p.mobile_fifo)
+-      p.delays = ma5_mobile_delays(data, size, info.events, limit);
++      p.delays = ma5_mobile_delays(data, size, info.events, limit, p.extra_pages);
+     if ((p.cue_stop || p.dense_kit || p.mobile_fifo) && p.delays)
+       p.limit += 48ull * p.delays[info.events - 1].on;
+   }
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -334,6 +334,9 @@
+ }
+ 
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+-                                   uint32_t events, uint64_t end) {
+-  return project_delays(data, size, events, end, 0, 0, 0, 1);
+-}
++                                   uint32_t events, uint64_t end, int extended) {
++  /* Smw5 cb366 selects 32 FM slots on 0033, 16 on 0032. A gate
++     on the second page still writes four FIFO bytes. Dropping it
++     changes the packet boundaries and the subsequent refill IRQs. */
++  return project_delays(data, size, events, end, 0, extended, 0, 1);
++}

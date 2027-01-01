@@ -1,0 +1,113 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -175,9 +175,9 @@
+   static const uint8_t modulation[16]={0,0,8,16,24,32,40,48,56,64,72,80,96,112,127,0};
+   size_t i=0;
+   uint32_t ms=0, origin=0, gate_end=0;
+-  int seen=0, finished=0, octave[4]={0};
++  int seen=0, finished=0, final_nop=0, octave[4]={0};
+   uint8_t bank_id[4]={0}, selected[4]={0}, program_seen[4]={0};
+-  unsigned direct[4]={0}, ordinary=0, extended=0;
++  unsigned direct[4]={0}, latch[4]={0}, extended=0;
+   uint32_t until[4]={0};
+   ma_score_info a={0};
+   a.format=2;
+@@ -222,11 +222,13 @@
+     if (ms>3600000)
+       return 0;
+     uint8_t op=h->seq[i++];
++    final_nop=0;
+     ma_event e={.ms=seen ? ms-origin : 0};
+     if (audio && p && seen && !atr685_until(audio,p,e.ms))return 0;
+     if (op==255) {
+       if (i>=h->n) return 0;
+       if (h->seq[i]==0) {
++        final_nop=1;
+         i++;
+         continue;
+       }
+@@ -252,33 +254,38 @@
+           ((q[5]&252)!=176 && (q[5]&252)!=192) || q[7]!=247)
+         return 0;
+       unsigned j=q[5]&3;
+-      if (ordinary & (1u<<j)) {
+-        /* A completed regular gate can precede direct pitch on the same
+-           channel. A still-active regular gate is not an implicit C write. */
+-        if (until[j]>e.ms) return 0;
+-        ordinary&=~(1u<<j);
+-      }
++      /* Use the same 0x43 03 90 high/low latches as numbered multi-track
++         scores. A pitch change inside a regular gate keeps its deadline. */
++      unsigned prev=direct[j], high=(q[5]&252)==192;
++      if (high && q[6]>=64) return 0;
++      unsigned word=high ? (latch[j]&255u)|((unsigned)q[6]<<8)
++                         : (latch[j]&0xff00u)|q[6];
++      i+=8;
++      if (h->n-i>=10 && i!=h->stop &&
++          !memcmp(h->seq+i,"\x00\xff\xf0\x06\x43\x03\x90",7) &&
++          h->seq[i+7]==(high ? 176 : 192)+j && h->seq[i+9]==247) {
++        unsigned v=h->seq[i+8];
++        if (!high && v>=64) return 0;
++        word=high ? (word&0xff00u)|v : (word&255u)|(v<<8);
++        i+=10;
++      } else if (!high && !prev &&
++                 (!selected[j] || !until[j] || until[j]>e.ms || !word)) {
++        return 0;
++      }
++      if (until[j]>e.ms) {
++        if (!(word&8192u)) {
++          if (!high) return 0;
++          until[j]=0;
++        }
++        prev|=8192u;
++      } else if (until[j]) {
++        prev&=~8192u;
++        until[j]=0;
++      }
++      if (!word && !prev && !high) return 0;
+       extended|=1u<<j;
+-      unsigned prev=direct[j];
+-      int high=(q[5]&252)==192;
+-      /* A separate C write can clear the entire upper word on
+-         key-off. Keep the latched low byte and apply the new block
+-         and upper F-number to the release, as for a paired B+C. */
+-      if (high && (!(prev&8192u) || (q[6] && q[6]!=((prev>>8)&31u))))
+-        return 0;
+-      unsigned word=high ? ((prev&255u)|((unsigned)q[6]<<8))
+-                         : (prev&0xff00u)|q[6];
+-      i+=8;
+-      if (!high && h->n-i>=10 && i!=h->stop &&
+-          !memcmp(h->seq+i,"\x00\xff\xf0\x06\x43\x03\x90",7) &&
+-          h->seq[i+7]==192+j && h->seq[i+9]==247) {
+-        if (h->seq[i+8]>=64) return 0;
+-        word=(word&255u)|((unsigned)h->seq[i+8]<<8);
+-        i+=10;
+-      } else if (!prev)
+-        return 0;
++      latch[j]=word;
+       direct[j]=word;
+-      if (!(word&8192u) && !prev) return 0;
+       if ((word&8192u) && !selected[j]) return 0;
+       if ((word&8192u) && !(prev&8192u)) {
+         ++a.notes;
+@@ -313,9 +320,8 @@
+       if (gate<0) return 0;
+       if (!seen || !gate) continue;
+       unsigned j=op>>6;
+-      ordinary|=1u<<j;
+       if ((!selected[j] && (h->legacy || program_seen[j])) ||
+-          (direct[j]&8192u)) return 0;
++          ((direct[j]&8192u) && !until[j])) return 0;
+       if (extended & (1u<<j)) {
+         if (p) p->hps_direct[j]=0;
+         direct[j]=0;
+@@ -405,5 +411,9 @@
+      boundary. Incomplete operands and explicit unresolved stops still fail. */
+   if (h->legacy && h->missing_crc && h->stop==SIZE_MAX && i==h->n)
+     finished=1;
++  /* MTR01 can stop immediately after a complete FF 00 at the exact
++     end of Mtsq. Preserve explicit cue bounds and partial event errors. */
++  if (!h->legacy && h->stop==SIZE_MAX && i==h->n && final_nop)
++    finished=1;
+   if (h->legacy && gate_end>ms) ms=gate_end;
+   if (!seen || !finished || origin>=ms || !a.notes) return 0;

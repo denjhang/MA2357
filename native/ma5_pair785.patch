@@ -1,0 +1,22 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -62,13 +62,16 @@
+       continue;
+     }
+     if (!memcmp(tag,"ATR\0",4)) {
+-      if (m->mask!=15 || m->audio || n<6 || tr[0] || tr[1] || tr[2]!=16 ||
+-          tr[3] || tr[4]!=2 || tr[5]!=2)return 0;
++      /* ATR00 is a separate audio bus. Numbered voices keep their
++         absolute MTR slots even when a middle part is absent. The
++         same audio_parts_read decoder handles 4 kHz and 8 kHz. */
++      if (m->mask<=1 || m->audio || n<6 || tr[0] || tr[1] ||
++          (tr[2]!=16 && tr[2]!=17) || tr[3] || tr[4]!=2 || tr[5]!=2)return 0;
+       m->audio=tr;
+       m->audio_size=n;
+       continue;
+     }
+-    if (memcmp(tag,"MTR",3) || !tag[3] || tag[3]>4 || n<6 ||
++    if (m->audio || memcmp(tag,"MTR",3) || !tag[3] || tag[3]>4 || n<6 ||
+         tr[0] || tr[1] || tr[2]!=2 || tr[3]!=2) return 0;
+     unsigned k=tag[3]-1;
+     if (m->mask>=(1u<<k) || (!m->mask && k)) return 0;

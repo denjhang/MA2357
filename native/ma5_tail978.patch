@@ -1,0 +1,41 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2451,3 +2451,4 @@
+                                    uint32_t events, uint64_t end, int extended,
+-                                   uint32_t clips);
++                                   uint32_t clips,
++                                   int (*plan)(ma5_fifo_command *, size_t));
+ 
+@@ -2821,3 +2822,6 @@
+     if (p.mobile_fifo)
+-      p.delays = ma5_mobile_delays(data, size, info.events, limit, p.extra_pages, clips);
++      /* A Mobile stream packet can be requested after two equal
++         tails even when the next command has a later deadline. */
++      p.delays = ma5_mobile_delays(data, size, info.events, limit, p.extra_pages,
++                                   clips, clips ? dense_fifo : NULL);
+     if ((p.cue_stop || p.dense_kit || p.mobile_fifo) && p.delays)
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -247,3 +247,3 @@
+   collector c = {.capacity = cap, .ops = calloc(cap, sizeof(write_op)),
+-                 .clips = clips, .origin = origin, .mobile = mobile, .pro = plan != NULL};
++                 .clips = clips, .origin = origin, .mobile = mobile, .pro = plan != NULL && !mobile};
+   ma_score_info info;
+@@ -278,3 +278,5 @@
+       case PROGRAM:
+-        writes = count == first;
++        /* Program selection needs a delay carrier only on a later
++           tick. Mobile sends no 0x1df placeholder at time zero. */
++        writes = count == first && !(mobile && clips && ms == origin);
+         break;
+@@ -417,3 +419,4 @@
+                                    uint32_t events, uint64_t end, int extended,
+-                                   uint32_t clips) {
++                                   uint32_t clips,
++                                   int (*plan)(ma5_fifo_command *, size_t)) {
+   /* Smw5 cb366 selects 32 FM slots on 0033, 16 on 0032. A gate
+@@ -421,3 +424,3 @@
+      changes the packet boundaries and the subsequent refill IRQs. */
+-  return project_delays(data, size, events, end, clips, extended, 0, 1, NULL);
++  return project_delays(data, size, events, end, clips, extended, 0, 1, plan);
+ }

@@ -1,0 +1,11 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -329,7 +329,7 @@
+         c->octave[j]=val>=128 ? 128-(int)val : (int)val;
+       } else {
+         if (ctl>0 && ctl<15) {val=expression[ctl];ctl=59;}
+-        else if (ctl>32 && ctl<47) {val=modulation[ctl&15];ctl=51;}
++        else if (ctl>=32 && ctl<47) {val=modulation[ctl&15];ctl=51;}
+         if (val>=128 || (ctl!=51 && ctl!=55 && ctl!=58 && ctl!=59)) return 0;
+         e.status=176;e.channel=(uint8_t)ch;
+         e.a=ctl==51 ? 1 : ctl-48;

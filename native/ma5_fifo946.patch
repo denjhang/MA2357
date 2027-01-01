@@ -1,0 +1,76 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -15,6 +15,7 @@
+   size_t capacity, count, index;
+   uint32_t clips, origin;
+   int mobile, pro;
++  unsigned mobile_wt;
+   unsigned al; /* reserved channel + 1, zero when absent */
+   uint8_t hats[16];
+   uint8_t rpn[16];
+@@ -168,6 +169,13 @@
+         c->al = 1u + v[5];
+       else if (op.ms < c->origin && v[4] == 13)
+         break;
++      /* Packed 0C writes the FM period at load time, outside port 1. */
++      else if (c->mobile && e->setup && v[4] == 12 && e->length == 2348 &&
++               (v[5] == 15 || v[5] == 23 || v[5] == 31))
++        break;
++      else if (c->mobile && e->setup && v[4] == 7 && e->length == 7 &&
++               v[5] <= 2 && !c->mobile_wt)
++        c->mobile_wt = 8u - v[5];
+       else if (v[4] != 7 && v[4] != 3 && v[4] != 11)
+         return 1;
+     } else if (e->status == 255 && !e->a)
+@@ -184,15 +192,22 @@
+ }
+ 
+ typedef struct {
+-  unsigned channel, key, order;
++  unsigned channel, key, order, hat;
+ } held_key;
+ 
+ /* Only the set of assigned keys matters for byte counts. A gate for a
+    stolen key emits nothing unless it must carry the tick's delay. */
+-static int assign(held_key *pool, unsigned limit, const write_op *op) {
++static int assign(held_key *pool, unsigned limit, const write_op *op, int mobile) {
+   held_key *oldest = pool;
+   for (unsigned i = 0; i < limit; i++) {
+     held_key *v = pool + i;
++    /* Smw5 c986e..c98a0 and cbc00 release the previous WT hat
++       before the retrigger, even across Mobile percussion channels.
++       Its register write is part of the same indivisible operation. */
++    if (mobile && op->kind == NOTE && op->wave && op->hat && v->order && v->hat) {
++      *v = (held_key){op->channel, op->note, op->index + 1, op->hat};
++      return 2;
++    }
+     if (v->order && v->channel == op->channel &&
+         (v->key == op->note || (op->kind == NOTE && op->hat &&
+          (v->key == 42 || v->key == 44 || v->key == 46)))) {
+@@ -207,7 +222,7 @@
+       return 0;
+     oldest->order = 0;
+   } else
+-    *oldest = (held_key){op->channel, op->note, op->index + 1};
++    *oldest = (held_key){op->channel, op->note, op->index + 1, op->hat};
+   return 1;
+ }
+ 
+@@ -285,10 +300,15 @@
+         }
+         /* Smw5 cba9b / cbb47 subtract the AL reservation from
+            both free lists, even before the first filtered key. */
+-        if (!assign(held[op->wave], ma5_slot_count(extended, op->wave) - !!c.al, op))
++        /* Smw5 cb374..cb37f uses 8 WT slots less the stream reservation.
++           A stolen key no longer emits a gate, changing packet boundaries. */
++        unsigned slots = c.mobile && op->wave ? (c.mobile_wt ? c.mobile_wt : 8)
++                         : ma5_slot_count(extended, op->wave) - !!c.al;
++        int assigned = assign(held[op->wave], slots, op, c.mobile);
++        if (!assigned)
+           writes = count == first;
+         if (op->kind == NOTE) {
+-          bytes = 13;
++          bytes = assigned == 2 ? 17 : 13;
+           /* The AL register block at 537 is 30 bytes including its
+              address and delta. Later changes are part of the key-on. */
+           if (op->filter && op->filter != filter) {

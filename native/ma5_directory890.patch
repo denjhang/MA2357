@@ -1,0 +1,128 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2338,4 +2338,65 @@
+ }
+ 
++/* Smw5 100d0120..100d03df returns a chunk's declared length when
++   it fits in the supplied span. Bytes after the first complete MMMD
++   are outside its directory. Narrow the owned buffer, never the index
++   or the archive entry. Trust this recovery only after checking CRC. */
++static int directory890(uint8_t *b,long *size,int rc,int crc) {
++  if (*size<10 || memcmp(b,"MMMD",4)) return 0;
++  size_t n=be32(b+4);
++  if (n<2 || n>(size_t)*size-8) return 0;
++  size_t end=n+6;
++  if (end+2<(size_t)*size && (rc==-16 || rc==-18)) {
++    ma_score_info probe;
++    int valid=0;
++    int result=ma_score_file(b,end+2,&probe,NULL,NULL,&valid);
++    if (!valid || !((!result && probe.format==2) || result==-18)) return 0;
++    *size=(long)(end+2);
++    return 1;
++  }
++  if (!crc || end+2!=(size_t)*size ||
++      (rc!=-18 && rc!=-8 && rc!=-2)) return 0;
++  /* Empty placeholders preceding the real definition have no events.
++     Hide only the empty tag in the private view. Keep offsets and
++     the original (pre-edit) CRC verdict for subsequent callbacks. */
++  for (size_t i=8;i<end;) {
++    if (end-i<8) return 0;
++    size_t len=be32(b+i+4);
++    if (len>end-i-8) return 0;
++    uint8_t *tag=b+i,*tr=tag+8;
++    i+=8+len;
++    if (rc==-18 && !memcmp(tag,"MTR\5",4) && len==20 &&
++        !memcmp(tr,"\2\0\2\2",4) && !memcmp(tr+4,(uint8_t[16]){0},16) &&
++        end-i>=28 && !memcmp(b+i,"MTR\5",4) && be32(b+i+4)>20 &&
++        be32(b+i+4)<=end-i-8 && !memcmp(b+i+8,tr,4)) {
++      memcpy(tag,"null",4);
++      return 1;
++    }
++    if (rc==-8 && !memcmp(tag,"MTR\5",4) && len>=20 && tr[0]==2) {
++      for (size_t j=20;j<len;) {
++        if (len-j<8) return 0;
++        size_t l=be32(tr+j+4);
++        if (l>len-j-8) return 0;
++        if (!memcmp(tr+j,"Mtsq",4)) {
++          if (l!=8 || memcmp(tr+j+8,(uint8_t[8]){0},8) || len-j<25 ||
++              memcmp(tr+j+16,"Mtsq",4) || !be32(tr+j+20) ||
++              be32(tr+j+20)>len-j-24) return 0;
++          memcpy(tr+j,"null",4);
++          return 1;
++        }
++        j+=8+l;
++      }
++    }
++    /* The x86 tag decoder returns 0xff for unknown AtsU. An empty
++       optional setup contributes nothing to the audio bus. */
++    if (rc==-2 && !memcmp(tag,"ATR\0",4) && len>=14 &&
++        !memcmp(tr+6,"AtsU\0\0\0\0",8)) {
++      tr[9]='u';
++      return 1;
++    }
++  }
++  return 0;
++}
++
+ static int render(int argc, char **argv, int check) {
+   unsigned wt = 4, stream = 1, measured = 0;
+@@ -2394,4 +2455,9 @@
+   int crc = 0;
+   int rc = ma5_prepare_score(&data, &size, &info, &crc);
++  if (measured && rc && directory890(data,&size,rc,crc)) {
++    int ignored=0;
++    rc=ma5_prepare_score(&data,&size,&info,&ignored);
++    crc=1; /* directory890 verified the original declared bytes */
++  }
+   tail783 tail = {0};
+   if (measured && crc && rc == -15 && info.format == 2 && info.notes &&
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -39,11 +39,16 @@
+       if (b[i+3]>1 || tr || len < 6) return 0;
+       h->legacy=b[i+3]==0;
+-      if (!h->legacy && (suffix || missing_crc)) return 0;
++      if (!h->legacy && suffix) return 0;
+       tr=b+i+8;
+       track_size=len;
++    } else if (!memcmp(b+i,"ATR\1",4) || !memcmp(b+i,"ATr\0",4)) {
++      /* Only ATR00 is routed. Do not promote another bus or an
++         unknown mixed-case tag to a playable audio track. */
++      if (!tr || h->legacy || h->atr || missing_crc || len<6 || i+8+len!=end)
++        return 0;
+     } else if (!memcmp(b+i,"ATR\0",4)) {
+       /* MTR01 + ATR00 uses the bounded mono ADPCM reader. Allow 4 and
+          8 kHz audio; both the trigger and gate retain the 4 ms clock. */
+-      if (!tr || h->legacy || h->atr || len<6 ||
++      if (!tr || h->legacy || h->atr || missing_crc || len<6 ||
+           (memcmp(b+i+8,"\0\0\x11\0\2\2",6) &&
+            memcmp(b+i+8,"\0\0\x10\0\2\2",6))) return 0;
+@@ -377,5 +382,8 @@
+       }
+       if (ctl==50) {
+-        if (val>4 && (val<129 || val>132)) return 0;
++        if (val>4 && (val<129 || val>132)) {
++          if (h->legacy) return 0;
++          continue;
++        }
+         octave[j]=val>=128 ? 128-(int)val : (int)val;
+         continue;
+@@ -388,4 +396,5 @@
+         ctl=51;
+       }
++      if (!h->legacy && ctl==55 && val>=128) continue;
+       if (val>=128 || (ctl!=51 && ctl!=55 && ctl!=58 && ctl!=59)) return 0;
+       e.status=176;
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -46,4 +46,10 @@
+        its directory, but do not schedule it with numbered parts. */
+     if (!memcmp(tag,"MTR\0",4)) {
++      /* Empty non-numbered slots can follow the numbered score.
++         Require the complete cue and the zero-length Mtsq. */
++      if (m->mask>1 && !m->audio && !m->compatibility && n==38 &&
++          !memcmp(tr,"\0\0\2\2",4) &&
++          !memcmp(tr+6,"MspI\0\0\0\20st:\0\0\0\0,sp:\xff\xff\xff\xfc,"
++                       "Mtsq\0\0\0\0",32)) continue;
+       if (m->mask || m->compatibility || n<6 || tr[0] || tr[1] ||
+           tr[2]!=2 || tr[3]!=2) return 0;

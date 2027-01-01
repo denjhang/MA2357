@@ -1,0 +1,40 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -617,7 +617,8 @@
+   return hz < 4000 || hz > 24000 ||
+          payload <= hz / (stereo ? 50u : 100u) || (mobile5 && stereo);
+ }
+-static void streams(player *p, const uint8_t *data, size_t size) {
++static void streams(player *p, const uint8_t *data, size_t size,
++                    int standalone_atr) {
+   p->hv_channel = 255;
+   /* The outer file was validated before this pass. */
+   for (size_t i = 8; i + 8 <= size;) {
+@@ -635,6 +636,18 @@
+         p->extra_pages |= MA5_EXTRA_FM;
+       p->mobile_fifo = p->mobile_gain && !data[i + 8] && data[i + 9] == 0x32;
+       p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;
++    }
++    /* Standalone ATR00 uses its duration unit for timer selection.
++       Smw5 writes 0x4800 for 5 ms, or 0x9000 for a multiple of 10 ms.
++       Keep the full score unit when decoding the individual events. */
++    if (standalone_atr && n >= 6 && !memcmp(data + i, "ATR\0", 4)) {
++      const uint8_t *body = data + i + 8;
++      if (body[4] == body[5]) {
++        if (body[4] == 3)
++          p->fifo_tick = 5;
++        else if (body[4] >= 16 && body[4] <= 19)
++          p->fifo_tick = 10;
++      }
+     }
+     if (!memcmp(data + i, "MTR", 3)) {
+       const uint8_t *body = data + i + 8;
+@@ -2491,7 +2504,7 @@
+     p.fifo_tick = hps_data.tick == 20 || (multi && hps_data.tick > 20) ? 10 : hps_data.tick;
+     p.hv_channel = 255;
+   } else
+-    streams(&p, data, size);
++    streams(&p, data, size, atr);
+   if (atr || (hps && !multi && hps_data.atr)) {
+     /* EmuSmw5 0xc51c6, no ATR volume event: 127 x 99 -> 98.
+        Mono Awa feeds both outputs without channel pan attenuation. */

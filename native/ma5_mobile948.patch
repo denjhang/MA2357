@@ -1,0 +1,26 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1295,6 +1295,12 @@
+   if (e->setup && p->mobile_setup && v < p->mobile_setup)
+     return 0;
+   size_t n = e->length;
++  /* Smw5 7605e, 76813 compare the Mobile manufacturer byte first.
++     A foreign ID consumes the rest of this Mtsq message, without
++     interpreting its payload as a Yamaha command or altering gain. */
++  if (p->model == 5 && p->mobile_gain && !p->numbered_hps && !e->setup &&
++      n >= 5 && v[0] != 0x43 && v[n - 1] == 0xf7)
++    return 0;
+   int mobile_pair = p->model == 5 && p->mobile_gain && !p->numbered_hps &&
+                     n == 9 && v[2] == 6 && !e->setup;
+   int packed_setup = p->model == 5 && p->reference_mode && e->setup &&
+@@ -2298,7 +2304,9 @@
+       c->rpn2 = e->b;
+       return 0;
+     case 38:
+-      /* Both observed MA5 sequence dispatchers ignore Data Entry LSB. */
++    case 40:
++      /* Smw5 dispatch tables route both CC38 and CC40 to the same
++         empty command. Neither updates the current gain or pan. */
+       if (p->model != 5)
+         p->unknown++;
+       return 0;

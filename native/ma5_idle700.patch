@@ -1,0 +1,20 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -168,8 +168,15 @@
+             if (h->seq[i+8]>=64) return 0;
+             word=(word&255u)|((unsigned)h->seq[i+8]<<8);
+             c->i+=10;
+-          } else if (!prev)return 0;
+-          if (!(word&8192u) && !prev)return 0;
++          } else if (!prev) {
++            /* A B-only pitch write can follow the end of a regular
++               gate. Keep the low byte without starting another note. */
++            if (!c->selected[j] || !c->until[j] || c->until[j]>e.ms ||
++                !word) return 0;
++          }
++          /* A nonzero B+C pair may preload pitch with key-on clear.
++             A later pair supplies the first rising edge. */
++          if (!word && !prev)return 0;
+           if (!c->selected[j]) return 0;
+           /* A B+C pitch update inside a normal gate neither retriggers
+              the operator nor replaces that gate with an infinite one. */

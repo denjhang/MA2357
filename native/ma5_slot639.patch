@@ -1,0 +1,55 @@
+--- a/ma5_atr.c
++++ b/ma5_atr.c
+@@ -24,14 +24,20 @@
+   parsed.ms = last - seq->start;
+   parsed.events = (u32)seq->count;
+   parsed.channels = 1;
++  /* Smw5 d5574/d55d0: scan the first definition of each identifier
++     in ascending order. The 32 hardware slots are compact, not IDs. */
++  u8 slot[64] = {0};
+   for (unsigned id = 1; id < 63; ++id) {
+     span wav = parts.wave[id];
+     if (!wav.p)
+       continue;
+-    if (id > 32 || !wav.n || wav.n > 0x7ffff)
++    if (parsed.stream == 32)
++      break;
++    if (!wav.n || wav.n > 0x7ffff)
+       return -19;
++    slot[id] = (u8)(parsed.stream + 1);
+     ma_event clip = {.data = wav.p, .length = (u32)wav.n, .setup = 1,
+-                     .status = 0xf0, .a = (u8)id, .gate = parts.rate};
++                     .status = 0xf0, .a = slot[id], .gate = parts.rate};
+     if (emit && emit(ctx, &clip))
+       return -19;
+     parsed.stream++;
+@@ -47,10 +53,11 @@
+       unsigned id = src->value;
+       if (src->frame < seq->start)
+         continue;
+-      if (!id || id > 32 || !parts.wave[id].p)
+-        return -19;
+-      e.status = 0x90;
+-      e.a = (u8)(id <= 13 ? id - 1 : id + 78);
++      /* Smw5 d68f0/d69ac: an unregistered request still occupies
++         its time slot, but emits 0x1e (no gate, no active stream). */
++      unsigned lane = id < 63 ? slot[id] : 0;
++      e.status = lane ? 0x90 : 0x1e;
++      e.a = (u8)(!lane ? 0 : lane <= 13 ? lane - 1 : lane + 78);
+       e.b = 127;
+       e.gate = src->gate;
+       parsed.notes++;
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1946,6 +1946,11 @@
+   }
+   if (run(p, event_frame(p, e->ms)))
+     return 1;
++  if (e->status == 0x1e) {
++    p->inactive_streams++;
++    p->skipped++;
++    return 0;
++  }
+   channel *c = &p->ch[e->channel];
+   if (e->status == 0x90) {
+     ma_event trigger = *e;

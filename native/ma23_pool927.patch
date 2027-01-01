@@ -1,0 +1,105 @@
+--- a/native/hps.c
++++ b/native/hps.c
+@@ -20,7 +20,7 @@
+ } event;
+ enum gate_kind {
+   GATE_NONE, GATE_FM, GATE_WT, GATE_MONO, GATE_ZERO_VELOCITY, GATE_STREAM,
+-  GATE_MISSING_PATCH, GATE_NO_STREAM
++  GATE_MISSING_PATCH, GATE_NO_STREAM, GATE_NO_NODE
+ };
+ typedef struct {
+   u32 time, index;
+@@ -29,7 +29,7 @@
+     u32 mono_id; /* one-based first gate, stable through pitch changes */
+     u32 stream_mask; /* Mwa IDs released when this gate expires */
+   };
+-  u8 kind, slot;
++  u8 kind, slot, nodes;
+ } pending_gate;
+ typedef struct {
+   u8 bank, pc, volume, expression, pan, mod;
+@@ -63,7 +63,8 @@
+   u32 stamp[40], gate_order[40], serial, cc_stamp;
+   pending_gate *gates;
+   u32 wt_head[16][128], fm_head[16][128];
+-  size_t last_clear[16];
++  size_t last_clear[16], retired;
++  u8 queued[16], allocated;
+   int fm_active;
+   u32 mono_refs[40], mono_id[40];
+   u32 wt_note_pitch[8];
+@@ -1980,6 +1981,32 @@
+           mobile_note_off(p, ch, hat);
+   }
+ }
++/* MA2 160c1 / MA3 db71 link 64 release nodes. A Mobile note is
++   decoded one score event ahead (18faf / 10a5f). Only deadlines
++   through the preceding event have returned to the free list.
++   The sorted release table remains intact for the mixer. */
++static int mobile_reserve(player *p, const event *e, int stream) {
++  while (p->retired < p->gate_count && e != p->events &&
++         p->gates[p->retired].time <= e[-1].frame) {
++    const pending_gate *g = &p->gates[p->retired++];
++    int ch = p->events[g->index].ch;
++    if (g->index >= p->last_clear[ch]) {
++      p->queued[ch] -= g->nodes;
++      p->allocated -= g->nodes;
++    }
++  }
++  /* 18b9d/18ba4 and 1064d/10654 reserve a linked pair atomically,
++     even with one PCM output. A patch miss consumes one release
++     before the synthesizer tries its lookup (18a82 / 10532). */
++  int nodes = 1 + (stream >= 0 && p->clip_pair[stream] != 0);
++  if (p->allocated + nodes > 64)
++    return 0;
++  p->gates[e->order].nodes = (u8)nodes;
++  p->queued[e->ch] += nodes;
++  p->allocated += nodes;
++  return 1;
++}
++
+ static void mobile_event(player *p, const event *e) {
+   int ch = e->ch, val = e->value;
+   channel *s = p->ch + ch;
+@@ -1988,6 +2015,9 @@
+     switch (e->cmd) {
+     case 120:
+     case 123: {
++      /* 18e30 / 108e0 put all pending channel nodes back. */
++      p->allocated -= p->queued[ch];
++      p->queued[ch] = 0;
+       p->last_clear[ch] = (size_t)(e - p->events) + 1;
+       /* CC120 and the terminal stop share FUN_100233d0. CC123
+          releases notes without forcing the owned slots silent. */
+@@ -2147,6 +2177,12 @@
+      velocity maps to zero. Neither queues a gate. */
+   if (stream == MOBILE_IGNORE || (stream >= 0 && !p->clips[stream + 1].pcm))
+     p->gates[e->order].kind = GATE_NO_STREAM;
++  else if (!mobile_reserve(p, e, stream)) {
++    /* 18a8b / 1053b and 18d3a / 107ea send opcode 30 on exhaustion. */
++    p->gates[e->order].kind = GATE_NO_NODE;
++    p->skipped++;
++    return;
++  }
+   if (!vel && stream != MOBILE_NOTE) {
+     /* MA2 22a82 / MA3 1acd2 handle zero velocity as a stop. The
+        sequencer has already queued the corresponding gate end. */
+@@ -2650,11 +2686,15 @@
+     for (int j = 0; j < 2; j++)
+       if (p->stop[j] && p->stop[j] < next)
+         next = p->stop[j];
+-    /* Do not split the mix at the end of a missing stream. A spurious
++    /* Do not split the mix for an unqueued release. A spurious
+        callback boundary can reset the 64-frame modulation interval. */
+-    while (p->mobile && cut < p->gate_count && p->gates[cut].time < next &&
+-           p->gates[cut].kind == GATE_NO_STREAM)
++    while (p->mobile && cut < p->gate_count && p->gates[cut].time < next) {
++      const pending_gate *g = &p->gates[cut];
++      if (g->kind != GATE_NO_STREAM && g->kind != GATE_NO_NODE &&
++          g->index >= p->last_clear[p->events[g->index].ch])
++        break;
+       ++cut;
++    }
+     if (cut < p->gate_count && p->gates[cut].time < next)
+       next = p->gates[cut].time;
+     u32 left = frames(p, next) - frames(p, p->clock);

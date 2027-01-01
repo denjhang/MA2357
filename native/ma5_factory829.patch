@@ -1,0 +1,12 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1646,7 +1646,8 @@
+      Explicit patches, kit selection and stream slots have priority. */
+   if (!t && p->mobile_gain && !drum &&
+       ((c->bank == 81 && c->sub == 0) ||
+-       (c->bank == 0 && (c->sub == 72 || c->sub == 87 || c->sub == 112)))) {
++       (c->bank == 0 && (c->sub == 64 || c->sub == 72 ||
++                          c->sub == 87 || c->sub == 112)))) {
+     const patch *base = &factory[0][0][c->program];
+     if (base->payload)
+       t = base;

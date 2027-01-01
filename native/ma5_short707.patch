@@ -1,0 +1,84 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -90,7 +90,7 @@
+   uint8_t declared[256], stream_pan[256];
+   playback stream[4];
+   unsigned stream_lane;
+-  uint8_t bad_rate[33], mono_adpcm[33], mate[33];
++  uint8_t inactive_adpcm[33], mono_adpcm[33], mate[33];
+   unsigned mobile_wt, wt_override;
+   gate *stream_off;
+   size_t stream_count, stream_capacity;
+@@ -598,6 +598,14 @@
+     i += 8 + n;
+   }
+ }
++/* Smw5 74437..744c2 checks the Mwa payload before registration.
++   20 ms is inclusive. ADPCM stores two 4-bit samples per byte.
++   Mobile profile 3 also declines stereo, independently of the rate. */
++static int ma5_inactive_adpcm(unsigned hz, size_t payload, int stereo,
++                              int mobile5) {
++  return hz < 4000 || hz > 24000 ||
++         payload <= hz / (stereo ? 50u : 100u) || (mobile5 && stereo);
++}
+ static void streams(player *p, const uint8_t *data, size_t size) {
+   p->hv_channel = 255;
+   /* The outer file was validated before this pass. */
+@@ -641,19 +649,20 @@
+             }
+             if (!memcmp(q + k, "Mwa", 3))
+               p->declared[q[k + 3]] = 1;
+-            /* Smw5 743d9..7450b. MTR05 0x20 mono streams only.
+-               Out-of-range rates skip registration, not the timeline. */
+             unsigned id = q[k + 3];
+-            if (p->model == 5 && p->mobile_gain && !p->numbered_hps &&
+-                !memcmp(q + k, "Mwa", 3) && id && id <= 32 && bytes >= 4 &&
+-                q[k + 8] == 0x20) {
++            int mobile5 = p->mobile_gain && data[i + 3] == 5 && body[0] == 2;
++            if (p->model == 5 && p->reference_mode && !p->numbered_hps &&
++                (mobile5 || p->mtr6_gain) && !memcmp(q + k, "Mwa", 3) &&
++                id && id <= 32 && bytes >= 4 && (q[k + 8] & 127) == 0x20) {
+               unsigned hz = q[k + 9] * 256u + q[k + 10];
+-              if (hz < 4000 || hz > 24000) {
+-                p->bad_rate[id] = 1;
++              int stereo = (q[k + 8] & 128) != 0;
++              if (ma5_inactive_adpcm(hz, bytes - 3, stereo, mobile5)) {
++                p->inactive_adpcm[id] = 1;
+                 k += 8 + bytes;
+                 continue;
+               }
+-              p->mono_adpcm[id] = 1;
++              if (!stereo)
++                p->mono_adpcm[id] = 1;
+             }
+             if (memcmp(q + k, "Mwa", 3) ||
+                 !decode_clip(p->clips + q[k + 3], q + k + 8, bytes,
+@@ -1238,8 +1247,8 @@
+              v[7] && v[7] <= 32 && v[6] != v[7] && p->stream_lanes == 2) {
+     /* Smw5 76179..761cd, 768f6..7694e. Store both directions. */
+     unsigned a = v[6], b = v[7];
+-    if ((!p->mono_adpcm[a] && !p->bad_rate[a]) ||
+-        (!p->mono_adpcm[b] && !p->bad_rate[b]) ||
++    if ((!p->mono_adpcm[a] && !p->inactive_adpcm[a]) ||
++        (!p->mono_adpcm[b] && !p->inactive_adpcm[b]) ||
+         (p->mate[a] && p->mate[a] != b) || (p->mate[b] && p->mate[b] != a)) {
+       p->unknown++;
+       return 0;
+@@ -1473,7 +1482,7 @@
+       clip_id = note - 79 + 1;
+     if (stream_key && (clip_id > 32 || !p->clips[clip_id].pcm)) {
+       /* 75a50..75a6f: an unregistered primary becomes command 1e. */
+-      if (clip_id <= 32 && p->bad_rate[clip_id]) {
++      if (clip_id <= 32 && p->inactive_adpcm[clip_id]) {
+         p->muted_streams++;
+         p->inactive_streams++;
+         return 1;
+@@ -1485,7 +1494,7 @@
+     }
+   }
+   unsigned mate = stream_key && clip_id <= 32 ? p->mate[clip_id] : 0;
+-  if (mate && !p->clips[mate].pcm && p->bad_rate[mate]) {
++  if (mate && !p->clips[mate].pcm && p->inactive_adpcm[mate]) {
+     p->inactive_streams++;
+     mate = 0;
+   }

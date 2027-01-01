@@ -1,0 +1,44 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -108,4 +108,6 @@
+   int reference_mode, extra_pages, dense_kit;
+   int mtr6_gain, initial_master;
++  int mtr6_prime;
++  unsigned mtr6_pos[16];
+   ma5_event_delay *delays;
+   unsigned event_index, gate_delay, latch_delay;
+@@ -1286,4 +1288,10 @@
+     if (p->reference_mode && !p->frame && !p->started) {
+       latch_initial_levels(p);
++      /* A zero-origin MTR06 PC or CC7 before the first master has
++         already primed the initial gain. Ramp to the new target from
++         that position, retaining the ordinary pan and volume targets. */
++      if (p->mtr6_prime == 1 && !p->first && !p->initial_master && !e->setup && !m7)
++        for (unsigned i = 0; i < 16; i++)
++          p->ch[i].gain_pos = p->mtr6_pos[i];
+       p->initial_master = 1;
+     }
+@@ -1998,4 +2006,23 @@
+   unsigned ch = e->channel;
+   channel *c = &p->ch[ch];
++  /* Smw5's two setup passes latch registers 0xc0..0xcf using the
++     first sequence operation. For the verified PC/CC7 prefixes save
++     that position without touching playback unless a master follows. */
++  if (p->reference_mode && p->mtr6_gain && !p->first && !p->frame &&
++      !p->started && !p->initial_master && !e->setup && p->mtr6_prime >= 0) {
++    unsigned kind = e->status >> 4;
++    if (kind == 12 || (kind == 11 && e->a == 7)) {
++      if (!p->mtr6_prime) {
++        for (unsigned i = 0; i < 16; i++) {
++          const channel *q = p->ch + i;
++          unsigned v = i == ch && kind == 11 ? e->b : q->vol;
++          p->mtr6_pos[i] = ma5_gain_index(ma5_level(ma5_level(v, p->master), q->exp));
++        }
++        p->mtr6_prime = 1;
++      }
++    } else if (e->status != 240 || e->length != 7 ||
++               memcmp(e->data, "\x43\x79\x07\x7f\0", 5))
++      p->mtr6_prime = -1;
++  }
+   switch (e->status >> 4) {
+   case 15:

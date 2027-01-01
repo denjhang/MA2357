@@ -1,0 +1,108 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -455,7 +455,8 @@
+                             256);
+   }
+   for (unsigned lane = 0; lane < s->channels; lane++) {
+-    s->pcm[count + lane] = s->pcm[count - s->channels + lane];
++    s->pcm[count + lane] = (reference && type == 1 && s->channels == 1)
++                               ? 0 : s->pcm[count - s->channels + lane];
+     if (reference && (type == 0x20 || type == 0x28)) {
+       unsigned code = pad_code(s->channels, count + lane, n, boundary);
+       s->pcm[count + lane] = ma_adpcm_step(state + lane, code);
+@@ -1922,6 +1923,46 @@
+   }
+   return 0;
+ }
++int ma5_atr_score(const uint8_t *, size_t, ma_score_info *, ma_emit, void *);
++
++/* Awa: unsigned ID and mono Yamaha ADPCM. The 0x1d6 command arrives
++   one ms before the first interpolated sample (EmuHw 0x18e59).
++   Route through the same stream decoder and release queue as Mwa. */
++static int atr_event(void *ctx, const ma_event *e) {
++  player *p = ctx;
++  if (e->setup) {
++    if (!e->length || e->length > 0x7ffff || !e->a || e->a > 32)
++      return 1;
++    uint8_t *header = malloc((size_t)e->length + 3);
++    if (!header)
++      return 1;
++    header[0] = 0x20;
++    header[1] = (uint8_t)(e->gate >> 8);
++    header[2] = (uint8_t)e->gate;
++    memcpy(header + 3, e->data, e->length);
++    int ok = decode_clip(&p->clips[e->a], header, e->length + 3, 1);
++    free(header);
++    return !ok;
++  }
++  if (run(p, event_frame(p, e->ms)))
++    return 1;
++  channel *c = &p->ch[e->channel];
++  if (e->status == 0x90) {
++    ma_event trigger = *e;
++    trigger.b = c->exp == 127 ? c->vol : ma5_level(c->vol, c->exp);
++    return !note(p, &trigger);
++  }
++  if (e->a == 7)
++    c->vol = e->b;
++  else if (e->a == 10)
++    c->pan = e->b;
++  else if (e->a == 11)
++    c->exp = e->b;
++  if (e->a == 10)
++    memset(p->stream_pan, 255, sizeof p->stream_pan);
++  return 0;
++}
++
+ static int render(int argc, char **argv, int check) {
+   unsigned wt = 4, stream = 1, measured = 0;
+   if (argc >= 4 && !strncmp(argv[1], "--ma5-mix=", 10)) {
+@@ -1978,6 +2019,9 @@
+   ma_score_info info = {0};
+   int crc = 0;
+   int rc = ma5_prepare_score(&data, &size, &info, &crc);
++  int atr = measured && rc == -19;
++  if (atr)
++    rc = ma5_atr_score(data, (size_t)size, &info, NULL, NULL);
+   if (rc || info.ms > 3600000 || info.events > 1000000) {
+     fprintf(stderr, "unsupported score rc=%d offset=%u\n", rc, info.offset);
+     free(data);
+@@ -2025,6 +2069,14 @@
+   if (p.reference_mode)
+     memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
+   streams(&p, data, size);
++  if (atr) {
++    /* EmuSmw5 0xc51c6, no ATR volume event: 127 x 99 -> 98.
++       Mono Awa feeds both outputs without channel pan attenuation. */
++    p.ch[9].vol = 99;
++    p.master = 127;
++    memset(p.stream_pan, 128, sizeof p.stream_pan);
++    p.stream_scale = 1;
++  }
+   const char *banks = getenv("MA5_HV_BANKS");
+   if (banks && p.reference_mode && p.hv_channel < 16) {
+     if (!hv_resources(banks)) {
+@@ -2050,7 +2102,7 @@
+   /* A valid Pro05 stop remains explicit when it coincides with EOF.
+      Its FIFO delay precedes the final stream mute latch. */
+   p.cue_stop = p.reference_mode && has_window;
+-  if (p.reference_mode && first <= UINT32_MAX) {
++  if (!atr && p.reference_mode && first <= UINT32_MAX) {
+     uint32_t clips = 0;
+     for (unsigned i = 0; i < 32; i++)
+       if (p.clips[i + 1].pcm)
+@@ -2081,7 +2133,13 @@
+     rc = 1;
+   else
+ #endif
+-    rc = ma_score_file(data, size, &info, event, &p, NULL);
++    if (atr) {
++      rc = ma5_atr_score(data, (size_t)size, &info, atr_event, &p);
++      if (!rc)
++        rc = run(&p, p.limit);
++    } else {
++      rc = ma_score_file(data, size, &info, event, &p, NULL);
++    }
+   /* A final speech script can outlive the score (K-profile probe).
+      Preserve explicit stop markers. Service the last mute block too. */
+   uint64_t score_end = event_frame(&p, info.ms);

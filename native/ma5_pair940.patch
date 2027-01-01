@@ -1,0 +1,28 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1617,7 +1617,7 @@
+   /* Two explicit keys of the same linked pair may arrive on one
+      FIFO tick. Smw5 dispatches both links (four velocity calls).
+      Reuse the two lanes before their first latch. */
+-  int simultaneous_pair = mate && p->triggers == 2 && p->stream_count == 2 &&
++  int simultaneous_pair = mate && p->stream_count == 2 &&
+       p->stream_off[0].channel == ch && p->stream_off[1].channel == ch &&
+       p->stream_off[0].note == mate && p->stream_off[1].note == clip_id &&
+       p->stream_off[0].off == gate_frame(p, e) &&
+@@ -1639,7 +1639,15 @@
+       if (p->stream_off[i].channel == ch)
+         rekey = 0;
+   }
+-  if (mate && ((p->triggers && !simultaneous_pair && !rekey) ||
++  /* Smw5 75b30..75bbc repeats both dispatches after earlier streams
++     have stopped. The cumulative trigger count never goes back to zero.
++     Permit a fresh pair only when both lanes and their gate queue are
++     free. Overlaps with earlier pending gates remain unsupported. */
++  int fresh_pair = mate && p->mobile_gain && !p->numbered_hps &&
++                   !p->stream_count &&
++                   (!p->stream[0].source || p->stream[0].end <= p->frame) &&
++                   (!p->stream[1].source || p->stream[1].end <= p->frame);
++  if (mate && ((p->triggers && !fresh_pair && !simultaneous_pair && !rekey) ||
+                p->stream_lanes != 2 ||
+                p->clips[clip_id].channels != 1 || p->clips[mate].channels != 1 ||
+                !p->clips[mate].pcm || p->mate[mate] != clip_id || !e->gate)) {

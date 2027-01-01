@@ -1,0 +1,97 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -88,6 +88,7 @@
+   unsigned issued[VOICES], note_order[VOICES], serial;
+   sample samples[157];
+   clip clips[256];
++  const uint8_t *mobile_setup;
+   uint8_t declared[256], stream_pan[256];
+   playback stream[4];
+   unsigned stream_lane;
+@@ -665,26 +666,54 @@
+         if (body[2] == 16 || body[2] == 17)
+           p->fifo_tick = 10;
+       }
++      /* Smw5 0x10072502 and 0x10072518 store the last setup and
++         stream directory. The loop requires more than a bare header. */
++      int mobile_dir = p->mobile_gain && !p->numbered_hps && n >= 20 &&
++                       data[i + 3] == 5 && body[0] == 2;
++      size_t selected = 0;
++      if (mobile_dir) {
++        for (size_t j = 20; j + 8 < n;) {
++          size_t len = be32(body + j + 4);
++          if (len > n - j - 8)
++            return;
++          if (!memcmp(body + j, "Mtsu", 4))
++            p->mobile_setup = body + j + 8;
++          if (!memcmp(body + j, "Mtsp", 4))
++            selected = j;
++          j += 8 + len;
++        }
++      }
+       for (size_t j = body[0] == 3 ? 36 : 20; j + 8 <= n;) {
+         size_t len = be32(body + j + 4);
+         if (len > n - j - 8)
+           return;
+         if (!memcmp(body + j, "Mthv", 4))
+           hv_scripts(p, body + j + 8, len);
+-        if (!memcmp(body + j, "Mtsp", 4)) {
++        if (!memcmp(body + j, "Mtsp", 4) && (!mobile_dir || j == selected)) {
+           /* Smw5 73a20..73a34 defaults to two streams with an Mtsp. */
+           if (p->mobile_gain && !p->numbered_hps)
+             p->mobile_wt = 6;
+           const uint8_t *q = body + j + 8;
+           for (size_t k = 0; k + 8 <= len;) {
++            /* 0x100743a4..0x10074402. A truncated directory ends
++               registration. Unknown tags and empty clips leave the slot
++               unassigned, so subsequent keys dispatch command 0x1e. */
++            if (mobile_dir && len - k == 8)
++              break;
+             size_t bytes = be32(q + k + 4);
+             if (bytes > len - k - 8) {
+-              p->unknown++;
++              if (!mobile_dir)
++                p->unknown++;
+               break;
+             }
++            unsigned id = q[k + 3];
++            if (mobile_dir && (memcmp(q + k, "Mwa", 3) || !id ||
++                               id > 32 || bytes < 4)) {
++              k += 8 + bytes;
++              continue;
++            }
+             if (!memcmp(q + k, "Mwa", 3))
+-              p->declared[q[k + 3]] = 1;
+-            unsigned id = q[k + 3];
++              p->declared[id] = 1;
+             int mobile5 = p->mobile_gain && data[i + 3] == 5 && body[0] == 2;
+             int mobile_adpcm =
+                 p->model == 5 && p->reference_mode && !p->numbered_hps &&
+@@ -694,9 +723,16 @@
+               unsigned hz = q[k + 9] * 256u + q[k + 10];
+               int stereo = (q[k + 8] & 128) != 0;
+               if (ma5_inactive_adpcm(hz, bytes - 3, stereo, mobile5)) {
+-                p->inactive_adpcm[id] = 1;
++                if (!mobile_dir || !p->clips[id].pcm)
++                  p->inactive_adpcm[id] = 1;
+                 k += 8 + bytes;
+                 continue;
++              }
++              /* Each accepted 0x100744eb call replaces that slot. */
++              if (mobile_dir) {
++                free(p->clips[id].pcm);
++                p->clips[id] = (clip){0};
++                p->inactive_adpcm[id] = 0;
+               }
+               if (!stereo)
+                 p->mono_adpcm[id] = 1;
+@@ -1253,6 +1289,9 @@
+ }
+ static int exclusive(player *p, const ma_event *e) {
+   const uint8_t *v = e->data;
++  /* Ignore superseded Mtsu payloads without changing event offsets. */
++  if (e->setup && p->mobile_setup && v < p->mobile_setup)
++    return 0;
+   size_t n = e->length;
+   int mobile_pair = p->model == 5 && p->mobile_gain && !p->numbered_hps &&
+                     n == 9 && v[2] == 6 && !e->setup;

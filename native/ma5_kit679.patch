@@ -1,0 +1,20 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2200,10 +2200,14 @@
+         clips |= UINT32_C(1) << i;
+     if (p.dense_kit && !p.cue_stop && !clips && !first)
+       p.delays=dense_delays(data,size,info.events,limit);
++    /* Legacy MTR05 / CNTI 0033 uses both FM pages (0 and 0x110),
++       even without a custom drum kit. Select the 32 slots before
++       narrowing the drum-specific timing and choking logic. */
++    if (p.dense_kit) p.extra_pages |= MA5_EXTRA_FM;
+     p.dense_kit = p.delays!=NULL;
+-    if (p.dense_kit) p.extra_pages |= MA5_EXTRA_FM;
+-    else p.delays = ma5_score_delays(data, size, info.events, limit, clips,
+-                                p.extra_pages, (uint32_t)first);
++    if (!p.dense_kit)
++      p.delays = ma5_score_delays(data, size, info.events, limit, clips,
++                                  p.extra_pages, (uint32_t)first);
+     if ((p.cue_stop || p.dense_kit) && p.delays)
+       p.limit += 48ull * p.delays[info.events - 1].on;
+   }

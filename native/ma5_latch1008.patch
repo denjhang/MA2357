@@ -1,0 +1,31 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -284,6 +284,7 @@
+     write_op *pending[2] = {0};
+     for (; i < c.count && c.ops[i].ms == ms; i++) {
+       write_op *op = c.ops + i;
++      write_op *replaced = NULL;
+       unsigned bytes = 4, writes = 1;
+       switch (op->kind) {
+       case NONE:
+@@ -366,6 +367,11 @@
+       case STREAM:
+         if (stream[lane])
+           lane ^= 1;
++        /* Pro FIFO: the new setup takes over the pending stop on
++           this lane. Its earlier 1df placeholder does not release the
++           lane if refilling the FIFO delays setup within the tick. */
++        if (c.pro && pending[lane] && pending[lane]->kind == STOP)
++          replaced = pending[lane];
+         stream[lane] = op->index + 1;
+         pending[lane] = op;
+         bytes = 34;
+@@ -389,6 +395,8 @@
+         last = ms;
+       }
+       op->position = (uint32_t)count;
++      if (replaced)
++        replaced->position = op->position;
+       if (op->kind == STREAM)
+         op->setup = op->position;
+     }

@@ -1,0 +1,32 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -446,6 +446,18 @@
+   uint64_t boundary = reference && s->channels == 2
+                           ? ma5_stereo_fill_end((unsigned)n, s->step)
+                           : ma5_adpcm_bytes((unsigned)n);
++  /* Stereo fills restart at the next *actual* transfer. The preceding
++     128-byte IRQ (or page end) may already include the final byte,
++     because the millisecond cursor advances by whole 16-byte groups.
++     This affects only pad polarity, never the nominal stop deadline. */
++  if (reference && s->channels == 2 && n > 992 &&
++      (type == 0x20 || type == 0x28)) {
++    unsigned last = (unsigned)n - 1;
++    unsigned previous = last - (last % 992) % 128;
++    uint64_t written = ma5_stereo_fill_end(previous, s->step);
++    if (written >= n)
++      boundary = written;
++  }
+   for (unsigned j = 0; j < count; j++) {
+     if (type == 0x20 || type == 0x28) {
+       unsigned code = j / 2 < n ? (unsigned)p[j / 2] >> (4 * (j & 1))
+@@ -460,7 +472,9 @@
+                             256);
+   }
+   for (unsigned lane = 0; lane < s->channels; lane++) {
+-    s->pcm[count + lane] = (reference && type == 1 && s->channels == 1)
++    /* Both signed and unsigned mono PCM8 interpolate to silence. */
++    s->pcm[count + lane] = (reference && (type == 1 || type == 17) &&
++                            s->channels == 1)
+                                ? 0 : s->pcm[count - s->channels + lane];
+     if (reference && (type == 0x20 || type == 0x28)) {
+       unsigned code = pad_code(s->channels, count + lane, n, boundary);

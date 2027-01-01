@@ -1,0 +1,41 @@
+--- a/ma5_mspi.c
++++ b/ma5_mspi.c
+@@ -39,7 +39,7 @@
+   if (n < 2 || n > bytes - 8)
+     return 0;
+   const uint8_t *track = NULL, *cue = NULL;
+-  size_t length = 0, base = 0, size = 0;
++  size_t length = 0, base = 0, size = 0, cue_len = 0;
+   for (size_t i = 8; i < n + 6;) {
+     if (n + 6 - i < 8)
+       return 0;
+@@ -63,9 +63,10 @@
+     if (len > length - i - 8)
+       return 0;
+     if (!memcmp(track + i, "MspI", 4)) {
+-      if (cue || len != 16)
++      if (cue || len < 16 || (len - 16) % 12 != 0)
+         return 0;
+       cue = track + i + 8;
++      cue_len = len;
+     } else if (!memcmp(track + i, "Mtsq", 4)) {
+       if (base)
+         return 0;
+@@ -77,6 +78,17 @@
+   if (!cue || !base || memcmp(cue, "st:", 3) || memcmp(cue + 7, ",sp:", 4) ||
+       cue[15] != ',')
+     return 0;
++  /* Mobile MspI may have additional named phrase ranges following
++     st/sp. Full playback uses st/sp, not any of these subranges. */
++  for (size_t i = 16; i < cue_len; i += 12) {
++    const uint8_t *part = cue + i;
++    if (part[0] != 'P' || !part[1] || !strchr("SKIACE", part[1]) ||
++        part[2] != ':' || part[11] != ',')
++      return 0;
++    uint32_t from = length32(part + 3), to = length32(part + 7);
++    if (from > to || to > size)
++      return 0;
++  }
+   size_t a = length32(cue + 3), b = length32(cue + 11);
+   if (a >= b || b > size)
+     return 0;

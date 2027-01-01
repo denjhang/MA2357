@@ -1,0 +1,17 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2375,6 +2375,14 @@
+      C8 / CA / CA applies to the later mode. */
+   if (p.mobile_gain)
+     p.wt_scale = p.stream_scale = 1;
++  /* Smw5 0x79fed sets the MTR05 master to 45. 0x7a198 and
++     0x784e4 install it via command 0x17 before the first voice.
++     Channel volume starts at 100 independently of this velocity. */
++  if (p.mobile_gain && !hps && !atr) {
++    p.master = 45;
++    latch_initial_levels(&p);
++    p.initial_master = 1;
++  }
+   if (p.reference_mode)
+     memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
+   if (hps) {

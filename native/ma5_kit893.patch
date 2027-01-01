@@ -1,0 +1,37 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1661,9 +1661,12 @@
+   }
+   if (!t && p->model == 5 &&
+       (c->bank == 0 || c->bank == 124 || c->bank == 125)) {
+-    /* The implicit channel-10 kit stays on the standard bank. Explicit
+-       bank 125 still uses the requested drum program. */
+-    unsigned group = drum ? (c->bank == 0 ? 0 : c->program) : c->sub;
++    /* Smw5 d7706..d771b selects patch pages for a Mobile drum
++       program. An absent custom key falls through to the standard
++       percussion page, even if a nonzero program was requested. */
++    unsigned group = drum ? (c->bank == 0 ||
++        (p->reference_mode && p->mobile_gain && !p->numbered_hps)
++        ? 0 : c->program) : c->sub;
+     /* MTR05 Smw5 0x100d76f0..0x100d774c: on bank MSB 0 the
+        melodic selector is zero for every CC32. Leave the pending
+        LSB intact for a later bank switch, and keep explicit patches. */
+@@ -1876,11 +1879,17 @@
+       p->pending[p->gate_count++] =
+           (gate){s->channel, s->note, p->issued[j], s->off};
+     }
++    /* A same-key FM choke still owns the original scheduled gate.
++       Queue it above before releasing and allocating a fresh slot. */
++    if (p->mobile_gain && fm_group && !filter && !p->numbered_hps &&
++        s->active && !s->released && s->off > p->frame &&
++        s->fm_group == fm_group && s->channel == ch && s->note == note)
++      recut = 1;
+     if (recut) {
+       /* Keep a queued release for the same channel and key only. */
+       release(p, j);
+       s->off = p->frame;
+-      j = allocate(p, 1, p->filter_ch == ch);
++      j = allocate(p, kind, p->filter_ch == ch);
+     }
+   }
+   int noise = kind && filter && (filter[0] & 2);

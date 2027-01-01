@@ -1,0 +1,16 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -754,7 +754,12 @@
+   slot *s = p->slots + j;
+   if (!s->active || s->released)
+     return;
+   s->released = 1;
+-  if (p->filtered[j]) {
++  /* Hw 1cad5..1cafc updates the WT filter stage with the amplitude
++     gate. No release is dispatched for an idle envelope or XOF. */
++  const ma2_wt *wt = j >= FM && p->reference_mode
++                         ? &p->wt[(j - FM) / 8].wt[j % 8]
++                         : NULL;
++  if (p->filtered[j] && (!wt || (wt->v[104] && !wt->v[69]))) {
+     for (int k = 0; k < 4; k++) {
+       /* On MA5 an FM operator with XOF set ignores key-off on both

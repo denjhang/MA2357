@@ -1,0 +1,28 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1234,5 +1234,6 @@
+   int packed_setup = p->model == 5 && p->reference_mode && e->setup &&
+                      n >= 6 && v[2] == 6 && v[n - 1] == 247;
+   int tail_overlap = packed_setup && n >= 16 && !(n & 15);
++  int partial_group = packed_setup && (n & 7);
+   if (p->model == 5 && n >= 6 && !memcmp(v, "\x43\x79\x06\x7f", 4)) {
+     if (n == 6 && v[4] == 127)
+@@ -1319,5 +1320,17 @@
+     unsigned format = packed_setup && p->mobile_gain && !p->numbered_hps &&
+                       v[6] == 3 ? 0 : v[6];
+-    s->n = ma2_decode(format, v + 7, n - 8, s->p, 65535);
++    /* Smw5 74873..74887 allocates an even number of bytes. A partial
++       packed group with odd decoded length leaves one zero byte in RAM
++       before the next descriptor. Hw 1bbbe reads that ADPCM byte when
++       the programmed endpoint extends into the alignment padding. */
++    size_t bytes = n - 8;
++    if (partial_group && !format && (bytes & 1) && bytes < 32767) {
++      uint8_t *end = p->input + (v - p->input) + n - 1;
++      uint8_t saved = *end;
++      *end = 0;
++      s->n = ma2_decode(0, v + 7, bytes + 1, s->p, 65535);
++      *end = saved;
++    } else
++      s->n = ma2_decode(format, v + 7, bytes, s->p, 65535);
+     if (tail_overlap && format == 0 && s->n == 2 * (n - 8)) {
+       s->packed_adpcm = p->input + (v - p->input) + 7;

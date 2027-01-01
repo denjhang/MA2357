@@ -1,0 +1,16 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -369,7 +369,12 @@
+           channel *q=p->ch+ch;
+-          if (c->events==1 && e.a==7)q->gain_pos=q->gain_target=ma5_gain_index(e.b);
++          /* Smw5 100c9330 quantizes even a unity master/expression.
++             The first CC7 seeds the ramp with that register value. */
++          if (c->events==1 && e.a==7) {
++            unsigned level=ma5_level(ma5_level(e.b,p->master),q->exp);
++            q->gain_pos=q->gain_target=ma5_gain_index(level);
++          }
+           if (event(p,&e))return 0;
+           if (!c->seen && h->tick==4) {
+             q->gain_pos=q->gain_target;
+             memcpy(q->pan_pos,q->pan_target,sizeof q->pan_target);
+           }

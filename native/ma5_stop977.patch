@@ -1,0 +1,30 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -14,6 +14,7 @@
+   write_op *ops;
+   size_t capacity, count, index;
+   uint32_t clips, origin;
++  uint64_t stop;
+   int mobile, pro;
+   unsigned mobile_wt;
+   unsigned al; /* reserved channel + 1, zero when absent */
+@@ -42,6 +43,12 @@
+     return 1;
+   write_op op = {.ms = (uint32_t)e->ms, .index = (uint32_t)c->index++,
+                  .channel = ch, .note = e->a};
++  /* At the Pro stop only the elapsed time is needed. Preserve an
++     index for the tail delay, without projecting the following reset. */
++  if (c->pro && op.ms >= c->stop) {
++    c->ops[c->count++] = op;
++    return 0;
++  }
+   if (c->mobile && !op.index) {
+     if (op.ms || e->status != 240 || !e->setup || e->length != 6 ||
+         memcmp(e->data, "\x43\x79\x06\x7f\x7f\xf7", 6))
+@@ -250,5 +257,6 @@
+   ma5_fifo_command *cmd = NULL;
+   ma5_event_delay *result = NULL;
++  c.stop = end;
+   if (!c.ops || ma_score_file(data, size, &info, collect, &c, NULL) ||
+       c.index != events)
+     goto done;

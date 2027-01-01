@@ -1,0 +1,63 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -92,7 +92,8 @@
+   const uint8_t *mobile_setup;
+   uint8_t declared[256], stream_pan[256];
+   playback stream[4];
+-  unsigned stream_lane;
++  unsigned stream_lane, stereo_switch, second_pan;
++  int pro_stereo;
+   uint8_t inactive_adpcm[33], mono_adpcm[33], mate[33];
+   unsigned mobile_wt, wt_override;
+   gate *stream_off;
+@@ -638,6 +639,7 @@
+       if (p->mobile_gain && data[i + 8] == 1 && data[i + 9] == 0x33)
+         p->extra_pages |= MA5_EXTRA_FM;
+       p->pro_fifo = !data[i + 8] && data[i + 9] == 0x34;
++      p->pro_stereo = !data[i + 8] && data[i + 9] == 0x36;
+       p->mobile_fifo = p->mobile_gain && !data[i + 8] &&
+                        (data[i + 9] == 0x32 || data[i + 9] == 0x33);
+       p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;
+@@ -805,6 +807,10 @@
+       continue;
+     }
+     channel *c = &p->ch[v->ch];
++    /* A second latch in the stereo-to-mono tick retains the original
++       channel's pan source. Keep the gate channel and velocity separate. */
++    if (j == 1 && p->second_pan)
++      c = &p->ch[p->second_pan - 1];
+     unsigned a = ma2_attenuation(c->vol) + ma2_attenuation(c->exp) +
+                  ma2_attenuation(p->master) + ma2_attenuation(v->velocity);
+     ma2_pcm gain = {0};
+@@ -1706,7 +1712,9 @@
+         if (!v->source || v->end <= p->frame)
+           continue;
+         if (p->clips[clip_id].channels == 2 || v->source->channels == 2) {
+-          v->end = p->frame;
++          /* A stereo key uses register 1d6. A mono key on 1d7
++             finishes its last millisecond before the new latch. */
++          v->end = p->frame + (p->pro_stereo && p->mtr6_gain ? 48 : 0);
+           continue;
+         }
+         if (v->end == p->frame + 48)
+@@ -1726,6 +1734,20 @@
+       j = (int)p->stream_lane;
+       if (p->stream[j].source && p->stream[j].end > p->frame + 48)
+         j ^= 1;
++      if (p->pro_stereo && p->mtr6_gain) {
++        playback *left = p->stream;
++        if (p->clips[clip_id].channels == 2)
++          j = 0;
++        if (j == 0) {
++          p->stereo_switch = left->source && left->source->channels == 2 &&
++                             left->end > p->frame && p->clips[clip_id].channels == 1;
++        } else {
++          p->second_pan = p->stereo_switch && left->source &&
++              left->begin == p->frame + 48ull * (1 + p->latch_delay) ?
++              1 + left->ch : 0;
++          p->stereo_switch = 0;
++        }
++      }
+       p->stream_lane = (unsigned)j;
+       end = UINT64_MAX;
+     } else {

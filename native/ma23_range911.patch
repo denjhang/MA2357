@@ -1,0 +1,16 @@
+--- a/native/hps.c
++++ b/native/hps.c
+@@ -2142,9 +2142,10 @@
+   if (!e->gate)
+     return;
+   int stream = mobile_stream_key(drum, note);
+-  /* MA2 18b6f / MA3 1061f: FF also covers ignored Mwa registrations.
+-     No gate is queued, even for a velocity mapped to zero. */
+-  if (stream >= 0 && !p->clips[stream + 1].pcm)
++  /* MA2 18abb / MA3 1056b: stream keys above slot 31 take the
++     same no-release path as FF slots (18b6f / 1061f), even when
++     velocity maps to zero. Neither queues a gate. */
++  if (stream == MOBILE_IGNORE || (stream >= 0 && !p->clips[stream + 1].pcm))
+     p->gates[e->order].kind = GATE_NO_STREAM;
+   if (!vel && stream != MOBILE_NOTE) {
+     /* MA2 22a82 / MA3 1acd2 handle zero velocity as a stop. The

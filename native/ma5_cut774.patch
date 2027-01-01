@@ -1,0 +1,60 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -126,7 +126,8 @@
+ }
+ 
+ static int multi737_merge(const ma5_multi662 *m,ma_score_info *info,player *p,
+-                          atr685_queue *audio) {
++                          atr685_queue *audio, uint32_t *measure,
++                          const uint32_t *limit) {
+   static const uint8_t expression[16]={0,0,31,39,47,55,63,71,79,87,95,103,111,119,127,127};
+   static const uint8_t modulation[16]={0,0,8,16,24,32,40,48,56,64,72,80,96,112,127,0};
+   const ma5_hps635 *setup=m->track;
+@@ -167,6 +168,12 @@
+     if (t<0) break;
+     multi662_cursor *c=cur+t;
+     const ma5_hps635 *h=m->track+t;
++    /* Smw5 78df1: the first head was already loaded. A successor
++       at the numbered track's own end tick must not be dispatched. */
++    if (limit && c->events && c->seen && limit[t] && c->ms>=limit[t]) {
++      c->done=1;
++      continue;
++    }
+     if (++a.events>1000000) return 0;
+     /* One pending head per track. A successor at the same time
+        joins behind every previously queued event, including CCs. */
+@@ -333,7 +340,10 @@
+     }
+     if (c->i>h->stop || !multi662_next(h,c))return 0;
+   }
+-  for (unsigned t=0;t<4;t++)if (cur[t].ms>a.ms)a.ms=cur[t].ms;
++  for (unsigned t=0;t<4;t++) {
++    if (measure)measure[t]=cur[t].ms;
++    if (cur[t].ms>a.ms)a.ms=cur[t].ms;
++  }
+   if (!a.ms || !a.notes)return 0;
+   a.end=1;
+   *info=a;
+@@ -341,7 +351,12 @@
+ }
+ 
+ static int multi662_score(const ma5_multi662 *m,ma_score_info *info,player *p) {
+-  if (!m->audio)return multi737_merge(m,info,p,NULL);
++  /* 72690 mode 2 measures up to sp: or four zero bytes. Measure
++     without dispatching audio. The original still validates the tail. */
++  uint32_t end[4]={0};
++  ma_score_info measured={0};
++  if (!multi737_merge(m,&measured,NULL,NULL,end,NULL))return 0;
++  if (!m->audio)return multi737_merge(m,info,p,NULL,NULL,end);
+   ma_score_info atr={0};
+   atr685_queue audio={0};
+   int ok=!ma5_atr_body685(m->audio,m->audio_size,&atr,atr685_collect,&audio) &&
+@@ -355,7 +370,7 @@
+     memset(p->stream_pan,128,sizeof p->stream_pan);
+     for (size_t i=0;i<audio.count;i++) audio.events[i].channel=16;
+   }
+-  ok=ok && multi737_merge(m,info,p,&audio) && atr.ms==info->ms &&
++  ok=ok && multi737_merge(m,info,p,&audio,NULL,end) && atr.ms==info->ms &&
+      info->events<=1000000-atr.events &&
+      (!p || (atr685_until(&audio,p,info->ms) && audio.next==audio.count));
+   if (ok) {

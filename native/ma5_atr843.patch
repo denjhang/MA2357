@@ -1,0 +1,26 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -42,10 +42,11 @@
+       tr=b+i+8;
+       track_size=len;
+     } else if (!memcmp(b+i,"ATR\0",4)) {
+-      /* Only the measured MTR01 + ATR00 pair: mono 8 kHz ADPCM,
+-         with a 4 ms tick for both triggers and gates. */
++      /* MTR01 + ATR00 uses the bounded mono ADPCM reader. Allow 4 and
++         8 kHz audio; both the trigger and gate retain the 4 ms clock. */
+       if (!tr || h->legacy || h->atr || len<6 ||
+-          memcmp(b+i+8,"\0\0\x11\0\2\2",6)) return 0;
++          (memcmp(b+i+8,"\0\0\x11\0\2\2",6) &&
++           memcmp(b+i+8,"\0\0\x10\0\2\2",6))) return 0;
+       h->atr=b+i+8;
+       h->atr_size=len;
+     } else if (memcmp(b+i,"CNTI",4) && memcmp(b+i,"OPDA",4))
+@@ -419,7 +420,7 @@
+   ma_score_info atr={0};
+   atr685_queue audio={0};
+   int ok=!ma5_atr_body685(h->atr,h->atr_size,&atr,atr685_collect,&audio) &&
+-         atr.stream==1 && atr.notes && atr.events<=1000000 &&
++         atr.stream && atr.stream<=32 && atr.notes && atr.events<=1000000 &&
+          hps685_score(h,info,p,&audio) && info->ms==atr.ms &&
+          info->events<=1000000-atr.events &&
+          (!p || (atr685_until(&audio,p,info->ms) && audio.next==audio.count));

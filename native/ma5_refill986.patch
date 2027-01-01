@@ -1,0 +1,15 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2829,10 +2829,10 @@
+     p.mobile_fifo = p.mobile_fifo && !p.delays && !first &&
+                     (!p.cue_stop || (!clips && !(p.extra_pages & MA5_EXTRA_FM)));
+     if (p.mobile_fifo)
+-      /* A Mobile stream packet can be requested after two equal
++      /* A Mobile packet can be requested after two equal
+          tails even when the next command has a later deadline. */
+       p.delays = ma5_mobile_delays(data, size, info.events, limit, p.extra_pages,
+-                                   clips, clips ? dense_fifo : NULL);
++                                   clips, dense_fifo);
+     if ((p.cue_stop || p.dense_kit || p.mobile_fifo) && p.delays)
+       p.limit += 48ull * p.delays[info.events - 1].on;
+   }

@@ -1,0 +1,127 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -12,6 +12,21 @@
+   unsigned tick, count, legacy, missing_crc;
+   uint8_t voice[16][82], bank[16], program[16];
+ } ma5_hps635;
++
++/* A terminal GTR00 is graphics only. Check the directory and
++   subchunk boundaries before allowing the score to end here. */
++static int graphics869(const uint8_t *p,size_t n) {
++  if (n<6 || memcmp(p,"\0\0\0\0\x10\0",6)) return 0;
++  static const char names[5][5]={"Gtsu","Gimd","Gsq\0","Gsq\x10","Gsq\x20"};
++  size_t off=6;
++  for (unsigned j=0;j<5;j++) {
++    if (n-off<8 || memcmp(p+off,names[j],4)) return 0;
++    size_t len=be32(p+off+4);
++    if (!len || len>n-off-8) return 0;
++    off+=8+len;
++  }
++  return off==n;
++}
+ 
+ static int hps635_read(ma5_hps635 *h, const uint8_t *b, size_t bytes, int missing_crc) {
+   if (bytes < 10 || memcmp(b, "MMMD", 4) || be32(b+4)>bytes-8)
+@@ -49,6 +64,9 @@
+            memcmp(b+i+8,"\0\0\x10\0\2\2",6))) return 0;
+       h->atr=b+i+8;
+       h->atr_size=len;
++    } else if (!memcmp(b+i,"GTR\0",4)) {
++      if (!tr || h->legacy || h->atr || i+len+8!=end ||
++          !graphics869(b+i+8,len)) return 0;
+     } else if (memcmp(b+i,"CNTI",4) && memcmp(b+i,"OPDA",4))
+       return 0;
+     i+=len+8;
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -1,5 +1,5 @@
+ /* Numbered Handy Phone tracks, after ma5_hps635.h. Restrict to a single
+-   shared 43 03 FM setup, ordinary events and the measured 4 ms clock. */
++   shared 43 03 FM setup and a common clock across all active parts. */
+ #ifndef MA5_MULTI662_H
+ #define MA5_MULTI662_H
+ typedef struct {
+@@ -16,8 +16,10 @@
+     const uint8_t *v=p+j+3;
+     if ((len!=18 && len!=28) || len>n-j-3 || v[0]!=67 || v[1]!=3 ||
+         (v[len-1]!=247 && (len!=18 || v[17]!=127))) return 0;
+-    if (len==28 && n-j==31 && h->count && v[2]==255 && v[3]==126 &&
+-        v[4]==255 && !memcmp(v+5,(const uint8_t[22]){0},22)) break;
++    /* Empty expansion slots may precede a later voice. No other
++       selector or nonzero payload is allowed as padding. */
++    if (len==28 && h->count && v[2]==255 && v[3]==126 &&
++        v[4]==255 && !memcmp(v+5,(const uint8_t[22]){0},22)) { j+=3+len; continue; }
+     if (v[2]>15 || h->count>=16) return 0;
+     unsigned id=h->count++;
+     h->bank[id]=v[3];
+@@ -36,12 +38,20 @@
+   memset(m,0,sizeof *m);
+   const size_t end=bytes-2;
+   for (size_t i=8;i<end;) {
++    /* An extra word inside the CRC can follow a complete numbered
++       directory. Only accept it after the full zero end marker. */
++    if (end-i==2 && m->mask>1 && !m->audio && !m->compatibility &&
++        i>=12 && !be32(b+i-4)) break;
+     if (end-i<8) return 0;
+     size_t n=be32(b+i+4);
+     if (n>end-i-8) return 0;
+     const uint8_t *tag=b+i,*tr=b+i+8;
+     i+=n+8;
+     if (!memcmp(tag,"CNTI",4) || !memcmp(tag,"OPDA",4)) continue;
++    if (!memcmp(tag,"GTR\0",4)) {
++      if (!m->mask || m->audio || i!=end || !graphics869(tr,n)) return 0;
++      continue;
++    }
+     /* A leading MTR00 is the alternate four-voice score. Check
+        its directory, but do not schedule it with numbered parts. */
+     if (!memcmp(tag,"MTR\0",4)) {
+@@ -65,19 +75,23 @@
+       /* ATR00 is a separate audio bus. Numbered voices keep their
+          absolute MTR slots even when a middle part is absent. The
+          same audio_parts_read decoder handles 4 kHz and 8 kHz. */
+-      if (m->mask<=1 || m->audio || n<6 || tr[0] || tr[1] ||
++      if (m->mask<=1 || m->track[0].tick!=4 || m->audio || n<6 || tr[0] || tr[1] ||
+           (tr[2]!=16 && tr[2]!=17) || tr[3] || tr[4]!=2 || tr[5]!=2)return 0;
+       m->audio=tr;
+       m->audio_size=n;
+       continue;
+     }
+     if (m->audio || memcmp(tag,"MTR",3) || !tag[3] || tag[3]>4 || n<6 ||
+-        tr[0] || tr[1] || tr[2]!=2 || tr[3]!=2) return 0;
++        tr[0] || tr[1] || tr[2]!=tr[3]) return 0;
++    unsigned tick=tr[2]==2 ? 4u : tr[2]==3 ? 5u :
++                  tr[2]==16 ? 10u : tr[2]==17 ? 20u :
++                  tr[2]==18 ? 40u : tr[2]==19 ? 50u : 0u;
++    if (!tick || (m->mask && m->track[0].tick!=tick)) return 0;
+     unsigned k=tag[3]-1;
+     if (m->mask>=(1u<<k) || (!m->mask && k)) return 0;
+     m->mask|=1u<<k;
+     ma5_hps635 *h=m->track+k;
+-    h->tick=4;
++    h->tick=tick;
+     h->stop=SIZE_MAX;
+     for (size_t j=6;j<n;) {
+       if (n-j<8) return 0;
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2413,7 +2413,7 @@
+   int multi = measured && rc == -18 &&
+               multi662_read(&multi_data,data,score_bytes) &&
+               multi662_score(&multi_data,&info,NULL);
+-  if (multi) { hps=1; hps_data.tick=4; }
++  if (multi) { hps=1; hps_data.tick=multi_data.track[0].tick; }
+   if (hps)
+     rc = 0;
+   int atr = measured && rc == -19;
+@@ -2474,9 +2474,9 @@
+   if (p.reference_mode)
+     memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
+   if (hps) {
+-    /* MTR01 11/11 keeps 20 ms score units but clocks the FIFO at
++    /* Numbered parts keep the score timebase but clock the FIFO at
+        10 ms. The original writes 0x9000 to ports 0x23 and 0x24. */
+-    p.fifo_tick = hps_data.tick == 20 ? 10 : hps_data.tick;
++    p.fifo_tick = hps_data.tick == 20 || (multi && hps_data.tick > 20) ? 10 : hps_data.tick;
+     p.hv_channel = 255;
+   } else
+     streams(&p, data, size);

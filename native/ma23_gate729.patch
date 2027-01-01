@@ -1,0 +1,35 @@
+--- a/native/hps.c
++++ b/native/hps.c
+@@ -19,7 +19,8 @@
+   int ch, cmd, value;
+ } event;
+ enum gate_kind {
+-  GATE_NONE, GATE_FM, GATE_WT, GATE_MONO, GATE_ZERO_VELOCITY, GATE_STREAM, GATE_MISSING_PATCH
++  GATE_NONE, GATE_FM, GATE_WT, GATE_MONO, GATE_ZERO_VELOCITY, GATE_STREAM,
++  GATE_MISSING_PATCH, GATE_NO_STREAM
+ };
+ typedef struct {
+   u32 time, index;
+@@ -2132,6 +2133,10 @@
+   if (!e->gate)
+     return;
+   int stream = mobile_stream_key(drum, note);
++  /* MA2 18b6f / MA3 1061f: FF also covers ignored Mwa registrations.
++     No gate is queued, even for a velocity mapped to zero. */
++  if (stream >= 0 && !p->clips[stream + 1].pcm)
++    p->gates[e->order].kind = GATE_NO_STREAM;
+   if (!vel && stream != MOBILE_NOTE) {
+     /* MA2 22a82 / MA3 1acd2 handle zero velocity as a stop. The
+        sequencer has already queued the corresponding gate end. */
+@@ -2625,6 +2630,11 @@
+     for (int j = 0; j < 2; j++)
+       if (p->stop[j] && p->stop[j] < next)
+         next = p->stop[j];
++    /* Do not split the mix at the end of a missing stream. A spurious
++       callback boundary can reset the 64-frame modulation interval. */
++    while (p->mobile && cut < p->gate_count && p->gates[cut].time < next &&
++           p->gates[cut].kind == GATE_NO_STREAM)
++      ++cut;
+     if (cut < p->gate_count && p->gates[cut].time < next)
+       next = p->gates[cut].time;
+     u32 left = frames(p, next) - frames(p, p->clock);

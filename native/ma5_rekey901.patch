@@ -1,0 +1,41 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1566,8 +1566,7 @@
+   }
+   /* Two explicit keys of the same linked pair may arrive on one
+      FIFO tick. Smw5 dispatches both links (four velocity calls).
+-     Reuse the two lanes before their first latch. An earlier or
+-     unrelated stream must still take the unsupported path. */
++     Reuse the two lanes before their first latch. */
+   int simultaneous_pair = mate && p->triggers == 2 && p->stream_count == 2 &&
+       p->stream_off[0].channel == ch && p->stream_off[1].channel == ch &&
+       p->stream_off[0].note == mate && p->stream_off[1].note == clip_id &&
+@@ -1575,10 +1574,26 @@
+       p->stream_off[1].off == p->stream_off[0].off &&
+       p->stream[0].begin == p->frame + 48ull * (1 + p->latch_delay) &&
+       p->stream[1].begin == p->stream[0].begin;
+-  if (mate && ((p->triggers && !simultaneous_pair) || p->stream_lanes != 2 ||
++  /* Smw5 75b30..75bbc emits both commands again when a different
++     channel retriggers the live pair. Steal both lanes in issue order
++     below. The older channels' key-offs cannot release these voices.
++     A pending gate on the new channel would alias its replacement. */
++  int rekey = 0;
++  if (mate && p->reference_mode && p->stream_count >= 2) {
++    const playback *a = p->stream, *b = p->stream + 1;
++    rekey = a->ch == b->ch && a->ch != ch && a->begin == b->begin &&
++            a->end > p->frame + 48 && b->end > p->frame + 48 &&
++            ((a->source == &p->clips[clip_id] && b->source == &p->clips[mate]) ||
++             (b->source == &p->clips[clip_id] && a->source == &p->clips[mate]));
++    for (size_t i = 0; rekey && i < p->stream_count; ++i)
++      if (p->stream_off[i].channel == ch)
++        rekey = 0;
++  }
++  if (mate && ((p->triggers && !simultaneous_pair && !rekey) ||
++               p->stream_lanes != 2 ||
+                p->clips[clip_id].channels != 1 || p->clips[mate].channels != 1 ||
+                !p->clips[mate].pcm || p->mate[mate] != clip_id || !e->gate)) {
+-    /* Do not certify overlapping pairs or unsupported sample types. */
++    /* Keep reporting ambiguous overlaps and unsupported sample types. */
+     p->unknown++;
+     mate = 0;
+   }

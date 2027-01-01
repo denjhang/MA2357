@@ -1,0 +1,18 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1661,11 +1661,11 @@
+   }
+   if (!t && p->model == 5 &&
+       (c->bank == 0 || c->bank == 124 || c->bank == 125)) {
+-    /* Smw5 d7706..d771b selects patch pages for a Mobile drum
+-       program. An absent custom key falls through to the standard
+-       percussion page, even if a nonzero program was requested. */
++    /* An explicit 125 kit selects custom patches above. Keys without
++       a custom definition use the default drum page on both MTR05
++       and MTR06. HPS has a separate patch-selection path. */
+     unsigned group = drum ? (c->bank == 0 ||
+-        (p->reference_mode && p->mobile_gain && !p->numbered_hps)
++        (p->reference_mode && !p->numbered_hps)
+         ? 0 : c->program) : c->sub;
+     /* MTR05 Smw5 0x100d76f0..0x100d774c: on bank MSB 0 the
+        melodic selector is zero for every CC32. Leave the pending

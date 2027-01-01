@@ -1,0 +1,25 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -199,7 +199,7 @@
+          Accept only the observed channels, bit widths and pair order. */
+       const uint8_t *q=h->seq+i;
+       if (!seen || h->n-i<8 || memcmp(q,"\xf0\x06\x43\x03\x90",5) ||
+-          (q[5]&252)!=176 || q[7]!=247)
++          ((q[5]&252)!=176 && (q[5]&252)!=192) || q[7]!=247)
+         return 0;
+       unsigned j=q[5]&3;
+       if (ordinary & (1u<<j)) {
+@@ -210,9 +210,11 @@
+       }
+       extended|=1u<<j;
+       unsigned prev=direct[j];
+-      unsigned word=(prev&0xff00u)|q[6];
++      int high=(q[5]&252)==192;
++      if (high && (!(prev&8192u) || q[6]!=((prev>>8)&31u))) return 0;
++      unsigned word=high ? (prev&~8192u) : (prev&0xff00u)|q[6];
+       i+=8;
+-      if (h->n-i>=10 && i!=h->stop &&
++      if (!high && h->n-i>=10 && i!=h->stop &&
+           !memcmp(h->seq+i,"\x00\xff\xf0\x06\x43\x03\x90",7) &&
+           h->seq[i+7]==192+j && h->seq[i+9]==247) {
+         if (h->seq[i+8]>=64) return 0;

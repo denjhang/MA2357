@@ -1,0 +1,24 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1302,5 +1302,21 @@
+   int tail_overlap = packed_setup && n >= 16 && !(n & 15);
+   int partial_group = packed_setup && (n & 7);
+   if (p->model == 5 && n >= 6 && !memcmp(v, "\x43\x79\x06\x7f", 4)) {
++    /* A packed Mobile 0C setup writes one signed 16-bit FM period.
++       The first mask follows the waveform selector, without a WT header. */
++    if (packed_setup && n == 2348 && v[4] == 12 &&
++        (v[5] == 15 || v[5] == 23 || v[5] == 31)) {
++      uint8_t raw[2048];
++      if (ma5_unpack7(raw, sizeof raw, v + 6, n - 7) != sizeof raw) {
++        p->unknown++;
++        return 0;
++      }
++      for (unsigned i = 0; i < 1024; ++i) {
++        int value = raw[2 * i] * 256 + raw[2 * i + 1];
++        p->waves.wave[v[5]][i] =
++            (int16_t)(value >= 32768 ? value - 65536 : value);
++      }
++      return 0;
++    }
+     if (n == 6 && v[4] == 127)
+       return 0;

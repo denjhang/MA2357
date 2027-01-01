@@ -1,0 +1,52 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -415,6 +415,19 @@
+     count = (unsigned)n * 2;
+     if (reference) {
+       s->duration = ma5_adpcm_ms((unsigned)n, s->step * s->channels) * 48;
++      /* Smw5 ae0fc..ae124 tests whether the play cursor crossed the
++         terminal byte at this IRQ. Unlike the fill cursor, no priming
++         page is subtracted. The hardware reports groups of 16 bytes.
++         Only apply to transfers longer than the verified silence
++         threshold (20 ms), not to short unregistered clips. */
++      if (s->channels == 2 && 50ull * n > s->rate) {
++        unsigned last = (unsigned)n - 1;
++        unsigned previous = last - (last % 992) % 128;
++        uint64_t frames = ma5_adpcm_ms(previous, s->step * 2) * 48;
++        uint64_t read_end = ((frames * s->step) >> 16) & ~UINT64_C(15);
++        if (read_end >= n)
++          s->duration = frames;
++      }
+       /* The HV service checks the nominal payload on a four-ms grid.
+          Interpolation and normal refill still use the quantized pitch. */
+       uint64_t rate = (uint64_t)s->rate * s->channels;
+@@ -452,13 +465,23 @@
+      128-byte IRQ (or page end) may already include the final byte,
+      because the millisecond cursor advances by whole 16-byte groups.
+      This affects only pad polarity, never the nominal stop deadline. */
+-  if (reference && s->channels == 2 && n > 992 &&
++  if (reference && s->channels == 2 && 50ull * n > s->rate &&
+       (type == 0x20 || type == 0x28)) {
+-    unsigned last = (unsigned)n - 1;
+-    unsigned previous = last - (last % 992) % 128;
+-    uint64_t written = ma5_stereo_fill_end(previous, s->step);
+-    if (written >= n)
+-      boundary = written;
++    if (n <= 992) {
++      /* Priming pads the entire page at once (ade1e). */
++      boundary = 992;
++    } else {
++      unsigned last = (unsigned)n - 1;
++      unsigned previous = last - (last % 992) % 128;
++      uint64_t written = ma5_stereo_fill_end(previous, s->step);
++      if (written >= n)
++        boundary = written;
++      /* Each pad call starts a new 0/8 pattern, including the two
++         writes across a page wrap (ae042 and ae0c3 to ad260). */
++      uint64_t page_end = (uint64_t)(last - last % 992) + 992;
++      if (boundary > page_end)
++        boundary = page_end;
++    }
+   }
+   for (unsigned j = 0; j < count; j++) {
+     if (type == 0x20 || type == 0x28) {

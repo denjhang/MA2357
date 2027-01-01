@@ -1,0 +1,207 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -3,6 +3,8 @@
+ #include "ma57_tone.h"
+ #include "ma_adpcm.h"
+ #include "ma_score.h"
++int ma5_prepare_score(uint8_t **, long *, ma_score_info *, int *);
++int ma5_mspi_window(const uint8_t *, size_t, uint64_t, uint64_t *, uint64_t *, uint32_t *);
+ #include "ma5_fifo.h"
+ #include "ma5_hv.h"
+ #include "ma_output.h"
+@@ -94,7 +96,7 @@
+   unsigned count, master, fm_notes, wt_notes, fallback, skipped, steals,
+       unknown, filters, peak, clipped;
+   uint64_t frame, first, limit;
+-  unsigned cue_stop, stream_tail, fifo_tick;
++  unsigned mobile_gain, cue_offset, cue_stop, stream_tail, fifo_tick;
+   int reference_mode, extra_pages;
+   ma5_event_delay *delays;
+   unsigned event_index, gate_delay, latch_delay;
+@@ -677,8 +679,9 @@
+ static void gain5(player *p, int j) {
+   slot *s = p->slots + j;
+   channel *c = p->ch + s->channel;
+-  /* M5_EmuSmw5 c4de0. Unity device volume still rounds via attenuation. */
+-  unsigned velocity = ma5_level(s->velocity, 127);
++  /* 0x100c4de0: MTR05 scales each velocity by the master level.
++     On MTR06 the master instead contributes to the channel gain. */
++  unsigned velocity = p->mobile_gain ? ma5_level(s->velocity, p->master) : ma5_level(s->velocity, 127);
+   unsigned gain = ma5_gain_head(c->gain_pos, c->gain_target);
+   unsigned pan[2];
+   pan_head(c, pan);
+@@ -712,7 +715,7 @@
+   if (p->model == 5) {
+     /* M5_EmuHw 4354 drops bit zero of the 12-bit FIFO multiplier. */
+     ratio = ma5_pitch_ratio(c);
+-    set_gain_target(c, p->master);
++    set_gain_target(c, p->mobile_gain ? 127 : p->master);
+     ma5_pan_indices(c->pan_target, c->pan);
+     if (!c->gain_set || !p->reference_mode) {
+       c->gain_pos = c->gain_target;
+@@ -919,14 +922,8 @@
+     /* At an explicit stop the synth is muted immediately. An active
+        stream latches its stop on the next millisecond, just like a gate.
+        Keep the original score limit for scheduling and speech service. */
+-    if (p->cue_stop && p->frame == p->limit) {
+-      for (int j = 0; j < 4; ++j) {
+-        const playback *v = p->stream + j;
+-        if (v->source && v->begin < p->frame && p->frame < v->end &&
+-            p->frame < v->audio_end)
+-          p->stream_tail = 48;
+-      }
+-    }
++    if (p->cue_stop && p->frame == p->limit && p->limit > p->first)
++      p->stream_tail = 48;
+     uint64_t output_end = p->limit + p->stream_tail;
+     int tail = p->frame >= p->limit && p->frame < output_end;
+     if (tail) {
+@@ -1061,7 +1058,7 @@
+     ma5_pan_indices(q->pan_target, q->pan);
+     q->gain_set = 1;
+     q->gain_pos = q->gain_target =
+-        ma5_gain_index(ma5_level(ma5_level(q->vol, p->master), q->exp));
++        ma5_gain_index(ma5_level(ma5_level(q->vol, p->mobile_gain ? 127 : p->master), q->exp));
+   }
+ }
+ static int exclusive(player *p, const ma_event *e) {
+@@ -1107,7 +1104,7 @@
+     if (p->reference_mode)
+       for (unsigned ch = 0; ch < 16; ch++)
+         if (p->ch[ch].gain_set)
+-          set_gain_target(p->ch + ch, p->master);
++          set_gain_target(p->ch + ch, p->mobile_gain ? 127 : p->master);
+     for (int j = 0; j < VOICES; j++)
+       if (p->slots[j].active)
+         controls(p, j);
+@@ -1255,7 +1252,26 @@
+   p->issued[j] = next.order;
+ }
+ 
++/* M5_EmuSmw5 0x1007640e calls 0x100c9370. This matches all 128
++   entries of the independently measured Mobile velocity map in hps.c.
++   Note re-use in ma_score retains the raw velocity, so map it once here. */
++static const uint8_t velocity_map[128] = {
++    0,   0,   16,  20,  23,  25,  28,  30,  32,  34,  36,  38,  39,  40,  43,
++    44,  45,  46,  48,  49,  51,  52,  54,  54,  55,  57,  57,  58,  60,  60,
++    62,  64,  64,  66,  66,  67,  67,  69,  69,  69,  71,  71,  74,  74,  76,
++    76,  76,  78,  78,  78,  80,  80,  80,  82,  82,  82,  85,  85,  85,  87,
++    87,  87,  90,  90,  90,  90,  93,  93,  93,  93,  95,  95,  95,  95,  98,
++    98,  98,  98,  101, 101, 101, 101, 101, 104, 104, 104, 104, 104, 107, 107,
++    107, 107, 107, 110, 110, 110, 110, 110, 110, 113, 113, 113, 113, 113, 116,
++    116, 116, 116, 116, 116, 120, 120, 120, 120, 120, 120, 120, 123, 123, 123,
++    123, 123, 123, 123, 127, 127, 127, 127};
+ static int note(player *p, const ma_event *e) {
++  ma_event mapped;
++  if (p->mobile_gain) {
++    mapped = *e;
++    mapped.b = velocity_map[e->b & 127];
++    e = &mapped;
++  }
+   unsigned ch = e->channel, note = e->a;
+   channel *c = &p->ch[ch];
+   const patch *t = NULL;
+@@ -1721,7 +1737,7 @@
+           p->frame >= p->first) {
+         c->gain_set = 1;
+         c->gain_pos = c->gain_target =
+-            ma5_gain_index(ma5_level(ma5_level(c->vol, p->master), c->exp));
++            ma5_gain_index(ma5_level(ma5_level(c->vol, p->mobile_gain ? 127 : p->master), c->exp));
+         ma5_pan_indices(c->pan_pos, c->pan);
+       }
+       c->pan = e->b;
+@@ -1822,7 +1838,7 @@
+     return 0;
+   }
+   if (p->reference_mode && c->gain_set)
+-    set_gain_target(c, p->master);
++    set_gain_target(c, p->mobile_gain ? 127 : p->master);
+   for (int j = 0; j < VOICES; j++)
+     if (p->slots[j].active && p->slots[j].channel == ch)
+       controls(p, j);
+@@ -1845,6 +1861,27 @@
+   le(fp, 16, 2);
+   fwrite("data", 1, 4, fp);
+   le(fp, frames * 4, 4);
++}
++/* Called after ma5_prepare_score validated the single track and
++   expanded format 1. Select the MTR05 control path for either encoding. */
++static int legacy_mobile(const uint8_t *b, size_t bytes) {
++  if (bytes < 10)
++    return 0;
++  size_t end = ((size_t)b[4]<<24 | (size_t)b[5]<<16 | b[6]<<8 | b[7]) + 6;
++  if (end > bytes - 2)
++    return 0;
++  for (size_t i=8; i<end;) {
++    if (end - i < 8)
++      return 0;
++    const uint8_t *p = b + i;
++    size_t n = (size_t)p[4]<<24 | (size_t)p[5]<<16 | p[6]<<8 | p[7];
++    if (n > end - i - 8)
++      return 0;
++    if (!memcmp(p, "MTR", 3))
++      return p[3] == 5 && n >= 20 && p[8] == 2;
++    i += n + 8;
++  }
++  return 0;
+ }
+ static int render(int argc, char **argv, int check) {
+   unsigned wt = 4, stream = 1, measured = 0;
+@@ -1899,9 +1936,9 @@
+     return 2;
+   }
+   fclose(in);
+-  ma_score_info info;
++  ma_score_info info = {0};
+   int crc = 0;
+-  int rc = ma_score_file(data, size, &info, NULL, NULL, &crc);
++  int rc = ma5_prepare_score(&data, &size, &info, &crc);
+   if (rc || info.ms > 3600000 || info.events > 1000000) {
+     fprintf(stderr, "unsupported score rc=%d offset=%u\n", rc, info.offset);
+     free(data);
+@@ -1941,6 +1978,7 @@
+   }
+   p.input = data;
+   p.reference_mode = p.model == 5 && measured;
++  p.mobile_gain = p.reference_mode && legacy_mobile(data, (size_t)size);
+   if (p.reference_mode)
+     memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
+   streams(&p, data, size);
+@@ -1959,8 +1997,11 @@
+     ma5_hv_port_init(&p.hv_port);
+   }
+   uint64_t first = 0, limit = info.ms;
+-  int has_window = p.model == 5 && measured &&
++  int has_window = p.reference_mode &&
+                    ma5_score_window(data, size, info.ms, &first, &limit);
++  if (p.mobile_gain && !has_window) {
++    has_window = ma5_mspi_window(data, size, info.ms, &first, &limit, &p.cue_offset);
++  }
+   p.first = first * 48;
+   p.limit = event_frame(&p, limit);
+   /* A valid Pro05 stop remains explicit when it coincides with EOF.
+@@ -2013,7 +2054,7 @@
+   }
+   /* Early cues reach the mute latch during the rest of the song.
+      A cue exactly at EOF has no later event to advance the clock. */
+-  if (!rc && p.cue_stop && limit == info.ms && p.frame == p.limit && p.triggers) {
++  if (!rc && p.cue_stop && limit == info.ms && p.frame == p.limit && p.limit > p.first) {
+     score_end += 48;
+     rc = run(&p, score_end);
+   }
+@@ -2038,6 +2079,15 @@
+       rc = run(&p, end);
+       score_end = end;
+     }
++  }
++  /* The original engine dispatches 0x7f on the mute tick. Count it
++     once, even when the last audible sample precedes the end of the score.
++     Existing ADPCM tails have already advanced the mixer past that point. */
++  if (!rc && p.reference_mode && !p.cue_stop && p.limit > p.first &&
++      p.frame == score_end && p.frame == p.limit && !p.stream_tail) {
++    p.stream_tail = 48;
++    score_end += 48;
++    rc = run(&p, score_end);
+   }
+   p.limit += p.stream_tail;
+   if (p.out && !rc && (p.stream_tail || p.limit != event_frame(&p, limit))) {

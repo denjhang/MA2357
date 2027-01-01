@@ -1,0 +1,105 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -4,7 +4,9 @@
+ #define MA5_MULTI662_H
+ typedef struct {
+   ma5_hps635 track[4];
+-  unsigned mask;
++  unsigned mask, compatibility;
++  const uint8_t *audio;
++  size_t audio_size;
+ } ma5_multi662;
+ 
+ static int multi662_setup(ma5_hps635 *h,const uint8_t *p,size_t n) {
+@@ -40,6 +42,32 @@
+     const uint8_t *tag=b+i,*tr=b+i+8;
+     i+=n+8;
+     if (!memcmp(tag,"CNTI",4) || !memcmp(tag,"OPDA",4)) continue;
++    /* A leading MTR00 is the alternate four-voice score. Check
++       its directory, but do not schedule it with numbered parts. */
++    if (!memcmp(tag,"MTR\0",4)) {
++      if (m->mask || m->compatibility || n<6 || tr[0] || tr[1] ||
++          tr[2]!=2 || tr[3]!=2) return 0;
++      unsigned found=0;
++      for (size_t j=6;j<n;) {
++        if (n-j<8) return 0;
++        size_t len=be32(tr+j+4);
++        if (!len || len>n-j-8) return 0;
++        unsigned bit=!memcmp(tr+j,"Mtsu",4)?1:!memcmp(tr+j,"Mtsq",4)?2:0;
++        if (!bit || (found&bit))return 0;
++        found|=bit;
++        j+=len+8;
++      }
++      if (found!=3)return 0;
++      m->compatibility=1;
++      continue;
++    }
++    if (!memcmp(tag,"ATR\0",4)) {
++      if (m->mask!=15 || m->audio || n<6 || tr[0] || tr[1] || tr[2]!=16 ||
++          tr[3] || tr[4]!=2 || tr[5]!=2)return 0;
++      m->audio=tr;
++      m->audio_size=n;
++      continue;
++    }
+     if (memcmp(tag,"MTR",3) || !tag[3] || tag[3]>4 || n<6 ||
+         tr[0] || tr[1] || tr[2]!=2 || tr[3]!=2) return 0;
+     unsigned k=tag[3]-1;
+@@ -70,6 +98,7 @@
+     if (!h->seq || h->start>=h->n || (h->stop!=SIZE_MAX &&
+         (h->stop<=h->start || h->stop>h->n))) return 0;
+   }
++  if (m->compatibility && !m->audio)return 0;
+   return m->mask>1 && m->track[0].count;
+ }
+ 
+@@ -96,7 +125,8 @@
+   return c->ms<=3600000;
+ }
+ 
+-static int multi662_score(const ma5_multi662 *m,ma_score_info *info,player *p) {
++static int multi737_merge(const ma5_multi662 *m,ma_score_info *info,player *p,
++                          atr685_queue *audio) {
+   static const uint8_t expression[16]={0,0,31,39,47,55,63,71,79,87,95,103,111,119,127,127};
+   static const uint8_t modulation[16]={0,0,8,16,24,32,40,48,56,64,72,80,96,112,127,0};
+   const ma5_hps635 *setup=m->track;
+@@ -142,6 +172,7 @@
+     c->events++;
+     unsigned op=h->seq[c->i++];
+     ma_event e={.ms=c->ms};
++    if (audio && p && c->seen && !atr685_until(audio,p,e.ms))return 0;
+     if (op==255) {
+       if (c->i>=h->n) return 0;
+       if (!h->seq[c->i]) c->i++;
+@@ -287,4 +318,32 @@
+   *info=a;
+   return 1;
+ }
++
++static int multi662_score(const ma5_multi662 *m,ma_score_info *info,player *p) {
++  if (!m->audio)return multi737_merge(m,info,p,NULL);
++  ma_score_info atr={0};
++  atr685_queue audio={0};
++  int ok=!ma5_atr_body685(m->audio,m->audio_size,&atr,atr685_collect,&audio) &&
++         atr.stream==1 && atr.notes && atr.events<=1000000;
++  if (ok && p) {
++    /* The 16 melodic channels include channel 9. Route ATR controls
++       and sample triggers through a separate channel and stream bus. */
++    p->ch[16].bank=125;
++    p->ch[16].vol=99;
++    p->stream_scale=1;
++    memset(p->stream_pan,128,sizeof p->stream_pan);
++    for (size_t i=0;i<audio.count;i++) audio.events[i].channel=16;
++  }
++  ok=ok && multi737_merge(m,info,p,&audio) && atr.ms==info->ms &&
++     info->events<=1000000-atr.events &&
++     (!p || (atr685_until(&audio,p,info->ms) && audio.next==audio.count));
++  if (ok) {
++    info->notes+=atr.notes;
++    info->events+=atr.events;
++    info->channels|=1u<<16;
++    info->stream=atr.stream;
++  }
++  free(audio.events);
++  return ok;
++}
+ #endif

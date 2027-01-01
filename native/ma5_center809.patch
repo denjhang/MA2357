@@ -1,0 +1,34 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -286,7 +286,7 @@
+       if (gate && c->seen) {
+         unsigned j=op>>6,ch=4u*(unsigned)t+j;
+         if (!c->selected[j] ||
+-            ((c->direct[j]&8192u) && (!c->until[j] || c->until[j]>e.ms))) return 0;
++            (!m->audio && (c->direct[j]&8192u) && (!c->until[j] || c->until[j]>e.ms))) return 0;
+         c->until[j]=e.ms+(uint32_t)gate*h->tick;
+         if (c->direct[j]) {
+           if (p) {
+@@ -378,7 +378,7 @@
+     memset(p->stream_pan,128,sizeof p->stream_pan);
+     for (size_t i=0;i<audio.count;i++) audio.events[i].channel=16;
+   }
+-  ok=ok && multi737_merge(m,info,p,&audio,NULL,end) && atr.ms==info->ms &&
++  ok=ok && multi737_merge(m,info,p,&audio,NULL,end) && atr.ms<=info->ms &&
+      info->events<=1000000-atr.events &&
+      (!p || (atr685_until(&audio,p,info->ms) && audio.next==audio.count));
+   if (ok) {
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2273,7 +2273,10 @@
+     c->pan = e->b;
+   else if (e->a == 11)
+     c->exp = e->b;
+-  if (e->a == 10)
++  /* The numbered ATR bus starts with pan bypassed. An initial
++     center control preserves it. Later pan writes still take effect. */
++  if (e->a == 10 && !(p->numbered_hps && e->channel == 16 &&
++                      e->ms == 0 && e->b == 64))
+     memset(p->stream_pan, 255, sizeof p->stream_pan);
+   return 0;
+ }

@@ -1,0 +1,56 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -95,6 +95,7 @@
+   unsigned stream_lane, stereo_switch, second_pan;
+   int pro_stereo;
+   uint8_t inactive_adpcm[33], mono_adpcm[33], mate[33];
++  uint8_t declined_codec[33];
+   unsigned mobile_wt, wt_override;
+   gate *stream_off;
+   size_t stream_count, stream_capacity;
+@@ -720,6 +721,34 @@
+             }
+             if (!memcmp(q + k, "Mwa", 3))
+               p->declared[id] = 1;
++            /* Smw5 74423..74431: the Mobile Mwa directory only accepts
++               PCM8 (01 / 11) and ADPCM (20). 03, 09 and 28 are decodable
++               elsewhere, but never reach the registration call here.
++               A rejected duplicate does not cancel an earlier entry. */
++            if (mobile_dir && (q[k + 8] & 127) != 0x20) {
++              unsigned type = q[k + 8] & 127;
++              unsigned hz = q[k + 9] * 256u + q[k + 10];
++              /* 74478..744bc: 20 ms minimum, strictly exceeded. Profile
++                 3 declines stereo regardless of sample rate. */
++              if ((type != 1 && type != 17) || (q[k + 8] & 128) ||
++                  hz < 4000 || hz > 12000 || bytes - 3 <= hz / 50u) {
++                p->declined_codec[id] = 1;
++                p->unknown++;
++                k += 8 + bytes;
++                continue;
++              }
++              /* Each accepted PCM write replaces the addressed slot,
++                 including a prior ADPCM recording with the same ID. */
++              clip next = {0};
++              if (decode_clip(&next, q + k + 8, bytes, 1, 0)) {
++                free(p->clips[id].pcm);
++                p->clips[id] = next;
++                p->mono_adpcm[id] = p->inactive_adpcm[id] = 0;
++              } else
++                p->unknown++;
++              k += 8 + bytes;
++              continue;
++            }
+             int mobile5 = p->mobile_gain && data[i + 3] == 5 && body[0] == 2;
+             int mobile_adpcm =
+                 p->model == 5 && p->reference_mode && !p->numbered_hps &&
+@@ -1633,6 +1662,10 @@
+         p->inactive_streams++;
+         return 1;
+       }
++      /* 75a50..75a6f: no assigned slot emits 1e. Retain the
++         unsupported-format and skipped-note diagnostics as well. */
++      if (clip_id <= 32 && p->declined_codec[clip_id])
++        p->inactive_streams++;
+       if (clip_id <= 32 && p->declared[clip_id])
+         return 0;
+       p->inactive_streams++;

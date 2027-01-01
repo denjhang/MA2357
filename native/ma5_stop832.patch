@@ -1,0 +1,21 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2167,7 +2167,17 @@
+       break;
+     case 120:
+     case 123:
+-      if (p->model == 5 && e->a == 120)
++      /* Smw5 sends the stream stop (0x1d6 = 0x80) on CC120/123.
++         Like a scheduled stop, it reaches the mixer one tick later. */
++      if (p->model == 5 && p->reference_mode) {
++        for (unsigned i = 0; i < 2; ++i) {
++          playback *v = &p->stream[i];
++          if (v->source && v->ch == ch && v->end > p->frame + 48) {
++            v->end = p->frame + 48;
++            p->stream_lane = i;
++          }
++        }
++      } else if (p->model == 5 && e->a == 120)
+         for (int i = 0; i < 4; i++)
+           if (p->stream[i].ch == ch)
+             p->stream[i].source = NULL;

@@ -1,0 +1,15 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1349,8 +1349,11 @@
+     /* The initial master write commits the channel levels. Subsequent
+        CC7/CC10 writes at the same timestamp ramp from these values. */
+     if (p->reference_mode && !p->frame && !p->started) {
+-      latch_initial_levels(p);
++      /* On MTR05, sequence master 0x17 only changes key-on velocity.
++         Earlier channel writes still ramp from the setup value. */
++      if (!p->mobile_gain || p->numbered_hps || e->setup || m7)
++        latch_initial_levels(p);
+       /* A zero-origin MTR06 PC or CC7 before the first master has
+          already primed the initial gain. Ramp to the new target from
+          that position, retaining the ordinary pan and volume targets. */
+       if (p->mtr6_prime == 1 && !p->first && !p->initial_master && !e->setup && !m7)

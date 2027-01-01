@@ -1,0 +1,13 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -626,6 +626,10 @@
+     if (n >= 2 && !memcmp(data + i, "CNTI", 4))
+       {
+       p->extra_pages = ma5_extra_pages(data[i + 9]);
++      /* Smw5 0xcb366 uses 32 FM slots also for Mobile CNTI 0133.
++         Keep the 0033 custom-kit timing and WT limits independent. */
++      if (p->mobile_gain && data[i + 8] == 1 && data[i + 9] == 0x33)
++        p->extra_pages |= MA5_EXTRA_FM;
+       p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;
+     }
+     if (!memcmp(data + i, "MTR", 3)) {

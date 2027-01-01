@@ -1,0 +1,12 @@
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -112,5 +112,7 @@
+-    /* CC1 modulation and Pro CC64 sustain write one register even at zero. */
+-    if (((c->mobile || c->pro) && e->a == 1) || (c->pro && e->a == 64)) {
++    /* Smw5 emits four port-1 bytes per CC1 or CC64 in both modes.
++       Mobile CC64 writes the channel register at 0xe0 + ch and
++       contributes to the two initial packets and the next refill. */
++    if ((c->mobile || c->pro) && (e->a == 1 || e->a == 64)) {
+       op.kind = CONTROL;
+       break;
+     }

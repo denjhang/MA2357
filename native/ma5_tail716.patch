@@ -1,0 +1,58 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -397,7 +397,8 @@
+   unsigned byte = sample / 2;
+   return ((byte - (byte < boundary ? n : boundary)) & 1) * 8;
+ }
+-static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference) {
++static int decode_clip(clip *s, const uint8_t *p, size_t n, int reference,
++                       int mobile_adpcm) {
+   if (n <= 3 || s->pcm)
+     return 0;
+   unsigned type = p[0] & 127;
+@@ -429,6 +430,13 @@
+         if (read_end >= n)
+           s->duration = frames;
+       }
++      /* Smw5 ae0db..ae1f3. The first refill after priming an
++         exhausted stream only arms the stop check. If the read cursor
++         has already crossed the endpoint, the next crossing is one
++         992-byte page later. An explicit gate can still cut it short. */
++      if (mobile_adpcm && n <= 128)
++        s->duration = ma5_adpcm_ms(992u + (unsigned)n,
++                                   s->step * s->channels) * 48;
+       /* The HV service checks the nominal payload on a four-ms grid.
+          Interpolation and normal refill still use the quantized pitch. */
+       uint64_t rate = (uint64_t)s->rate * s->channels;
+@@ -651,9 +659,11 @@
+               p->declared[q[k + 3]] = 1;
+             unsigned id = q[k + 3];
+             int mobile5 = p->mobile_gain && data[i + 3] == 5 && body[0] == 2;
+-            if (p->model == 5 && p->reference_mode && !p->numbered_hps &&
++            int mobile_adpcm =
++                p->model == 5 && p->reference_mode && !p->numbered_hps &&
+                 (mobile5 || p->mtr6_gain) && !memcmp(q + k, "Mwa", 3) &&
+-                id && id <= 32 && bytes >= 4 && (q[k + 8] & 127) == 0x20) {
++                id && id <= 32 && bytes >= 4 && (q[k + 8] & 127) == 0x20;
++            if (mobile_adpcm) {
+               unsigned hz = q[k + 9] * 256u + q[k + 10];
+               int stereo = (q[k + 8] & 128) != 0;
+               if (ma5_inactive_adpcm(hz, bytes - 3, stereo, mobile5)) {
+@@ -666,7 +676,7 @@
+             }
+             if (memcmp(q + k, "Mwa", 3) ||
+                 !decode_clip(p->clips + q[k + 3], q + k + 8, bytes,
+-                             p->reference_mode))
++                             p->reference_mode, mobile_adpcm))
+               p->unknown++;
+             k += 8 + bytes;
+           }
+@@ -2184,7 +2194,7 @@
+     header[1] = (uint8_t)(e->gate >> 8);
+     header[2] = (uint8_t)e->gate;
+     memcpy(header + 3, e->data, e->length);
+-    int ok = decode_clip(&p->clips[e->a], header, e->length + 3, 1);
++    int ok = decode_clip(&p->clips[e->a], header, e->length + 3, 1, 0);
+     free(header);
+     return !ok;
+   }

@@ -1,0 +1,17 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2003,9 +2003,11 @@
+        the first ramped writes even before the first note. */
+     if (p->reference_mode && !p->started && e->status == 255 && e->a == 0 &&
+         p->frame == p->first &&
+-        /* With no seek, a zero-time NOP after the master write leaves
+-           the MTR06 CC7 ramp in progress. A cue starts a new ramp. */
+-        !(p->mtr6_gain && !p->first && p->initial_master))
++        /* A zero-time NOP after the initial master write leaves Mobile
++           CC7/pan ramps in progress, even if MspI st points past that
++           NOP at time zero. A positive-time seek retains the latch. */
++        !((p->mtr6_gain || (p->mobile_gain && !p->numbered_hps)) &&
++          !p->first && p->initial_master))
+       latch_initial_levels(p);
+     return e->status == 240 ? exclusive(p, e) : 0;
+   case 8:

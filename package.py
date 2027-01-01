@@ -7,6 +7,31 @@ PRODUCTS = {
     "native/ma57render.exe", "native/test.exe", "native/state_dump.exe",
     "native/ma123.exe", "native/ma1track.exe",
 }
+WINAMP_SOURCES = {
+    "README.md", "build.py", "build_early.py", "build_late.py",
+    "in_ma2357.c", "test_host.c", "mix.h", "stream.h",
+}
+
+def extract_sources(tree):
+    root=Path(__file__).resolve().parent
+    rev=sp.check_output(["git","rev-parse","HEAD"],cwd=root,text=True).strip()
+    raw=sp.check_output(["git","archive","--format=zip",rev],cwd=root)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        sources={p.filename for p in z.infolist() if not p.is_dir()}
+        for name in sources:
+            p=Path(name)
+            if p.parent==Path("native/winamp") and p.name in WINAMP_SOURCES:
+                continue
+            if (p.parent not in (Path("."),Path("native"))
+                or p.name.lower()=="ma1_local_bank.h"
+                or (p.suffix.lower() not in {".c",".h",".inc",".patch",".md",".py",".ps1",".csv",".txt"}
+                    and name not in {".gitignore",".gitattributes","LICENSE"})):
+                raise ValueError("Unexpected source file "+name)
+        z.extractall(tree)
+    return rev,sources
+
+def build_native(folder):
+    checked_run(folder,"powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","native/build.ps1")
 
 def checked_run(folder, *command):
     # Running against a working copy's private helper scripts can hide missing files.
@@ -31,7 +56,6 @@ def smoke(folder):
 def main():
     if not __debug__ or len(sys.argv)!=2 or not re.fullmatch(r"v\d+\.\d+\.\d+",sys.argv[1]):
         raise SystemExit("Usage: python package.py vMAJOR.MINOR.PATCH (assertions required)")
-    rev=sp.check_output(["git","rev-parse","HEAD"],text=True).strip()
     version=sys.argv[1]
     out=Path("dist")
     out.mkdir(exist_ok=True)
@@ -39,17 +63,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=out) as staging, tempfile.TemporaryDirectory() as d:
         candidate=Path(staging)/archive.name
         tree=Path(d)
-        with zipfile.ZipFile(io.BytesIO(sp.check_output(["git","archive","--format=zip",rev]))) as z:
-            sources={p.filename for p in z.infolist() if not p.is_dir()}
-            for name in sources:
-                p=Path(name)
-                if (p.parent not in (Path("."),Path("native"))
-                    or p.name.lower()=="ma1_local_bank.h"
-                    or (p.suffix.lower() not in {".c",".h",".inc",".patch",".md",".py",".ps1",".csv",".txt"}
-                        and name not in {".gitignore",".gitattributes","LICENSE"})):
-                    raise ValueError("Unexpected source file "+name)
-            z.extractall(tree)
-        checked_run(d,"powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","native/build.ps1")
+        rev,sources=extract_sources(tree)
+        build_native(d)
         for target in ("ma123","ma1track"):
             checked_run(d,sys.executable,"-B",f"native/build_{target}.py","--public",
                         "--output",f"native/{target}.exe")

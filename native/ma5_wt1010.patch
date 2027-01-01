@@ -1,0 +1,20 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2036,12 +2036,13 @@
+     j = allocate(p, kind, filter != NULL || p->filter_ch == ch);
+   if (p->reference_mode) {
+     slot *s = p->slots + j;
+-    /* FM stealing replaces the oscillator, but the sequencer still
+-       delivers its old channel/key gate. WT hats only inherit gates
+-       for a repeated key, never from another hat. */
++    /* A stolen Mobile WT voice loses its oscillator, not the channel
++       and key in the sequencer's gate queue. A percussion group cut
++       at Smw5 c98a0 only carries the gate for an identical key. */
++    int wt_steal = j >= FM && p->mobile_gain && !p->numbered_hps && !recut;
+     if ((s->active || (j < FM && !p->mobile_gain && p->issued[j])) &&
+         !s->released && s->off > p->frame &&
+-        (j < FM || (s->channel == ch && s->note == note))) {
++        (j < FM || wt_steal || (s->channel == ch && s->note == note))) {
+       if (p->gate_count == p->gate_capacity) {
+         size_t cap = p->gate_capacity ? 2 * p->gate_capacity : 8;
+         if (cap < p->gate_capacity || cap > SIZE_MAX / sizeof(gate))

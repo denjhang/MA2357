@@ -1,0 +1,101 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -49,8 +49,8 @@
+     if (tr[2]!=2 && tr[2]!=16 && tr[2]!=18) return 0;
+     h->tick=tr[2]==2 ? 4u : tr[2]==16 ? 10u : 40u;
+   } else {
+-    if (tr[2]!=2 && tr[2]!=3) return 0;
+-    h->tick=tr[2]==3 ? 5u : 4u;
++    if (tr[2]!=2 && tr[2]!=3 && tr[2]!=16 && tr[2]!=17) return 0;
++    h->tick=tr[2]==16 ? 10u : tr[2]==17 ? 20u : tr[2]==3 ? 5u : 4u;
+   }
+   int setup=0, cue=0;
+   for (size_t i=6; i<track_size;) {
+@@ -132,6 +132,7 @@
+   int seen=0, finished=0, octave[4]={0};
+   uint8_t bank_id[4]={0}, selected[4]={0};
+   unsigned direct[4]={0}, ordinary=0, extended=0;
++  uint32_t until[4]={0};
+   ma_score_info a={0};
+   a.format=2;
+   a.setup=h->count;
+@@ -158,7 +159,7 @@
+   while (i<h->n) {
+     if (i==h->start) {
+       origin=ms;
+-      if (p && h->legacy && origin) latch_initial_levels(p);
++      if (p && (h->legacy || h->tick>=10) && origin) latch_initial_levels(p);
+       seen=1;
+     }
+     if (i==h->stop || (h->n-i>=4 && !be32(h->seq+i))) {
+@@ -186,6 +187,13 @@
+         i+=8;
+         continue;
+       }
++      /* The numbered HPS parser consumes the 43 03 91 channel
++         extension without issuing another note. */
++      if (h->n-i>=8 && !memcmp(h->seq+i,"\xf0\x06\x43\x03\x91",5) &&
++          (h->seq[i+5]&252)==24 && h->seq[i+7]==247) {
++        i+=8;
++        continue;
++      }
+       /* MA5 43 03 90. C holds key-on, block, and the upper F-number.
+          A lone B write changes pitch without restarting the oscillator.
+          Accept only the observed channels, bit widths and pair order. */
+@@ -194,7 +202,12 @@
+           (q[5]&252)!=176 || q[7]!=247)
+         return 0;
+       unsigned j=q[5]&3;
+-      if (ordinary & (1u<<j)) return 0;
++      if (ordinary & (1u<<j)) {
++        /* A completed regular gate can precede direct pitch on the same
++           channel. A still-active regular gate is not an implicit C write. */
++        if (until[j]>e.ms) return 0;
++        ordinary&=~(1u<<j);
++      }
+       extended|=1u<<j;
+       unsigned prev=direct[j];
+       unsigned word=(prev&0xff00u)|q[6];
+@@ -205,10 +218,10 @@
+         if (h->seq[i+8]>=64) return 0;
+         word=(word&255u)|((unsigned)h->seq[i+8]<<8);
+         i+=10;
+-      } else if (!(prev&8192u))
++      } else if (!prev)
+         return 0;
+       direct[j]=word;
+-      if (!(word&8192u) && !(prev&8192u)) return 0;
++      if (!(word&8192u) && !prev) return 0;
+       if ((word&8192u) && !selected[j]) return 0;
+       if ((word&8192u) && !(prev&8192u)) {
+         ++a.notes;
+@@ -244,13 +257,19 @@
+       if (!seen || !gate) continue;
+       unsigned j=op>>6;
+       ordinary|=1u<<j;
+-      if (!selected[j] || (extended & (1u<<j))) return 0;
++      if (!selected[j] || (direct[j]&8192u)) return 0;
++      if (extended & (1u<<j)) {
++        if (p) p->hps_direct[j]=0;
++        direct[j]=0;
++        extended&=~(1u<<j);
++      }
+       int key=36+12*((op>>4)&3)+12*octave[j]+(op&15);
+       e.status=144;
+       e.channel=(uint8_t)j;
+       e.a=(uint8_t)(key<0 ? 0 : key>127 ? 127 : key);
+       e.b=127;
+       e.gate=(uint32_t)gate*h->tick;
++      until[j]=e.ms+e.gate;
+       if (h->legacy) {
+         if (e.gate>3600000-ms) return 0;
+         if (ms+e.gate>gate_end) gate_end=ms+e.gate;
+@@ -316,7 +335,7 @@
+       }
+     }
+     if (p && event(p,&e)) return 0;
+-    if (p && !h->legacy && !seen) {
++    if (p && !h->legacy && !seen && h->tick<10) {
+       channel *c=p->ch+e.channel;
+       c->gain_pos=c->gain_target;
+       memcpy(c->pan_pos,c->pan_target,sizeof c->pan_target);

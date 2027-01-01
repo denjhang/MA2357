@@ -1,0 +1,13 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -639,7 +639,9 @@
+       if (p->mobile_gain && data[i + 8] == 1 && data[i + 9] == 0x33)
+         p->extra_pages |= MA5_EXTRA_FM;
+-      p->pro_fifo = !data[i + 8] && data[i + 9] == 0x34;
+       p->pro_stereo = !data[i + 8] && data[i + 9] == 0x36;
++      /* Pro06 also queues the score on the 4 ms Pro FIFO. Keep
++         the MTR06 timebase and cue window checks below. */
++      p->pro_fifo = p->pro_stereo || (!data[i + 8] && data[i + 9] == 0x34);
+       p->mobile_fifo = p->mobile_gain && !data[i + 8] &&
+                        (data[i + 9] == 0x32 || data[i + 9] == 0x33);
+       p->dense_kit = p->mobile_gain && !data[i+8] && data[i+9]==0x33;

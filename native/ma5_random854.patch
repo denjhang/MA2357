@@ -1,0 +1,22 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1946,15 +1946,13 @@
+       uint32_t phase = f->phase;
+       int32_t random_value = f->random_value, random_target = f->random_target;
+       ma5_filter_voice(f, &p->table5, filter, &p->filter_noise[j][k]);
+-      /* The key-on step applies the restart flag. Random FM modulation
+-         keeps interpolating toward the previous target across patches. */
++      /* Key-on applies the restart flag. Both FM and WT retain the
++         filter's random interpolation state between notes. */
+       if (p->reference_mode) {
+         f->phase = phase;
+-        if (!kind) {
+-          f->random_value = random_value;
+-          f->random_target = random_target;
+-        }
++        f->random_value = random_value;
++        f->random_target = random_target;
+       }
+       if (!kind || p->reference_mode) {
+         f->first = first;
+         f->second = second;

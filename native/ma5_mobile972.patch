@@ -1,0 +1,87 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2817,7 +2817,10 @@
+        the MTR05 end marker, even with no cue window. */
+     /* Stream setup and start/stop latches share port 1 with FM and WT.
+        Their bytes contribute to the Mobile refill delay as on Pro. */
+-    p.mobile_fifo = p.mobile_fifo && !p.delays && !p.cue_stop && !first;
++    /* A stop marker with a zero start time preserves the initial
++       two packets on Mobile 0032. A seek can discard earlier work. */
++    p.mobile_fifo = p.mobile_fifo && !p.delays && !first &&
++                    (!p.cue_stop || (!clips && !(p.extra_pages & MA5_EXTRA_FM)));
+     if (p.mobile_fifo)
+       p.delays = ma5_mobile_delays(data, size, info.events, limit, p.extra_pages, clips);
+     if ((p.cue_stop || p.dense_kit || p.mobile_fifo) && p.delays)
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -4,7 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-enum operation { NONE, PROGRAM, LEVELS, CONTROL, PITCH, NOTE, GATE, STREAM, STOP };
++enum operation { NONE, PROGRAM, LEVELS, CONTROL, PITCH, RESET, NOTE, GATE, STREAM, STOP };
+ typedef struct {
+   uint32_t ms, index, position, filter, setup, until;
+   uint8_t channel, note, kind, wave, hat;
+@@ -132,8 +132,17 @@
+           return 1;
+         c->rpn[ch] |= e->a == 100 ? 1 : 2;
+       }
+-      if (e->a == 6 && c->rpn[ch] == 3 && e->b <= 24)
+-        return 0;
++      if (e->a == 6 && e->b <= 24) {
++        if (c->rpn[ch] == 3)
++          return 0;
++        /* Without both selectors, a data entry sends 0x1df. */
++        op.kind = CONTROL;
++        break;
++      }
++      if (e->a == 121 && !e->b) {
++        op.kind = RESET;
++        break;
++      }
+     }
+     if (e->a == 0)
+       c->msb[ch] = e->b;
+@@ -213,7 +222,7 @@
+     held_key *v = pool + i;
+     /* Smw5 c986e..c98a0 and cbc00 release the previous WT hat
+        before the retrigger, even across Mobile percussion channels.
+-       Its register write is part of the same indivisible operation. */
++       Its release can finish the packet before the new key-on. */
+     if (mobile && op->kind == NOTE && op->wave && op->hat && v->order && v->hat) {
+       *v = (held_key){op->channel, op->note, op->index + 1, op->hat};
+       return 2;
+@@ -271,6 +280,10 @@
+       switch (op->kind) {
+       case NONE:
+         writes = 0;
++        break;
++      case RESET:
++        /* CC121 sends 0xc0 + ch, 0xe0 + ch and 0xf0 + 2*ch. */
++        bytes = 4 + 4 + 5;
+         break;
+       case PITCH:
+         bytes = 5;
+@@ -325,7 +338,9 @@
+         if (!assigned)
+           writes = count == first;
+         if (op->kind == NOTE) {
+-          bytes = assigned == 2 ? 17 : 13;
++          if (assigned == 2)
++            writes = 2;
++          bytes = 13;
+           /* The AL register block at 537 is 30 bytes including its
+              address and delta. Later changes are part of the key-on. */
+           if (op->filter && op->filter != filter) {
+@@ -355,7 +370,9 @@
+         break;
+       }
+       for (unsigned k = 0; k < writes; k++) {
+-        unsigned length = bytes;
++        /* A WT hat cut is a separate four-byte command. The first
++           write carries the delta even across a packet boundary. */
++        unsigned length = op->kind == NOTE && writes == 2 && !k ? 4 : bytes;
+         for (uint32_t ticks = (ms - last) / 4; ticks >= 128; ticks >>= 7)
+           length++;
+         cmd[count++] = (ma5_fifo_command){ms, 0, length, 0, 0, 0};

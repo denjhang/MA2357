@@ -1,0 +1,13 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2183,6 +2183,10 @@
+             p->stream[i].source = NULL;
+       for (int i = 0; i < VOICES; i++)
+         if (p->slots[i].channel == ch) {
++          /* CC120/123 releases the channel's slots now. Using the old
++             gate deadline changes the FIFO order on the next chord. */
++          if (p->reference_mode && p->model == 5 && p->slots[i].off > p->frame)
++            p->slots[i].off = p->frame;
+           if (e->a == 120)
+             p->slots[i].active = 0;
+           else

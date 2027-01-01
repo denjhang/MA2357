@@ -1,0 +1,16 @@
+--- a/ma5_multi668.h
++++ b/ma5_multi668.h
+@@ -151,9 +151,10 @@
+         if (!c->seen || h->n-i<8 || memcmp(v,"\xf0\x06\x43\x03",4) ||
+             v[7]!=247) return 0;
+         c->i+=8;
+-        if (v[4]==145) {
+-          if (v[5]<24 || v[5]>27) return 0;
+-        } else {
++        /* Smw5 4e11e -> 4e24d: a six-byte 43 03 91 extension
++           is command 1e regardless of the two parameter bytes.
++           The following branch still accepts only verified 90 writes. */
++        if (v[4]!=145) {
+           /* 43 03 90 uses an absolute FM slot, not an offset into
+              the current four-voice track. Require it to be local. */
+           unsigned ch=v[5]&15,j=ch&3;

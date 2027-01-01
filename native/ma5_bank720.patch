@@ -1,0 +1,19 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1600,6 +1600,16 @@
+         t = v;
+     }
+   }
++  /* MTR05: these bank selects produce the identical FIFO commands
++     as bank 0 on the original engine. Preserve the program number.
++     Explicit patches, kit selection and stream slots have priority. */
++  if (!t && p->mobile_gain && !drum &&
++      ((c->bank == 81 && c->sub == 0) ||
++       (c->bank == 0 && (c->sub == 72 || c->sub == 87 || c->sub == 112)))) {
++    const patch *base = &factory[0][0][c->program];
++    if (base->payload)
++      t = base;
++  }
+   unsigned kind = 0, key = note;
+   const uint8_t *fallback = NULL;
+   if (!t) {

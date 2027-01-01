@@ -1,0 +1,27 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2447,4 +2447,4 @@
+ ma5_event_delay *ma5_pro_delays(const uint8_t *data, size_t size,
+                                uint32_t events, uint64_t end, uint32_t origin,
+-                               uint32_t clips, int (*plan)(ma5_fifo_command *, size_t));
++                               uint32_t clips, int pages, int (*plan)(ma5_fifo_command *, size_t));
+ ma5_event_delay *ma5_mobile_delays(const uint8_t *data, size_t size,
+@@ -2809,5 +2809,5 @@
+     if (p.pro_fifo && p.cue_stop && (!!clips == !!info.stream))
+       p.delays = ma5_pro_delays(data, size, info.events, limit, (uint32_t)first,
+-                                clips, dense_fifo);
++                                clips, p.extra_pages, dense_fifo);
+     else if (!p.dense_kit)
+       p.delays = ma5_score_delays(data, size, info.events, limit, clips,
+--- a/ma5_schedule.c
++++ b/ma5_schedule.c
+@@ -424,5 +424,7 @@
+ ma5_event_delay *ma5_pro_delays(const uint8_t *data, size_t size,
+                                uint32_t events, uint64_t end, uint32_t origin,
+-                               uint32_t clips, int (*plan)(ma5_fifo_command *, size_t)) {
+-  return project_delays(data, size, events, end, clips, 0, origin, 0, plan);
++                               uint32_t clips, int pages, int (*plan)(ma5_fifo_command *, size_t)) {
++  /* Pro06 also writes the second FM register page. A key still
++     held there must keep its gate in the FIFO byte count. */
++  return project_delays(data, size, events, end, clips, pages, origin, 0, plan);
+ }

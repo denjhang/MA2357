@@ -23,6 +23,12 @@
 !/package.py
 !/native/
 /native/*
+!/native/winamp/
+/native/winamp/*
+!/native/winamp/*.py
+!/native/winamp/*.c
+!/native/winamp/*.h
+!/native/winamp/README.md
 !/native/*.c
 !/native/*.h
 !/native/tables.inc

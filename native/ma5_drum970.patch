@@ -1,0 +1,15 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2095,6 +2095,12 @@
+     if (!ma57_load_fm(&voice, t ? t->payload + 1 : fallback,
+                       t ? t->size - 1 : 81, t ? t->format : 0))
+       return 0;
++    /* EmuHw ROM 0x35410 starts the factory FM drum 83 with 0xc9,
++       while the shipped DefMA5_32 VM5 has 0xc1 (pan 24 instead of 25).
++       The FIFO selects ROM 0x13:0x58. Leave uploaded patches alone. */
++    if (p->reference_mode && drum && note == 83 && t == &factory[1][0][83] &&
++        t->size == 31 && t->payload[1] == 0xc1 && t->payload[2] == 0xe1)
++      voice.control.v[5] = 25;
+     /* The modulation clock belongs to the slot and survives SetVoice. */
+     if (p->reference_mode)
+       memcpy(voice.control.v + 404, p->fm[j].control.v + 404, 4);

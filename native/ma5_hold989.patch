@@ -1,0 +1,25 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -1967,7 +1967,11 @@
+   if (p->reference_mode && !mobile_hat) {
+     for (int i = kind ? FM : 0; i < (kind ? FM + WT : 32); i++) {
+       slot *s = p->slots + i;
+-      if (!s->active || s->off <= p->frame || s->channel != ch)
++      /* A Pro FM envelope can decay before its scheduled key-off.
++         SMW5 still owns the channel/key and retriggers the same slot.
++         Its LFO continues to run while the mixer is silent. */
++      int held = i < FM && !p->mobile_gain && p->issued[i] && !s->released;
++      if ((!s->active && !held) || s->off <= p->frame || s->channel != ch)
+         continue;
+       /* Smw5 0xcbc00 indexes the percussion exclusion table. The
+          non-Mobile FM path reuses the held group slot. Profile 2
+@@ -1995,7 +1999,8 @@
+     /* FM stealing replaces the oscillator, but the sequencer still
+        delivers its old channel/key gate. WT hats only inherit gates
+        for a repeated key, never from another hat. */
+-    if (s->active && !s->released && s->off > p->frame &&
++    if ((s->active || (j < FM && !p->mobile_gain && p->issued[j])) &&
++        !s->released && s->off > p->frame &&
+         (j < FM || (s->channel == ch && s->note == note))) {
+       if (p->gate_count == p->gate_capacity) {
+         size_t cap = p->gate_capacity ? 2 * p->gate_capacity : 8;

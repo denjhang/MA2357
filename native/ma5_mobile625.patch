@@ -1,0 +1,90 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -601,6 +601,41 @@
+     i += 8 + n;
+   }
+ }
++#include "ma_mobile_pitch.h"
++/* M5_EmuSmw5 c49e0. Branch for legacy Mobile tuning mode 2. */
++static unsigned ma5_mobile_pitch(unsigned hz, unsigned key, unsigned tuning) {
++  static const uint8_t programs[8] = {0,115,116,117,118,122,123,124};
++  unsigned pc = programs[tuning & 7];
++  uint32_t row = (uint32_t)(mobile_program_hz(pc,key & 127) * 0.00382263 * 1024 + 0.5);
++  uint32_t rate = (((hz << 11) / 48000u) + 1) >> 1;
++  uint32_t value = (rate * row) >> 10;
++  if (value >= 1024) return 5u << 10;
++  if (value <= 32) return 1;
++  unsigned block = 0;
++  while ((value >> block) >= 64) ++block;
++  return (block << 10) | ((value << (5-block)) & 1023);
++}
++/* 0x100c4de0 subtracts 24 attenuation steps before clamping in
++   MTR05 WT (0x100c9ad6) and stream (0x100c51d6) control paths. */
++static unsigned ma5_mobile_level(unsigned a, unsigned b) {
++  static const uint8_t inverse[193] = {
++      127, 123, 120, 116, 113, 110, 107, 104, 101, 98, 95, 93, 90, 87, 85,
++      82,  80,  78,  76,  74,  71,  69,  67,  66,  64, 62, 60, 58, 57, 55,
++      54,  52,  51,  49,  48,  46,  45,  44,  43,  41, 40, 39, 38, 37, 36,
++      35,  34,  33,  32,  31,  30,  29,  28,  28,  27, 26, 25, 25, 24, 23,
++      23,  22,  21,  21,  20,  20,  19,  18,  18,  17, 17, 16, 16, 16, 15,
++      15,  14,  14,  13,  13,  13,  12,  12,  12,  11, 11, 11, 10, 10, 10,
++      10,  9,   9,   9,   8,   8,   8,   8,   8,   7,  7,  7,  7,  7,  6,
++      6,   6,   6,   6,   6,   5,   5,   5,   5,   5,  5,  5,  4,  4,  4,
++      4,   4,   4,   4,   4,   3,   3,   3,   3,   3,  3,  3,  3,  3,  3,
++      3,   3,   2,   2,   2,   2,   2,   2,   2,   2,  2,  2,  2,  2,  2,
++      2,   2,   2,   2,   2,   1,   1,   1,   1,   1,  1,  1,  1,  1,  1,
++      1,   1,   1,   1,   1,   1,   1,   1,   1,   1,  1,  1,  1,  1,  1,
++      1,   1,   1,   1,   1,   1,   1,   1,   1,   1,  1,  1,  0};
++  unsigned db = ma2_attenuation(a & 127) + ma2_attenuation(b & 127);
++  db = db < 24 ? 0 : db - 24;
++  return inverse[db > 192 ? 192 : db];
++}
+ static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {
+   for (int j = 0; j < 4; j++) {
+     playback *v = p->stream + j;
+@@ -625,7 +660,8 @@
+     if (p->model == 5) {
+       unsigned level =
+           p->reference_mode
+-              ? ma5_level(p->master, v->velocity)
++              ? (p->mobile_gain ? ma5_mobile_level(p->master, v->velocity)
++                                : ma5_level(p->master, v->velocity))
+               : ma5_level(ma5_level(ma5_level(c->vol, p->master), c->exp),
+                           v->velocity);
+       uint32_t pair[2];
+@@ -676,12 +712,15 @@
+   }
+ }
+ 
++
+ static void gain5(player *p, int j) {
+   slot *s = p->slots + j;
+   channel *c = p->ch + s->channel;
+   /* 0x100c4de0: MTR05 scales each velocity by the master level.
+      On MTR06 the master instead contributes to the channel gain. */
+   unsigned velocity = p->mobile_gain ? ma5_level(s->velocity, p->master) : ma5_level(s->velocity, 127);
++  if (p->mobile_gain && j >= FM)
++    velocity = ma5_mobile_level(s->velocity, p->master);
+   unsigned gain = ma5_gain_head(c->gain_pos, c->gain_target);
+   unsigned pan[2];
+   pan_head(c, pan);
+@@ -744,7 +783,7 @@
+     ma2_wt_pitch(v, (unsigned)llround(65536 * exp2(((int)s->key - 60) / 12.0)),
+                  ratio);
+     if (p->model == 5 && p->wt_hz[j - FM]) {
+-      unsigned code = ma5_wt_tuned(p->wt_hz[j - FM], s->key, s->tuning);
++      unsigned code = (p->mobile_gain) ? ma5_mobile_pitch(p->wt_hz[j - FM], s->key, s->tuning) : ma5_wt_tuned(p->wt_hz[j - FM], s->key, s->tuning);
+       v->v[44] = code >> 10;
+       v->v[46] = (uint8_t)code;
+       v->v[47] = (code >> 8) & 3;
+@@ -1979,6 +2018,10 @@
+   p.input = data;
+   p.reference_mode = p.model == 5 && measured;
+   p.mobile_gain = p.reference_mode && legacy_mobile(data, (size_t)size);
++  /* The legacy Mobile engine writes 0xc8 to all three bus registers.
++     C8 / CA / CA applies to the later mode. */
++  if (p.mobile_gain)
++    p.wt_scale = p.stream_scale = 1;
+   if (p.reference_mode)
+     memcpy(p.waves.wave[15], initial_ws15, sizeof initial_ws15);
+   streams(&p, data, size);

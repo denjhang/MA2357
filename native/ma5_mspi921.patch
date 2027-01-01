@@ -1,0 +1,93 @@
+--- a/ma5_mspi.c
++++ b/ma5_mspi.c
+@@ -63,8 +63,8 @@
+     if (len > length - i - 8)
+       return 0;
+     if (!memcmp(track + i, "MspI", 4)) {
+-      if (cue || len < 16 || (len - 16) % 12 != 0)
+-        return 0;
++      /* Smw5 0x100724f7 replaces the saved cue pointer and size
++         on each MspI chunk. Only the last pair is used. */
+       cue = track + i + 8;
+       cue_len = len;
+     } else if (!memcmp(track + i, "Mtsq", 4)) {
+@@ -75,7 +75,8 @@
+     }
+     i += len + 8;
+   }
+-  if (!cue || !base || memcmp(cue, "st:", 3) || memcmp(cue + 7, ",sp:", 4) ||
++  if (!cue || !base || cue_len < 16 || (cue_len - 16) % 12 != 0 ||
++      memcmp(cue, "st:", 3) || memcmp(cue + 7, ",sp:", 4) ||
+       cue[15] != ',')
+     return 0;
+   /* Mobile MspI may have additional named phrase ranges following
+@@ -91,17 +92,20 @@
+   }
+   size_t a = length32(cue + 3), b = length32(cue + 11);
+   if (a >= b || b > size)
+-    return 0;
++    return -20;
+   ma_score_info info;
+   cue_points points = {.begin = base + a, .end = base + b};
+   if (ma_score(track, length, &info, locate, &points) || info.ms != duration)
+     return 0;
+-  if (b == size) {
++  if (!(points.found & 1))
++    return -20;
++  /* A stop is latched only at an event boundary. A valid in-range
++     offset inside an event keeps the start and runs to natural EOF. */
++  if (!(points.found & 2)) {
+     points.stop = duration;
+-    points.found |= 2;
+   }
+-  if (points.found != 3 || points.start >= points.stop || points.stop > duration)
+-    return 0;
++  if (points.start >= points.stop || points.stop > duration)
++    return -22;
+   *start = points.start;
+   *stop = points.stop;
+   *offset = (uint32_t)points.begin;
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2583,6 +2583,19 @@
+   ma57_init_waves(&p.waves, p.model);
+   if (p.model == 5)
+     ma5_filter_init(&p.table5);
++  p.reference_mode = p.model == 5 && measured;
++  p.mobile_gain = p.reference_mode && legacy_mobile(data, (size_t)size);
++  uint64_t first = 0, limit = info.ms;
++  int has_window = !hps && p.reference_mode &&
++                   ma5_score_window(data, size, info.ms, &first, &limit);
++  if (!hps && p.mobile_gain && !has_window) {
++    has_window = ma5_mspi_window(data, size, info.ms, &first, &limit, &p.cue_offset);
++  }
++  if (has_window < 0) {
++    fprintf(stderr, "unsupported score rc=%d offset=%u\n", has_window, info.offset);
++    free(data);
++    return 2;
++  }
+   if (!check)
+     p.out = ma_open_output(argv[2], 1);
+   if (!check && !p.out) {
+@@ -2591,8 +2604,6 @@
+     return 2;
+   }
+   p.input = data;
+-  p.reference_mode = p.model == 5 && measured;
+-  p.mobile_gain = p.reference_mode && legacy_mobile(data, (size_t)size);
+   /* The legacy Mobile engine writes 0xc8 to all three bus registers.
+      C8 / CA / CA applies to the later mode. */
+   if (p.mobile_gain)
+@@ -2635,12 +2646,6 @@
+     }
+     p.hv_enabled = p.hv_mix = 1;
+     ma5_hv_port_init(&p.hv_port);
+-  }
+-  uint64_t first = 0, limit = info.ms;
+-  int has_window = !hps && p.reference_mode &&
+-                   ma5_score_window(data, size, info.ms, &first, &limit);
+-  if (!hps && p.mobile_gain && !has_window) {
+-    has_window = ma5_mspi_window(data, size, info.ms, &first, &limit, &p.cue_offset);
+   }
+   p.first = first * 48;
+   p.limit = event_frame(&p, limit);

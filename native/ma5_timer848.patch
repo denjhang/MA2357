@@ -1,0 +1,11 @@
+--- a/ma57render.c
++++ b/ma57render.c
+@@ -2465,5 +2465,7 @@
+   if (hps) {
+-    p.fifo_tick = hps_data.tick;
++    /* MTR01 11/11 keeps 20 ms score units but clocks the FIFO at
++       10 ms. The original writes 0x9000 to ports 0x23 and 0x24. */
++    p.fifo_tick = hps_data.tick == 20 ? 10 : hps_data.tick;
+     p.hv_channel = 255;
+   } else
+     streams(&p, data, size);

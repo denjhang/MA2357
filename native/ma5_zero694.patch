@@ -1,0 +1,18 @@
+--- a/ma5_hps635.h
++++ b/ma5_hps635.h
+@@ -254,8 +254,13 @@
+       extended|=1u<<j;
+       unsigned prev=direct[j];
+       int high=(q[5]&252)==192;
+-      if (high && (!(prev&8192u) || q[6]!=((prev>>8)&31u))) return 0;
+-      unsigned word=high ? (prev&~8192u) : (prev&0xff00u)|q[6];
++      /* A separate C write can clear the entire upper word on
++         key-off. Keep the latched low byte and apply the new block
++         and upper F-number to the release, as for a paired B+C. */
++      if (high && (!(prev&8192u) || (q[6] && q[6]!=((prev>>8)&31u))))
++        return 0;
++      unsigned word=high ? ((prev&255u)|((unsigned)q[6]<<8))
++                         : (prev&0xff00u)|q[6];
+       i+=8;
+       if (!high && h->n-i>=10 && i!=h->stop &&
+           !memcmp(h->seq+i,"\x00\xff\xf0\x06\x43\x03\x90",7) &&
