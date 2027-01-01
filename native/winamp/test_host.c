@@ -75,6 +75,8 @@ _Static_assert(offsetof(Output, open) == 9 * sizeof(void *), "output ABI");
 static volatile LONG active, paused, writes, frames, audible, eof_count;
 static volatile LONG cursor, rate, channels, seek_ms, blocked;
 static volatile LONG stress, refused, drain_polls, dsp_frames, tail_blocks;
+static volatile LONG probe;
+static DWORD checksum;
 static LARGE_INTEGER first_write;
 /* These two are touched only by the decoder thread in callback order. */
 static int visual_calls, visual_end;
@@ -137,6 +139,10 @@ static int write_sink(char *buf, int bytes) {
         InterlockedExchange(&drain_polls, 0);
     }
     if (!get(&writes)) QueryPerformanceCounter(&first_write);
+    if (get(&probe)) {
+        for (int i = 0; i < bytes; ++i) checksum = checksum*33u + (BYTE)buf[i];
+        if (!InterlockedDecrement(&probe)) InterlockedExchange(&blocked,1);
+    }
     if (!get(&audible)) {
         for (int i = 0; i < bytes; ++i) {
             if (buf[i]) { InterlockedExchange(&audible, 1); break; }
@@ -185,9 +191,161 @@ static void reset(int hold) {
     seek_ms = -1;
 }
 
+/* Exercise the real top-level window in this process. No screenshots on disk. */
+static HWND keyboard_window(void) {
+    HWND h = NULL;
+    while ((h = FindWindowExW(NULL,h,L"MA2357.VoiceMonitor",NULL))) {
+        DWORD pid;
+        GetWindowThreadProcessId(h,&pid);
+        if (pid == GetCurrentProcessId() && IsWindowVisible(h)) return h;
+    }
+    return NULL;
+}
+static DWORD fingerprint(HWND h) {
+    RECT r;
+    CHECK(GetClientRect(h,&r) && r.right > 0 && r.bottom > 0);
+    HDC dc = CreateCompatibleDC(NULL);
+    BITMAPINFO bi = {0};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = r.right;
+    bi.bmiHeader.biHeight = -r.bottom;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void *pixels = NULL;
+    HBITMAP bmp = CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,NULL,0);
+    CHECK(dc && bmp && pixels);
+    HGDIOBJ old = SelectObject(dc,bmp);
+    CHECK(PrintWindow(h,dc,PW_CLIENTONLY|2));
+    GdiFlush();
+    DWORD result = 0;
+    for (int i = 0; i < r.right*r.bottom; ++i)
+        result = result*33u + (((DWORD *)pixels)[i]&0xffffff);
+    SelectObject(dc,old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    CHECK(result);
+    return result;
+}
+static void monitor_test(Input *in, const wchar_t *file) {
+    reset(1);
+    CHECK(!in->play(file));
+    in->pause();
+    HWND h = NULL;
+    for (int i = 0; i < 500 && !(h = keyboard_window()); ++i) Sleep(10);
+    CHECK(h && (GetWindowLongW(h,GWL_STYLE)&WS_THICKFRAME));
+    CHECK((GetWindowLongW(h,GWL_EXSTYLE)&(WS_EX_TOOLWINDOW|WS_EX_APPWINDOW)) == WS_EX_APPWINDOW);
+    Sleep(100);
+    SendMessageW(h,WM_VSCROLL,SB_TOP,0);
+    DWORD first = fingerprint(h);
+    Sleep(100);
+    CHECK(first == fingerprint(h) && !get(&writes));
+    int target = in->length()/2;
+    in->seek(target);
+    wait_for(&seek_ms,target);
+    SCROLLINFO si = {0};
+    si.cbSize = sizeof si;
+    si.fMask = SIF_ALL;
+    for (int i = 0; i < 500; ++i) {
+        Sleep(20);
+        CHECK(GetScrollInfo(h,SB_VERT,&si));
+        if (si.nPage && fingerprint(h) != first) break;
+    }
+    CHECK(si.nPage && si.nPage <= 16 && fingerprint(h) != first);
+    SendMessageW(h,WM_VSCROLL,SB_BOTTOM,0);
+    CHECK(GetScrollInfo(h,SB_VERT,&si) && si.nPos == si.nMax+1-(int)si.nPage);
+    SendMessageW(h,WM_VSCROLL,SB_TOP,0);
+    CHECK(GetScrollInfo(h,SB_VERT,&si) && !si.nPos);
+    RECT box;
+    CHECK(GetClientRect(h,&box));
+    int scale = box.right/416;
+    if (si.nMax >= (int)si.nPage) {
+        SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(408*scale,32+22*scale));
+        SendMessageW(h,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(408*scale,32+142*scale));
+        SendMessageW(h,WM_LBUTTONUP,0,MAKELPARAM(408*scale,32+142*scale));
+        CHECK(GetScrollInfo(h,SB_VERT,&si) && si.nPos == si.nMax+1-(int)si.nPage);
+        SendMessageW(h,WM_VSCROLL,SB_TOP,0);
+    }
+    /* Expand the first FM row, then close it. Non-FM rows do not expand. */
+    LPARAM hit = MAKELPARAM(24*scale,32+20*scale);
+    SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+    RECT expanded;
+    CHECK(GetClientRect(h,&expanded));
+    if (expanded.bottom > box.bottom) {
+        CHECK(expanded.bottom == box.bottom+(get(&channels) == 1 ? 32 : 48)*scale);
+        SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+        CHECK(GetClientRect(h,&expanded) && expanded.bottom == box.bottom);
+    }
+    InterlockedExchange(&seek_ms,-1);
+    in->seek(0);
+    wait_for(&seek_ms,0);
+    Sleep(120);
+    CHECK(in->paused() && !get(&writes) && fingerprint(h) == first);
+    printf("PASS keyboard frozen, seek=%d and back, rows=%d visible=%u\n",
+           target,si.nMax+1,si.nPage);
+    in->resume();
+    InterlockedExchange(&blocked,0);
+    wait_for(&writes,1);
+    in->stop();
+    Sleep(120);
+    CHECK(keyboard_window() == h);
+    reset(1);
+    CHECK(!in->play(file));
+    Sleep(100);
+    CHECK(keyboard_window() == h);
+    in->stop();
+    for (int i = 0; i < 200 && keyboard_window(); ++i) Sleep(10);
+    CHECK(!keyboard_window());
+    puts("PASS taskbar style, same visible window across stop/play, idle hide");
+    in->quit();
+    CHECK(!IsWindow(h));
+}
+
+/* Repeat the same 80 blocks through the real output callback. */
+static DWORD probe_mix(Input *in, int start) {
+    InterlockedExchange(&seek_ms,-1);
+    in->seek(start);
+    wait_for(&seek_ms,start);
+    Sleep(350);
+    checksum = 0;
+    InterlockedExchange(&probe,80);
+    InterlockedExchange(&blocked,0);
+    wait_for(&blocked,1);
+    return checksum;
+}
+static void mask_test(Input *in, const wchar_t *file, int start) {
+    reset(1);
+    CHECK(!in->play(file) && start >= 0 && in->length()-1200 >= start);
+    HWND h = NULL;
+    for (int i = 0; i < 500 && !(h = keyboard_window()); ++i) Sleep(10);
+    CHECK(h);
+    RECT r;
+    CHECK(GetClientRect(h,&r));
+    int scale = r.right/416;
+    LPARAM row = MAKELPARAM(80*scale,32+20*scale), header = MAKELPARAM(5*scale,32+12*scale);
+    DWORD normal = probe_mix(in,start);
+    CHECK(normal);
+    SendMessageW(h,WM_VSCROLL,SB_TOP,0);
+    SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,row);
+    DWORD muted = probe_mix(in,start);
+    CHECK(muted && muted != normal);
+    SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,header);
+    DWORD solo = probe_mix(in,start);
+    CHECK(solo && solo != normal && solo != muted);
+    SendMessageW(h,WM_RBUTTONDOWN,MK_RBUTTON,row);
+    CHECK(probe_mix(in,start) == normal);
+    SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,header);
+    CHECK(!probe_mix(in,start));
+    SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,header);
+    CHECK(probe_mix(in,start) == normal);
+    printf("PASS PCM normal=%08lx mute=%08lx solo=%08lx reset, all silent, double inversion\n",
+           normal,muted,solo);
+    in->stop();
+    in->quit();
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc < 3 || argc > 4) {
-        fputs("Usage: test_host <in_*.dll> <audible.mmf> [invalid.mmf | --bench | --cancel]\n", stderr);
+        fputs("Usage: test_host <in_*.dll> <audible.mmf> [invalid.mmf | --bench | --cancel | --keyboard | --mask[=ms]]\n", stderr);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -229,6 +387,13 @@ int wmain(int argc, wchar_t **argv) {
     in->set_info = info;
     in->out = &out;
     in->init();
+    int mask = argc == 4 && (!wcscmp(argv[3],L"--mask") || !wcsncmp(argv[3],L"--mask=",7));
+    if (argc == 4 && (!wcscmp(argv[3], L"--keyboard") || mask)) {
+        if (mask) mask_test(in,argv[2],argv[3][6] ? _wtoi(argv[3]+7) : 0);
+        else monitor_test(in,argv[2]);
+        CHECK(FreeLibrary(dll) && DestroyWindow(hwnd));
+        return 0;
+    }
     if (argc == 4 && (!wcscmp(argv[3], L"--bench") || !wcscmp(argv[3], L"--cancel"))) {
         int early = !wcscmp(argv[3], L"--cancel");
         LARGE_INTEGER start, freq, end;

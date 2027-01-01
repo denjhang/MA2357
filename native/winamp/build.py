@@ -44,8 +44,30 @@ def toolchain():
 def frontend(dest, *, public=False):
     compiler, env = toolchain()
     with tempfile.TemporaryDirectory(prefix='smaf_in_') as tmp:
-        for src, extra, name in (('in_ma2357.c', ['/LD', 'ole32.lib'], DLL),
-                                 ('test_host.c', [], 'test_host.exe')):
+        flags = ['/LD', 'ole32.lib', 'gdi32.lib']
+        # Optional local skin. Never import external artwork for a public build.
+        if not public and os.environ.get('MA2357_MDPLAYER'):
+            from PIL import Image
+            resources = Path(os.environ['MA2357_MDPLAYER']) / 'Resources'
+            with (Path(tmp) / 'sprites.h').open('w', encoding='ascii') as out:
+                for symbol, asset, w, h in (
+                        ('keys', 'rKBD_01', 32, 8), ('meter', 'rVol_01', 32, 8),
+                        ('blue', 'rFont_03', 128, 16), ('red', 'rFont_04', 128, 16),
+                        ('title_font', 'rMIDILCD_Font_01', 128, 48), ('kb_icon', 'ccKBD', 16, 16),
+                        ('note_font', 'rFont_02', 128, 32),
+                        ('fader', 'rFader', 32, 16),
+                        ('plane', 'planeYMF278B', 320, 136)):
+                    with Image.open(resources / (asset + '.png')) as image:
+                        if image.width < w or image.height < h:
+                            raise ValueError(asset)
+                        rgb = image.convert('RGB')
+                        out.write(f'static const unsigned {symbol}[{w*h}] = {{\n')
+                        for y in range(h):
+                            out.write(''.join('0x%02x%02x%02x,' % rgb.getpixel((x,y)) for x in range(w)) + '\n')
+                        out.write('};\n')
+            flags.extend(['/DMDPLAYER_SKIN', '/I.'])
+        for src, extra, name in (('in_ma2357.c', flags, DLL),
+                                 ('test_host.c', ['gdi32.lib'], 'test_host.exe')):
             if public and name != DLL:
                 continue
             subprocess.run([compiler, '/nologo', '/utf-8', '/O2', '/MT', '/std:c11',

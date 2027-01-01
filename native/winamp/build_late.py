@@ -24,14 +24,24 @@ ENTRY = r"""
 #include <fcntl.h>
 #include <io.h>
 int main(int argc, char **argv) {
-  if (argc != 2 || (strcmp(argv[1], "5") && strcmp(argv[1], "7")))
+  if (argc < 2 || (argc > 4 && argc != 6) || (strcmp(argv[1], "5") && strcmp(argv[1], "7")))
     return 2;
   if (_isatty(_fileno(stdin)) || _isatty(_fileno(stdout)) ||
       _setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
     return 2;
+  if (argc == 6) {
+    kb.model = argv[1][0] - '0';
+    kb.remix = 1;
+    for (int i = 0; i < 4; ++i) kb.mask[i] = strtoul(argv[2+i], NULL, 10);
+  } else {
+    kb_open(argv[1][0] - '0', argc >= 3 ? strtoul(argv[2], NULL, 10) : 0,
+            argc == 4 ? strtoul(argv[3], NULL, 10) : 0);
+  }
   if (argv[1][0] == '7') {
     char *args[] = {argv[0], "-", "-", "rom7.bin", NULL};
-    return render(4, args, 0);
+    int rc = render(4, args, 0);
+    kb_flush();
+    return rc;
   }
 #ifdef MA2357_PUBLIC
   /* The normal renderer only checks the HV bank when a voice uses it. */
@@ -41,7 +51,9 @@ int main(int argc, char **argv) {
   if (!load_ws15("ws15.bin") || !load_bank("def.vm5", 0) || !load_bank("user.vm5", 1))
     return 2;
   char *args[] = {argv[0], "--ma5-mix=x86", "-", "-", NULL};
-  return render(4, args, 0);
+  int rc = render(4, args, 0);
+  kb_flush();
+  return rc;
 }
 """
 
@@ -57,11 +69,78 @@ def build(dest, *, public=False):
     with tempfile.TemporaryDirectory(prefix="ma57_winamp_") as work:
         d = Path(work)
         src = engine.stage(d, 1021)
+        for header in ('voices.h', 'capture.h'):
+            shutil.copyfile(Path(__file__).with_name(header), d / header)
         text, sep, _ = src.read_text(encoding="utf8").partition("int main(int argc, char **argv) {")
         if not sep:
             raise ValueError("MA57 entry changed")
         # The WAV header is seekable. The owner process closes the last handle, even on error.
         for old, new in (
+            ('(!p.peak && !silent_score)', '(!p.peak && !silent_score && !kb.remix)'),
+            ('  p.first = first * 48;', '''  p.first = first * 48;
+  kb.layout.mode = p.model == 7 ? KB_PREVIEW : atr ? KB_ATR :
+                   hps ? KB_HPS : p.mobile_gain ? KB_MOBILE : KB_PRO;
+  kb.layout.atr = atr || (hps && !multi && hps_data.atr);'''),
+            ('  if (!t && p->model == 5 &&', '''  int kb_user = t != NULL;
+  if (!t && p->model == 5 &&'''),
+            ('  p->note_master[j] = p->master;\n  p->slots[j] =', '''
+  kb_bind(j, ch, note, c->bank, c->program, 0, KB_NONE,
+          (drum ? KB_DRUM : 0) | (kb_user ? KB_USER : 0));
+  p->note_master[j] = p->master;
+  p->slots[j] ='''),
+            ('    int32_t l[64] = {0}, r[64] = {0};', '''
+    int32_t l[64] = {0}, r[64] = {0};
+    /* Ignore preroll, discarded samples and muted synth tails. */
+    unsigned kb_begin = p->frame < p->first && p->first - p->frame < n
+                            ? (unsigned)(p->first - p->frame) : p->frame < p->first ? n : 0;
+    unsigned kb_end = p->frame >= p->limit ? 0 :
+        p->limit - p->frame < n ? (unsigned)(p->limit - p->frame) : n;
+    memset(kb.bus, 0, sizeof kb.bus);
+    kb.layout.fm = p->model == 7 ? FM : ma5_slot_count(p->extra_pages, 0);
+    kb.layout.wt = p->model == 7 ? WT : p->mobile_gain && !p->numbered_hps ?
+                   (p->mobile_wt ? p->mobile_wt : 8) : ma5_slot_count(p->extra_pages, 1);
+    kb.layout.streams = p->model == 7 ? 4 : p->stream_lanes;
+    kb.layout.hv = p->hv_mix;
+    kb.layout.al = p->reference_mode && (p->filter_ch < 16 || p->filters);'''),
+            ('#if defined(MA5_TRACE_BUSES) && defined(MA5_TRACE_POLYPHONY)\n      for (unsigned i = 0; i < n; i++) {', '''
+      if (kb.remix) {
+        kb.layout.voice[j].ch = s->channel;
+        kb_delta(j, l, r, kb_begin, kb_end);
+      } else if (kb.fd >= 0 && kb_begin < kb_end) {
+        KeyVoice *kv = &kb.layout.voice[j];
+        kv->ch = s->channel;
+        kv->note = p->numbered_hps && j < 16 && p->hps_direct[j] ? KB_NONE : s->note;
+        kv->flags = (kv->flags & ~KB_AL) | (p->filtered[j] ? KB_AL : 0);
+        if (j < FM) {
+          kb_fm(j,p->fm[j].control.v,p->fm[j].extended ? p->fm[j].patch7 : NULL);
+        }
+        kb_delta(j, l, r, kb_begin, kb_end);
+      }
+#if defined(MA5_TRACE_BUSES) && defined(MA5_TRACE_POLYPHONY)
+      for (unsigned i = 0; i < n; i++) {'''),
+            ('    mix_streams(p, l, r, n);', ''),
+            ('      if (p->hv_mix && !tail)\n        aux =',
+             '      if (p->hv_mix && !tail && !kb_muted(100))\n        aux ='),
+            ('#ifdef MA5_TRACE_BUSES\n    if (p->bus_out) {\n      for (unsigned i = begin;', '''
+    if (tail) memset(kb.bus, 0, sizeof kb.bus);
+    mix_streams(p, l, r, n, begin, end);
+    if (p->hv_mix && !tail) {
+      kb_bind(100, p->hv_channel, KB_NONE, KB_NONE, KB_NONE, 0, KB_NONE, 0);
+      for (unsigned k = begin; kb.fd >= 0 && k < end; ++k)
+        kb_peak(100, k-begin, p->aux[0][p->frame%48+k], p->aux[1][p->frame%48+k]);
+    }
+    if (end > begin) kb_step(end - begin);
+#ifdef MA5_TRACE_BUSES
+    if (p->bus_out) {
+      for (unsigned i = begin;'''),
+            ('static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n) {',
+             'static void mix_streams(player *p, int32_t *l, int32_t *r, unsigned n, unsigned begin, unsigned end) {'),
+            ('        (side ? r : l)[k] += p->stream_scale * ((x * g) >> 15);\n      }\n    }',
+             '''        (side ? r : l)[k] += p->stream_scale * ((x * g) >> 15);
+      }
+    }
+    kb_bind(96+j, v->ch, KB_NONE, KB_NONE, (unsigned)(s-p->clips), 0, KB_NONE, 0);
+    kb_delta(96+j, l, r, begin, end);'''),
             ('FILE *in = fopen(argv[1], "rb");', 'FILE *in = stdin;'),
             ('p.out = ma_open_output(argv[2], 1);', 'p.out = stdout;'),
             ('getenv("MA5_HV_BANKS")', '"hv.bin"'),
@@ -78,7 +157,7 @@ def build(dest, *, public=False):
             raise ValueError('MA57 output cleanup changed')
         text = text.replace('remove(argv[2]);', '(void)0;')
         prefix = '\n#define MA2357_PUBLIC\n' if public else ''
-        src.write_bytes((text + prefix + ENTRY).encode())
+        src.write_bytes(('#define KB_IMPLEMENTATION\n#include "capture.h"\n' + text + prefix + ENTRY).encode())
         shutil.copyfile(engine.compile_player(d), dest)
     return dest
 

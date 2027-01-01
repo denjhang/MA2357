@@ -12,6 +12,7 @@
 #include <wchar.h>
 #include <strsafe.h>
 #include <objbase.h>
+#include "voices.h"
 
 typedef void (*Action)(void);
 typedef int (*Query)(void);
@@ -72,7 +73,8 @@ _Static_assert(offsetof(Output, open) == 36, "Win32 output ABI");
 
 enum { BLOCK = 576, MAX_INPUT = 16 << 20, MAX_PCM = 48000 * 4 * 3600 + 44 };
 typedef struct {
-    HANDLE pcm, job, process;
+    HANDLE pcm, job, process, keys, patches, source;
+    UINT percent;
     ULONGLONG deadline;
     DWORD available;
     int model, rate, channels, offset, ms;
@@ -86,8 +88,28 @@ static SRWLOCK metadata_lock = SRWLOCK_INIT;
 static WCHAR active_name[32768];
 static int active_duration = -1;
 static Audio track;
+/* The original WAV and keyboard timeline stay live during an audition.
+   Only the feed thread owns the two optional replacement WAVs. */
+typedef struct { DWORD bits[4]; BOOL logical; } Mask;
+static BOOL mask_empty(const Mask *m) {
+    return !(m->bits[0]|m->bits[1]|m->bits[2]|m->bits[3]);
+}
+static Mask requested;
+static volatile LONG request_id, applied_id, failed_id;
+static void request_mask_locked(Mask mask) {
+    if (!memcmp(&requested,&mask,sizeof mask) && failed_id != request_id) return;
+    requested = mask;
+    InterlockedIncrement(&request_id);
+}
 static HANDLE thread, cancel;
 static volatile LONG pause_flag, pending_seek, position;
+static volatile LONG keyboard_enabled, display_ms;
+static void keyboard_start(BOOL playing, BOOL recall);
+static void keyboard_stop(void);
+static void keyboard_opening(BOOL opening);
+static void keyboard_quit(void);
+static int elapsed(void);
+static int length(void);
 static const WCHAR *const labels[] = {L"自动识别  Auto", L"MA-1", L"MA-2", L"MA-3",
     NULL, L"MA-5", NULL, L"MA-7  预览 / Preview"};
 
@@ -128,21 +150,46 @@ static void init(void) {
         home[0] = 0;
         return;
     }
+    InterlockedExchange(&keyboard_enabled, GetPrivateProfileIntW(L"SMAF", L"Keyboard", 1, ini) != 0);
     log_event("init", &track);
 }
 
+static BOOL keyboard_set(int enabled) {
+    AcquireSRWLockExclusive(&metadata_lock);
+    InterlockedExchange(&keyboard_enabled, enabled);
+    if (!enabled) request_mask_locked((Mask){0});
+    ReleaseSRWLockExclusive(&metadata_lock);
+    return WritePrivateProfileStringW(L"SMAF", L"Keyboard", enabled ? L"1" : L"0", ini);
+}
 static void about(HWND owner) {
-    MessageBoxW(owner, L"MA2357 · SMAF / MMF   1.1\r\n"
+    MessageBoxW(owner, L"MA2357 · SMAF / MMF   1.2\r\n"
                 L"MA-1  /  MA-2  /  MA-3  /  MA-5  /  MA-7 (预览)\r\n\r\n"
                 L"在配置菜单中切换音源或调节混合曲的 PCM 音量，重新打开曲目后生效。\r\n"
-                L"MA-7 部分事件尚未实现。", L"MA2357", MB_OK | MB_ICONINFORMATION);
+                L"键盘监视器可随时开关。MA-7 部分事件尚未实现。", L"MA2357", MB_OK | MB_ICONINFORMATION);
+}
+static void show_keyboard(HWND owner) {
+    if (!value(&keyboard_enabled) && !keyboard_set(1))
+        MessageBoxW(owner,L"本次已打开。无法写入插件配置。",L"MA2357",MB_ICONWARNING);
+    keyboard_start(FALSE,TRUE);
 }
 static void configure(HWND owner) {
+    /* XMPlay routes both list activation and the Config button here.
+       The list keeps keyboard focus only in the first case. */
+    WCHAR cls[64];
+    HWND focus = GetFocus();
+    if (focus && GetClassNameW(focus,cls,ARRAYSIZE(cls)) && !_wcsicmp(cls,L"SysListView32")) {
+        show_keyboard(owner);
+        return;
+    }
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     POINT pt;
     GetCursorPos(&pt);
     int current = settings();
+    AppendMenuW(menu,MF_STRING,301,L"显示 / 找回 SMAF Keyboard");
+    AppendMenuW(menu, MF_STRING | (value(&keyboard_enabled) ? MF_CHECKED : 0),
+                300, L"播放时显示键盘监视器  SMAF Keyboard");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     for (int i = 0; i < (int)ARRAYSIZE(labels); ++i)
         if (labels[i]) AppendMenuW(menu, MF_STRING | (i == current ? MF_CHECKED : 0),
                                    (UINT_PTR)i + 1, labels[i]);
@@ -164,6 +211,16 @@ static void configure(HWND owner) {
     int id = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y,
                                  0, owner ? owner : module.window, NULL);
     DestroyMenu(menu);
+    if (id == 301) {
+        show_keyboard(owner);
+        return;
+    }
+    if (id == 300) {
+        if (!keyboard_set(!value(&keyboard_enabled)))
+            MessageBoxW(owner, L"本次已切换。无法写入插件配置。", L"MA2357", MB_ICONWARNING);
+        keyboard_start(FALSE,value(&keyboard_enabled) != 0);
+        return;
+    }
     if ((id > 0 && id <= (int)ARRAYSIZE(labels)) || (id >= 100 && id <= 200)) {
         WCHAR num[8];
         StringCchPrintfW(num, ARRAYSIZE(num), L"%d", id >= 100 ? id - 100 : id - 1);
@@ -223,13 +280,13 @@ static HANDLE scratch(void) {
                        NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL);
 }
 
-/* Only the score, the anonymous playback file and NUL may cross the process boundary.
+/* Only the score, anonymous playback/voice files and NUL cross the process boundary.
    The player supplies the file handles. No user path is parsed as a command. */
-static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, Audio *a) {
+static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, Audio *a, const Mask *mask) {
     WCHAR exe[MAX_PATH], cmd[96];
     const WCHAR *helper = model <= 3 ? L"ma123.exe" : L"ma57.exe";
     if (FAILED(StringCchPrintfW(exe, MAX_PATH, L"%s\\%s", home, helper))) return -1;
-    if (model <= 3) StringCchPrintfW(cmd, ARRAYSIZE(cmd), L"ma123.exe --live %d %u", model, pcm_percent());
+    if (model <= 3) StringCchPrintfW(cmd, ARRAYSIZE(cmd), L"ma123.exe --live %d %u", model, a->percent);
     else StringCchPrintfW(cmd, ARRAYSIZE(cmd), L"ma57.exe %d", model);
     LARGE_INTEGER zero = {0};
     if (!SetFilePointerEx(input, zero, NULL, FILE_BEGIN) ||
@@ -240,7 +297,7 @@ static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, 
     si.StartupInfo.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION p = {0};
     HANDLE job = CreateJobObjectW(NULL, NULL);
-    HANDLE pass[3] = {NULL, NULL, NULL};
+    HANDLE pass[5] = {0};
     HANDLE process = GetCurrentProcess();
     DWORD code = (DWORD)-1;
     SIZE_T sz = 0;
@@ -256,6 +313,31 @@ static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, 
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     pass[2] = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
     if (pass[2] == INVALID_HANDLE_VALUE) goto done;
+    /* Reopening (not duplicating) gives the reader an independent file position. */
+    if (mask) {
+        WCHAR args[48];
+        StringCchPrintfW(args,ARRAYSIZE(args),L" %lu %lu %lu %lu",
+                         mask->bits[0],mask->bits[1],mask->bits[2],
+                         mask->bits[3] | (mask->logical ? KB_MIDI_MASK : 0));
+        StringCchCatW(cmd,ARRAYSIZE(cmd),args);
+    }
+    for (int i = 3; !mask && i < 5; ++i) {
+        HANDLE side = scratch();
+        if (side == INVALID_HANDLE_VALUE) break;
+        HANDLE reader = ReOpenFile(side, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        BOOL ok = reader != INVALID_HANDLE_VALUE &&
+                  DuplicateHandle(process, side, process, &pass[i], 0, TRUE, DUPLICATE_SAME_ACCESS);
+        CloseHandle(side);
+        if (!ok) {
+            if (reader != INVALID_HANDLE_VALUE) CloseHandle(reader);
+            break;
+        }
+        if (i == 3) a->keys = reader;
+        else a->patches = reader;
+        WCHAR arg[20];
+        StringCchPrintfW(arg, ARRAYSIZE(arg), L" %lu", HandleToULong(pass[i]));
+        StringCchCatW(cmd, ARRAYSIZE(cmd), arg);
+    }
     si.StartupInfo.hStdInput = pass[0];
     si.StartupInfo.hStdOutput = pass[1];
     si.StartupInfo.hStdError = pass[2];
@@ -263,7 +345,7 @@ static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, 
     si.lpAttributeList = HeapAlloc(GetProcessHeap(), 0, sz);
     if (!si.lpAttributeList || !(ready = InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &sz)) ||
         !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   pass, sizeof pass, NULL, NULL)) goto done;
+                                   pass, (a->patches ? 5u : a->keys ? 4u : 3u) * sizeof(HANDLE), NULL, NULL)) goto done;
     if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
         NULL, home, &si.StartupInfo, &p)) goto done;
@@ -279,7 +361,7 @@ static int run_decoder(HANDLE input, HANDLE pcm, int model, ULONGLONG deadline, 
 done:
     if (ready) DeleteProcThreadAttributeList(si.lpAttributeList);
     if (si.lpAttributeList) HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 5; ++i)
         if (pass[i] && pass[i] != INVALID_HANDLE_VALUE) CloseHandle(pass[i]);
     if (job) CloseHandle(job);
     if (p.hThread) CloseHandle(p.hThread);
@@ -295,6 +377,11 @@ static void reap(Audio *a) {
 
 static void release_audio(Audio *a) {
     reap(a);
+    if (a->source) CloseHandle(a->source);
+    a->source = NULL;
+    if (a->keys) CloseHandle(a->keys);
+    if (a->patches) CloseHandle(a->patches);
+    a->keys = a->patches = NULL;
     if (a->pcm && a->pcm != INVALID_HANDLE_VALUE) CloseHandle(a->pcm);
     a->pcm = NULL;
 }
@@ -359,7 +446,8 @@ static BOOL render(const WCHAR *name, Audio *a) {
         if (file == INVALID_HANDLE_VALUE) break;
         *a = (Audio){.model=m, .channels=m == 1 ? 1 : 2, .rate=m == 2 ? 44100 : 48000, .offset=44};
         a->pcm = ReOpenFile(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-        int rc = a->pcm == INVALID_HANDLE_VALUE ? -1 : run_decoder(in, file, m, deadline, a);
+        a->percent = pcm_percent();
+        int rc = a->pcm == INVALID_HANDLE_VALUE ? -1 : run_decoder(in, file, m, deadline, a,NULL);
         CloseHandle(file);
         DWORD checked = 0;
         BOOL audible = FALSE;
@@ -381,7 +469,7 @@ static BOOL render(const WCHAR *name, Audio *a) {
                 if (rc < 0) break;
             }
             if (rc == 1 || (a->frames && (audible || m >= 5) && a->available >= (DWORD)a->rate / 10)) {
-                CloseHandle(in);
+                a->source = in;
                 return TRUE;
             }
         }
@@ -425,6 +513,79 @@ static int claims(const WCHAR *file) {
     (void)file;
     return 0;
 }
+/* Sample the host clock on the output thread, including backpressure and drain.
+   The window never calls a host function or touches the WAV reader. */
+static void keyboard_clock(ULONGLONG *next) {
+    ULONGLONG now = GetTickCount64();
+    if (now < *next || value(&pause_flag)) return;
+    *next = now + 10;
+    InterlockedExchange(&display_ms, elapsed());
+}
+typedef struct {
+    LONG seen;
+    BOOL silent;
+    Audio current, next;
+} Audition;
+
+static BOOL begin_audition(Audio *a, const Mask *mask) {
+    HANDLE input = ReOpenFile(track.source,GENERIC_READ,
+                              FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,0);
+    if (input == INVALID_HANDLE_VALUE) return FALSE;
+    HANDLE file = scratch();
+    BOOL ok = FALSE;
+    if (file != INVALID_HANDLE_VALUE) {
+        *a = (Audio){.model=track.model,.channels=track.channels,.rate=track.rate,
+                     .offset=44,.percent=track.percent};
+        a->pcm = ReOpenFile(file,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,0);
+        ok = a->pcm != INVALID_HANDLE_VALUE &&
+             !run_decoder(input,file,a->model,GetTickCount64()+60000,a,mask);
+        CloseHandle(file);
+    }
+    CloseHandle(input);
+    return ok;
+}
+/* Keep playing the previous mix until a full block at the same location
+   is available. A superseded request never waits for its worker to finish. */
+static void poll_audition(Audition *a, DWORD cursor) {
+    if (value(&request_id) != a->seen) {
+        AcquireSRWLockShared(&metadata_lock);
+        Mask mask = requested;
+        a->seen = value(&request_id);
+        ReleaseSRWLockShared(&metadata_lock);
+        release_audio(&a->next);
+        BOOL all = mask.logical ? (mask.bits[0] == MAXDWORD && mask.bits[1] == (1u << (KB_PARTS-32))-1) :
+                   mask.bits[0] == MAXDWORD && mask.bits[1] == MAXDWORD &&
+                   mask.bits[2] == MAXDWORD && mask.bits[3] == (1u << (KB_MAX-96))-1;
+        if (all || mask_empty(&mask)) {
+            a->silent = all;
+            release_audio(&a->current);
+            InterlockedExchange(&applied_id,a->seen);
+            return;
+        }
+        if (!begin_audition(&a->next,&mask)) goto fail;
+    }
+    if (a->next.pcm) {
+        int state = update_audio(&a->next,0);
+        if (state < 0 || (state && !track.process && a->next.frames != track.frames)) goto fail;
+        if (a->next.available >= min(track.frames,cursor+BLOCK) && value(&request_id) == a->seen) {
+            release_audio(&a->current);
+            a->current = a->next;
+            a->silent = FALSE;
+            ZeroMemory(&a->next,sizeof a->next);
+            InterlockedExchange(&applied_id,a->seen);
+            log_event("mask",&track);
+        }
+    }
+    if (a->current.process && update_audio(&a->current,0) < 0) goto fail;
+    return;
+fail:
+    a->silent = FALSE;
+    release_audio(&a->next);
+    release_audio(&a->current);
+    InterlockedExchange(&failed_id,a->seen);
+    log_event("mask_error",&track);
+}
+
 static unsigned __stdcall feed(void *unused) {
     (void)unused;
     Output *out = module.out;
@@ -434,6 +595,8 @@ static unsigned __stdcall feed(void *unused) {
     const int rate = track.rate;
     const int ch = track.channels;
     BOOL drained = FALSE;
+    Audition audition = {0};
+    ULONGLONG next = 0;
     while (WaitForSingleObject(cancel, 0) == WAIT_TIMEOUT) {
         LONG target = InterlockedExchange(&pending_seek, -1);
         if (target >= 0) {
@@ -441,7 +604,10 @@ static unsigned __stdcall feed(void *unused) {
             drained = FALSE;
             InterlockedExchange(&position, target);
             if (out->flush) out->flush(target);
+            InterlockedExchange(&display_ms, target);
+            next = 0;
         }
+        keyboard_clock(&next);
         if (track.process) {
             BOOL need = cursor >= track.available || track.available - cursor < BLOCK || cursor >= track.frames;
             if (update_audio(&track, need ? 4 : 0) < 0) {
@@ -452,6 +618,7 @@ static unsigned __stdcall feed(void *unused) {
             if (cursor > track.frames) cursor = track.frames;
             if (need && track.process) continue;
         }
+        poll_audition(&audition,cursor);
         if (value(&pause_flag)) { WaitForSingleObject(cancel, 10); continue; }
         if (cursor == track.frames) {
             if (!drained) {
@@ -470,7 +637,14 @@ static unsigned __stdcall feed(void *unused) {
             WaitForSingleObject(cancel, 5);
             continue;
         }
-        if (!read_at(track.pcm, track.offset + cursor * stride, buf, count * stride)) break;
+        Audio *mix = &audition.current;
+        if (mix->pcm && mix->available < cursor+count) {
+            if (mix->process) { WaitForSingleObject(cancel,3); continue; }
+            release_audio(mix);
+            InterlockedExchange(&failed_id,audition.seen);
+        }
+        if (audition.silent) ZeroMemory(buf,count*stride);
+        else if (!read_at(mix->pcm ? mix->pcm : track.pcm, track.offset + cursor * stride, buf, count * stride)) break;
         /* The spectrum callbacks always consume 576 frames, including on the last call. */
         if (count < BLOCK) ZeroMemory(buf + count * ch, (BLOCK - count) * stride);
         int time = (int)((uint64_t)cursor * 1000 / rate);
@@ -481,7 +655,8 @@ static unsigned __stdcall feed(void *unused) {
         /* Keep processed audio across short writes. A retry must not advance DSP state. */
         int done = 0;
         while (done < sent && value(&pending_seek) < 0) {
-            if (WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) return 0;
+            if (WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) goto finished;
+            keyboard_clock(&next);
             int available = value(&pause_flag) ? 0 : out->capacity() / (int)stride;
             int n = sent - done;
             if (n > available) n = available;
@@ -497,15 +672,25 @@ static unsigned __stdcall feed(void *unused) {
         cursor += count;
         InterlockedExchange(&position, (LONG)((uint64_t)cursor * 1000 / rate));
     }
+finished:
+    release_audio(&audition.next);
+    release_audio(&audition.current);
     if (WaitForSingleObject(cancel, 0) == WAIT_TIMEOUT) {
         log_event(cursor == track.frames ? "eof" : "read_error", &track);
         PostMessageW(module.window, WM_USER + 2, 0, 0);
+        /* XMPlay can acknowledge the final write almost a second before
+           the device drains. Keep the clock alive until Stop joins us.
+           No further writes, DSP calls or EOF notifications. */
+        if (cursor == track.frames && out->output_time && out->written_time)
+            while (WaitForSingleObject(cancel, 10) == WAIT_TIMEOUT)
+                keyboard_clock(&next);
     }
     return 0;
 }
 
 static void stop(void) {
     if (!track.pcm) return;
+    keyboard_stop();
     if (thread) {
         SetEvent(cancel);
         WaitForSingleObject(thread, INFINITE);
@@ -524,19 +709,30 @@ static void stop(void) {
     ReleaseSRWLockExclusive(&metadata_lock);
     InterlockedExchange(&pause_flag, 0);
     InterlockedExchange(&position, 0);
+    InterlockedExchange(&display_ms, 0);
 }
 static int play(const WCHAR *file) {
     stop();
+    keyboard_opening(TRUE);
     Output *o = module.out;
     Audio a = {0};
     if (!o || !o->open || !o->write || !o->close || !o->capacity || !render(file, &a)) {
+        keyboard_opening(FALSE);
         log_event("reject", &a);
         return 1;
     }
     int lag = o->open(a.rate, a.channels, 16, -1, -1);
-    if (lag < 0) { release_audio(&a); log_event("open_error", &a); return 1; }
+    if (lag < 0) {
+        keyboard_opening(FALSE);
+        release_audio(&a);
+        log_event("open_error", &a);
+        return 1;
+    }
     AcquireSRWLockExclusive(&metadata_lock);
     track = a;
+    requested = (Mask){0};
+    request_id = applied_id = 0;
+    failed_id = -1;
     StringCchCopyW(active_name, ARRAYSIZE(active_name), file);
     active_duration = a.ms;
     ReleaseSRWLockExclusive(&metadata_lock);
@@ -549,6 +745,7 @@ static int play(const WCHAR *file) {
     log_event("play", &a);
     if (cancel) thread = (HANDLE)_beginthreadex(NULL, 0, feed, NULL, 0, NULL);
     if (!thread) { stop(); return 1; }
+    keyboard_start(TRUE,FALSE);
     return 0;
 }
 static int length(void) {
@@ -582,11 +779,17 @@ static void volume(int v) { if (module.out && module.out->volume) module.out->vo
 static void pan(int v) { if (module.out && module.out->pan) module.out->pan(v); }
 static void eq(int on, char *bands, int preamp) { (void)on; (void)bands; (void)preamp; }
 
+#include "keyboard.h"
+
+static void quit(void) {
+    stop();
+    keyboard_quit();
+}
 static Input module = {
-    .version = 0x0f000100, .description = "MA2357 SMAF Decoder 1.1 (MA1/2/3/5/7)",
+    .version = 0x0f000100, .description = "MA2357 SMAF Decoder 1.2 (MA1/2/3/5/7)",
     .extensions = "MMF;SPF;M3F\0SMAF music (MA1/2/3/5/7)\0",
     .seekable = 1, .uses_output = 1,
-    .config = configure, .about = about, .init = init, .quit = stop,
+    .config = configure, .about = about, .init = init, .quit = quit,
     .file_info = file_info, .info_box = info_box, .claims = claims, .play = play,
     .pause = pause_output, .resume = resume_output, .paused = paused, .stop = stop,
     .length = length, .time = elapsed, .seek = seek, .volume = volume, .pan = pan,
